@@ -138,6 +138,9 @@ strings! {
     // the Explorer thumbnail provider (settings window)
     thumbnails, thumbnails_registered, thumbnails_none_needed, thumbnails_unregistered, thumbnails_failed,
     thumbnails_dll_missing, thumbnails_repaired,
+    // the menu bar (titles with their Alt+letter), its command, and animations frame by frame
+    menu_file, menu_edit, menu_view, menu_go, menu_animation, menu_help, menu_bar, play_pause, next_frame,
+    previous_frame, frame_number, frame_paused, frame_counter_setting,
 }
 
 impl Strings {
@@ -172,6 +175,10 @@ impl Strings {
             Command::ViewToggleEditPanel => self.edit_panel,
             Command::ViewToggleSpread => self.two_pages,
             Command::ViewToggleDirection => self.right_to_left,
+            Command::ViewToggleMenuBar => self.menu_bar,
+            Command::AnimPlayPause => self.play_pause,
+            Command::AnimNextFrame => self.next_frame,
+            Command::AnimPrevFrame => self.previous_frame,
             Command::AppSettings => self.settings,
             Command::AppHelp => self.help,
             Command::AppAbout => self.about,
@@ -409,6 +416,19 @@ pub static KO: Strings = Strings {
     thumbnails_failed: "탐색기 썸네일 등록을 바꾸지 못했습니다: {error}",
     thumbnails_dll_missing: "썸네일 DLL이 실행 파일 옆에 없습니다: {path}",
     thumbnails_repaired: "탐색기 썸네일 등록을 이 실행 파일 옆의 DLL로 옮겼습니다 (전에 등록한 파일이 없음: {path})",
+    menu_file: "파일(&F)",
+    menu_edit: "편집(&E)",
+    menu_view: "보기(&V)",
+    menu_go: "이동(&G)",
+    menu_animation: "애니메이션(&A)",
+    menu_help: "도움말(&H)",
+    menu_bar: "메뉴 표시줄",
+    play_pause: "재생 / 일시정지",
+    next_frame: "다음 프레임",
+    previous_frame: "이전 프레임",
+    frame_number: "프레임 {n} / {total}",
+    frame_paused: "일시정지",
+    frame_counter_setting: "움직이는 이미지의 프레임 번호를 왼쪽 아래에 표시",
 };
 
 pub static EN: Strings = Strings {
@@ -619,6 +639,19 @@ pub static EN: Strings = Strings {
     thumbnails_failed: "cannot change the Explorer thumbnail registration: {error}",
     thumbnails_dll_missing: "the thumbnail DLL is not next to the program: {path}",
     thumbnails_repaired: "Explorer thumbnails now use the DLL next to this copy (the one registered before is gone: {path})",
+    menu_file: "&File",
+    menu_edit: "&Edit",
+    menu_view: "&View",
+    menu_go: "&Go",
+    menu_animation: "&Animation",
+    menu_help: "&Help",
+    menu_bar: "Menu bar",
+    play_pause: "Play / pause",
+    next_frame: "Next frame",
+    previous_frame: "Previous frame",
+    frame_number: "Frame {n} / {total}",
+    frame_paused: "paused",
+    frame_counter_setting: "Show the frame number of animations in the bottom left",
 };
 
 #[cfg(test)]
