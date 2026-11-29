@@ -38,8 +38,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Zip <받은 zip>  # 받아
 
 - 하는 일: 릴리스 zip을 받아 `.sha256`으로 확인 → `%LOCALAPPDATA%\Programs\image-viewer`에 복사(`-Dir`로 바꿀 수 있음) → "연결 프로그램"·기본 앱 등록(`--register`)과 [탐색기 썸네일](#탐색기-썸네일) 등록(`-NoThumbnails`면 안 함) → 시작 메뉴 바로 가기, 설정 > 앱 > 설치된 앱 항목 → 기본 앱 화면 열기
 - 기본 이미지 프로그램은 Windows가 사용자만 고르게 하므로, 열린 기본 앱 화면(image-viewer)의 **기본값 설정**을 누름
-- 업그레이드: 같은 명령을 다시 실행 (설정은 그대로). 뷰어가 실행 중이면 멈추고 닫으라고 알림. 탐색기가 썸네일 DLL을 쥐고 있으면 옛 파일을 옆으로 옮기고 바꿈(다음 설치·제거 때 지움)
-- 제거: 설정 > 앱 > 설치된 앱의 image-viewer **제거**, 또는 `install.ps1 -Uninstall` — 등록 해제, 바로 가기·설치된 앱 항목·설치 폴더 삭제. 설정·기록은 남김(`-RemoveSettings`면 함께 지움)
+- 업그레이드: 같은 명령을 다시 실행 (설정은 그대로). `-Dir`를 주지 않으면 앞서 설치한 폴더(설치된 앱 항목에 적힌 곳)에 다시 설치함. 뷰어가 실행 중이면 멈추고 닫으라고 알림. 모든 파일을 먼저 옆에 복사한 뒤 바꾸므로, 중간에 실패하면(디스크 가득 참 등) 이전 설치가 그대로 남음. 탐색기가 썸네일 DLL을 쥐고 있으면 옛 파일을 옆으로 옮기고 바꿈(다음 설치·제거 때 지움). 새 릴리스에 없는 이전 파일은 지움
+- 제거: 설정 > 앱 > 설치된 앱의 image-viewer **제거**, 또는 `install.ps1 -Uninstall` — 등록 해제, 바로 가기·설치된 앱 항목 삭제, 설치가 넣은 파일(`install-files.txt`에 적힌 것)만 지우고 폴더는 비었을 때만 지움. 등록이 다른 폴더의 뷰어를 가리키면 그 등록은 건드리지 않음. 설정·기록은 남김(`-RemoveSettings`면 함께 지움). 드라이브 루트(`C:\`)에는 설치·제거하지 않음
 
 - 요구 사항: Windows 10 1703 이상 또는 Windows 11, 64비트(x64)
 - zip 내용: `image-viewer.exe`(뷰어), `iv.exe`(명령줄 도구: 일괄 변환·확장자 바로잡기·정보·속도 측정), `image_viewer_thumbs.dll`([탐색기 썸네일](#탐색기-썸네일), 등록했을 때만 탐색기가 씀), `README.md`, `CHANGELOG.md`, `LICENSE`, `THIRD-PARTY-NOTICES.txt`·`RUST-STD-COPYRIGHT.html`(실행 파일에 들어 있는 오픈 소스 패키지의 라이선스)
