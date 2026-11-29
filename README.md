@@ -28,11 +28,11 @@ GitHub 릴리스에서 `image-viewer-<버전>-x86_64-windows.zip`을 받아 원�
 
 ### 설치 스크립트 (시작 메뉴·설치된 앱·기본 앱까지)
 
-[`scripts/install.ps1`](scripts/install.ps1)(0.2.0 다음 릴리스부터는 zip 안에도 있음)은 현재 사용자에게, 관리자 권한 없이 설치함. Windows PowerShell 5.1에서도 돌아감.
+[`scripts/install.ps1`](scripts/install.ps1)(0.3.0부터 zip 안에도 있음)은 현재 사용자에게, 관리자 권한 없이 설치함. Windows PowerShell 5.1에서도 돌아감.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1                  # 푼 zip 폴더 안에서: 그 파일들을, 그 밖에서: GitHub의 최신 릴리스를
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.2.0  # 특정 릴리스
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.3.0  # 특정 릴리스
 powershell -ExecutionPolicy Bypass -File install.ps1 -Zip <받은 zip>  # 받아 둔 zip (옆에 .sha256이 있으면 확인)
 ```
 
