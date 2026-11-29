@@ -178,13 +178,16 @@ fn file_name(path: &Path) -> PathBuf {
 }
 
 /// Expands `inputs`: files are kept as given, folders are walked (`recursive`: with their
-/// subfolders, leaving out `exclude` and what is below it) for files whose extension names a
-/// known image format, and archives named explicitly expand to their images. The result is in
-/// natural order without duplicates.
+/// subfolders, leaving out `exclude` and what is below it when it lies inside the folder) for
+/// files whose extension names a known image format, and archives named explicitly expand to
+/// their images. The result is in natural order without duplicates.
 pub fn list(inputs: &[PathBuf], recursive: bool, exclude: Option<&Path>) -> Listing {
     let mut out = Listing::default();
     for input in inputs {
         if input.is_dir() {
+            // an output folder that is the input folder or holds it leaves nothing to walk: only
+            // one strictly inside it is left out
+            let exclude = exclude.filter(|x| is_within(x, input) && !is_within(input, x));
             walk(input, input, recursive, exclude, &mut out);
         } else if archive::is_archive(input) {
             // a reader crashing on a malformed archive fails that archive, not the listing
@@ -237,6 +240,37 @@ fn earlier_with_same_dest(items: &[Item]) -> Vec<Option<usize>> {
             })
         })
         .collect()
+}
+
+/// What happens to each item before anything is read, else `None` (it is converted):
+/// - an output that is another source of the run (`a.jpg` → `a.webp` beside an `a.webp` that is
+///   itself listed) is never written: that file may be an original, or the output of an earlier
+///   run (which is how a stopped run without an output folder goes on). It is skipped as an
+///   output that exists, whatever `overwrite` says.
+/// - a source that is also another item's output (that `a.webp`, converted in place) is left as
+///   it is too, so it is neither re-encoded from itself nor overwritten.
+/// - of the rest, an item writing the same output as an earlier one fails ([`Failure::SameOutput`]).
+fn settled(items: &[Item]) -> Vec<Option<ItemOutcome>> {
+    let sources: std::collections::HashSet<String> = items.iter().map(|i| key(&i.source)).collect();
+    let targeted: std::collections::HashSet<String> =
+        items.iter().filter(|i| key(&i.dest) != key(&i.source)).map(|i| key(&i.dest)).collect();
+    let mut out: Vec<Option<ItemOutcome>> = items
+        .iter()
+        .map(|i| {
+            let (d, s) = (key(&i.dest), key(&i.source));
+            let another_source = d != s && sources.contains(&d);
+            let another_output = d == s && targeted.contains(&s);
+            (another_source || another_output).then_some(ItemOutcome::Skipped)
+        })
+        .collect();
+    let open: Vec<usize> = (0..items.len()).filter(|&i| out[i].is_none()).collect();
+    let rest: Vec<Item> = open.iter().map(|&i| items[i].clone()).collect();
+    for (j, earlier) in earlier_with_same_dest(&rest).into_iter().enumerate() {
+        if let Some(first) = earlier {
+            out[open[j]] = Some(ItemOutcome::Failed(Failure::SameOutput { other: rest[first].source.clone() }));
+        }
+    }
+    out
 }
 
 /// Edits for one file: the plan's rotations and flips, then a downscale to fit `max_side`.
@@ -371,7 +405,7 @@ pub fn run(
     let items: Vec<Item> =
         listing.found.iter().map(|f| Item { source: f.path.clone(), dest: destination(f, plan) }).collect();
     on_event(BatchEvent::Listed { files: listing.found });
-    let earlier = earlier_with_same_dest(&items);
+    let settled = settled(&items);
 
     let next = AtomicUsize::new(0);
     let (converted, skipped, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(list_failures));
@@ -383,8 +417,8 @@ pub fn run(
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(item) = items.get(index) else { return };
             let t = Instant::now();
-            let outcome = match earlier[index] {
-                Some(first) => ItemOutcome::Failed(Failure::SameOutput { other: items[first].source.clone() }),
+            let outcome = match &settled[index] {
+                Some(outcome) => outcome.clone(),
                 None => convert(registry, encoders, plan, item),
             };
             let counter = match outcome {
@@ -470,6 +504,44 @@ mod tests {
         let items: Vec<Item> = ["./out/p.png", "out/p.png", "out/sub/../p.png"].map(item).into();
         let expected_dotdot = if cfg!(windows) { Some(0) } else { None };
         assert_eq!(earlier_with_same_dest(&items), [None, Some(0), expected_dotdot]);
+    }
+
+    #[test]
+    fn no_source_of_the_run_is_written_over_by_another() {
+        let item = |source: &str, dest: &str| Item { source: PathBuf::from(source), dest: PathBuf::from(dest) };
+        let items = [
+            // a.webp is listed too: an original, or what an earlier run made of a.jpg
+            item("in/a.jpg", "in/a.webp"),
+            item("in/a.webp", "in/a.webp"),
+            // c.webp alone, already the format: converted in place only when asked (convert)
+            item("in/c.webp", "in/c.webp"),
+            // two new outputs that collide: the first one is made
+            item("in/b.jpg", "in/b.webp"),
+            item("in/b.png", "in/b.webp"),
+        ];
+        let s = settled(&items);
+        assert_eq!(s[0], Some(ItemOutcome::Skipped));
+        assert_eq!(s[1], Some(ItemOutcome::Skipped));
+        assert_eq!(s[2], None);
+        assert_eq!(s[3], None);
+        assert_eq!(s[4], Some(ItemOutcome::Failed(Failure::SameOutput { other: PathBuf::from("in/b.jpg") })));
+        assert!(settled(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_output_folder_that_is_the_input_or_holds_it_leaves_out_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("in");
+        for f in ["a.png", "sub/b.png", "out/c.png"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        let count = |exclude: &Path| list(std::slice::from_ref(&root), true, Some(exclude)).found.len();
+        assert_eq!(count(&root), 3, "the input itself");
+        assert_eq!(count(&root.join(".")), 3, "the input spelled another way");
+        assert_eq!(count(dir.path()), 3, "a folder holding the input");
+        assert_eq!(count(&root.join("out")), 2, "a folder inside the input");
     }
 
     #[test]

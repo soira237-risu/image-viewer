@@ -371,7 +371,8 @@ const JXL_OPTIONS: &[OptionSpec] = &[
         label: "Decoding speed (0 small – 4 fast)",
         kind: OptionKind::Int { min: 0, max: 4, default: 0 },
     },
-    // film grain the decoder adds, as the ISO it resembles (`cjxl --photon_noise_iso`)
+    // film grain the decoder adds, as the ISO it resembles (`cjxl --photon_noise_iso`); not on
+    // a lossless file, which must decode to its original
     OptionSpec {
         key: "photon_noise",
         label: "Film noise ISO (0 = none)",

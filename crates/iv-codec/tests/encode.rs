@@ -483,6 +483,10 @@ fn jpeg_xl_progressive_decoding_speed_and_film_noise() {
     assert_ne!(noisy_bytes, plain_bytes);
     assert!(psnr(&noisy.image, &img) < psnr(&plain.image, &img), "grain is added to the picture");
     assert!(psnr(&noisy.image, &img) > 20.0, "and it is still the picture");
+    // lossless stays exact: no grain is added to it
+    let (grainless, grainless_bytes) = round_trip(FormatId::Jxl, &img, &["lossless=true", "photon_noise=3200"], &none);
+    assert_eq!(grainless_bytes, exact_bytes);
+    assert_eq!(grainless.image.to_rgba8(), img.to_rgba8());
 }
 
 /// The size of the colour planes an AVIF file declares: `av1C`'s two subsampling flags

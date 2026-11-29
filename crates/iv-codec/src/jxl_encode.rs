@@ -195,7 +195,9 @@ pub(crate) fn encode(
         if s.decoding_speed > 0 {
             set(DECODING_SPEED, s.decoding_speed, "decoding speed")?;
         }
-        if s.photon_noise_iso > 0.0 {
+        // the noise is added when the file is decoded: a lossless file would no longer decode to
+        // its original, so there it does not apply (like the coding tool)
+        if s.photon_noise_iso > 0.0 && s.distance.is_some() {
             let status = JxlEncoderFrameSettingsSetFloatOption(frame, PHOTON_NOISE, s.photon_noise_iso);
             enc.check(status, "film noise")?;
         }

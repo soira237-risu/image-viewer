@@ -207,6 +207,57 @@ fn without_an_output_folder_files_go_beside_their_sources() {
     assert_eq!(tree(&src), ["a.bmp", "a.png", "sub/b.bmp", "sub/b.png", "sub/c.bmp"]);
 }
 
+/// Beside the sources, a second run finds its own outputs among the files: they are skipped,
+/// not failed or re-encoded, and an original already in the target format is never replaced by
+/// another file's output, even with replacing asked for.
+#[test]
+fn beside_the_sources_a_run_goes_on_and_never_replaces_another_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in");
+    let png = encode(&image(8, 8), ImageFormat::Png);
+    put(&src, "a.png", &png);
+    put(&src, "sub/b.png", &png);
+    let (first, events) = go(&plan(&src, None, FormatId::Bmp), &CancelToken::new());
+    assert_eq!((first.converted, first.skipped, first.failed), (2, 0, 0), "{events:?}");
+    let made = std::fs::metadata(src.join("a.bmp")).unwrap().modified().unwrap();
+    for overwrite in [false, true] {
+        let mut p = plan(&src, None, FormatId::Bmp);
+        p.overwrite = overwrite;
+        let (again, events) = go(&p, &CancelToken::new());
+        assert_eq!(again.total, 4, "the outputs are listed too: {events:?}");
+        assert_eq!((again.converted, again.skipped, again.failed), (0, 4, 0), "overwrite {overwrite}: {events:?}");
+        assert_eq!(std::fs::metadata(src.join("a.bmp")).unwrap().modified().unwrap(), made);
+    }
+    // an original c.bmp beside c.png: neither replaces the other
+    let original = encode(&image(5, 3), ImageFormat::Bmp);
+    put(&src, "c.png", &png);
+    put(&src, "c.bmp", &original);
+    let mut p = plan(&src, None, FormatId::Bmp);
+    p.overwrite = true;
+    let (summary, events) = go(&p, &CancelToken::new());
+    assert_eq!(summary.failed, 0, "{events:?}");
+    assert_eq!(std::fs::read(src.join("c.bmp")).unwrap(), original);
+}
+
+/// An output folder that is the input folder (or holds it) still converts the subfolders.
+#[test]
+fn the_input_folder_as_the_output_folder_still_walks_its_subfolders() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in");
+    let png = encode(&image(8, 8), ImageFormat::Png);
+    put(&src, "a.png", &png);
+    put(&src, "sub/b.png", &png);
+    let (summary, events) = go(&plan(&src, Some(&src), FormatId::Bmp), &CancelToken::new());
+    assert_eq!((summary.total, summary.converted), (2, 2), "{events:?}");
+    assert_eq!(tree(&src), ["a.bmp", "a.png", "sub/b.bmp", "sub/b.png"]);
+    // the parent as the output folder, flat
+    let mut p = plan(&src, Some(dir.path()), FormatId::Webp);
+    p.keep_tree = false;
+    let (summary, events) = go(&p, &CancelToken::new());
+    assert_eq!(summary.converted, 2, "{events:?}");
+    assert!(dir.path().join("b.webp").exists());
+}
+
 #[test]
 fn archive_pages_need_an_output_folder_and_keep_their_folders_under_the_archive_name() {
     let dir = tempfile::tempdir().unwrap();

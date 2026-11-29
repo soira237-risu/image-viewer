@@ -203,7 +203,9 @@ fn number(text: &str) -> Option<u64> {
 }
 
 /// The source and the output folder as typed: what is listed and converted, and what is left
-/// out of the listing. The source must be there.
+/// out of the listing. The source must be there. An output folder typed as a relative path
+/// (`converted`) is below the source folder (an archive's folder), not wherever the viewer was
+/// started from.
 pub fn folders(source: &str, out_dir: &str) -> Result<(PathBuf, Option<PathBuf>), FormError> {
     let source = clean_path(source);
     if source.is_empty() {
@@ -213,7 +215,13 @@ pub fn folders(source: &str, out_dir: &str) -> Result<(PathBuf, Option<PathBuf>)
     if !source.exists() {
         return Err(FormError::SourceMissing(source.display().to_string()));
     }
-    Ok((source, Some(clean_path(out_dir)).filter(|s| !s.is_empty()).map(PathBuf::from)))
+    let base =
+        if source.is_dir() { source.clone() } else { source.parent().map(Path::to_path_buf).unwrap_or_default() };
+    let out = Some(clean_path(out_dir)).filter(|s| !s.is_empty()).map(|s| {
+        let p = PathBuf::from(s);
+        if p.is_relative() { base.join(p) } else { p }
+    });
+    Ok((source, out))
 }
 
 /// The conversion `form` describes.
@@ -803,6 +811,12 @@ mod tests {
         let typed = format!(" \"{}\" ", dir.path().display());
         assert_eq!(folders(&typed, " "), Ok((dir.path().to_path_buf(), None)));
         assert_eq!(folders(&typed, " D:\\out "), Ok((dir.path().to_path_buf(), Some(PathBuf::from("D:\\out")))));
+        // a relative output folder is below the source folder, or the archive's folder
+        assert_eq!(folders(&typed, "converted"), Ok((dir.path().to_path_buf(), Some(dir.path().join("converted")))));
+        let zip = dir.path().join("book.cbz");
+        std::fs::write(&zip, b"x").unwrap();
+        let typed_zip = zip.display().to_string();
+        assert_eq!(folders(&typed_zip, "out"), Ok((zip.clone(), Some(dir.path().join("out")))));
         assert_eq!(folders("", "x"), Err(FormError::NoSource));
         assert!(matches!(folders("Z:\\no\\such\\folder", ""), Err(FormError::SourceMissing(_))));
     }

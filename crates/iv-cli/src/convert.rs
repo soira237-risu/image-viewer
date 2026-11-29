@@ -89,7 +89,7 @@ fn parse(args: &[String]) -> Result<ConvertArgs, String> {
 }
 
 /// One line for a finished file, or for an input that could not be listed.
-fn report(event: BatchEvent) {
+fn report(event: BatchEvent, overwrite: bool) {
     let (item, outcome, elapsed) = match event {
         BatchEvent::Item { item, outcome, elapsed, .. } => (item, outcome, elapsed),
         BatchEvent::ListFailed { path, error } => return println!("FAIL  {}: {error}", path.display()),
@@ -98,6 +98,13 @@ fn report(event: BatchEvent) {
     let (src, dest) = (item.source.display(), item.dest.display());
     let ms = elapsed.as_secs_f64() * 1000.0;
     match outcome {
+        // with --overwrite only a file the run must not touch is skipped (batch::settled)
+        ItemOutcome::Skipped if overwrite && item.source == item.dest => {
+            println!("skip  {src} (another file of this run converts to it: left as it is)")
+        }
+        ItemOutcome::Skipped if overwrite => {
+            println!("skip  {src} ({dest} is another file of this run: left as it is)")
+        }
         ItemOutcome::Skipped => println!("skip  {dest} (exists; --overwrite to replace)"),
         // two inputs for one output (photo.jpg and photo.png -> photo.webp): only the first is
         // converted, so the other is never silently lost or mixed into it
@@ -166,7 +173,7 @@ pub fn convert(args: &[String]) -> ExitCode {
         overwrite: a.overwrite,
         jobs: a.jobs,
     };
-    let summary = run(&plan, &default_registry(), &encoders, &CancelToken::never(), &report);
+    let summary = run(&plan, &default_registry(), &encoders, &CancelToken::never(), &|e| report(e, plan.overwrite));
     println!("{} file(s), {} failed, {:.1} s", summary.total, summary.failed, summary.elapsed.as_secs_f64());
     if summary.failed > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }

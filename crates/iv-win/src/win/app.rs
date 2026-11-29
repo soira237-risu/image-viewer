@@ -1247,23 +1247,31 @@ impl App {
 
     /// Closes the window unless unsaved edits make the user change their mind.
     pub fn quit(&mut self) {
-        // a running batch conversion is the user's to stop: quitting asks first, then waits for
-        // the files being converted, so every output is a whole file
+        // a running batch conversion is the user's to stop: quitting asks first. It is stopped
+        // only once the unsaved-edits question has let the quit go on too, so cancelling that
+        // one leaves the conversion running
         if self.batch.is_some() {
             let Some(hwnd) = self.hwnd else { return };
             if !dialogs::ask_yes_no(hwnd, self.t().batch_quit) {
                 session::take_deferred_close();
                 return;
             }
-            self.trace.mark("batch stopped to quit");
-            session::finish_batch();
-            self.batch = None;
         }
         let go = self.confirm_discard(AfterSave::Quit);
         // a close asked for again while that question was up has had its answer
         session::take_deferred_close();
         if go && let Some(h) = self.hwnd {
             self.remember_placement(h);
+            if self.batch.is_some() {
+                // the files being converted are finished, so every output is a whole file; the
+                // window goes first, so the wait never shows as a window that does not respond
+                unsafe {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+                self.trace.mark("batch stopped to quit");
+                session::finish_batch();
+                self.batch = None;
+            }
             unsafe {
                 let _ = DestroyWindow(h);
             }
