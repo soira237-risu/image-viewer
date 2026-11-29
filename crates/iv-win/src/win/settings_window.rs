@@ -222,6 +222,11 @@ thread_local! {
     /// Whether the window has the dark look (see [`theme::enabled`]).
     static THEMED: Cell<bool> = const { Cell::new(false) };
     static SYNCING: Cell<bool> = const { Cell::new(false) };
+    /// Save was pressed and the app has not answered yet ([`saved`] or [`save_failed`]): the
+    /// window takes no edits, Save or Cancel meanwhile. The app answers only when it drains its
+    /// events, which waits while one of its modal dialogs is open, and an edit or Cancel queued
+    /// behind the Save would otherwise change the live settings after the file was written.
+    static SAVE_PENDING: Cell<bool> = const { Cell::new(false) };
     static SWATCH_BRUSH: Cell<isize> = const { Cell::new(0) };
     /// The page shown.
     static PAGE: Cell<usize> = const { Cell::new(GENERAL) };
@@ -646,6 +651,7 @@ pub fn show(owner: HWND, s: &Settings, activate: bool) -> Result<(), String> {
 
 /// The window starts on `s`: it shows it, and Cancel goes back to it.
 fn opened(s: &Settings) {
+    SAVE_PENDING.with(|c| c.set(false));
     VALUE.with(|v| *v.borrow_mut() = s.clone());
     ORIGINAL.with(|o| *o.borrow_mut() = Some(s.clone()));
     fill(s);
@@ -718,8 +724,12 @@ fn dismissal(live: &Settings, original: Option<&Settings>) -> Vec<UiEvent> {
     out
 }
 
-/// Closes the window without saving: changes made since it opened are undone.
+/// Closes the window without saving: changes made since it opened are undone. Not while a Save
+/// is waiting for the app: that one decides.
 pub fn dismiss() {
+    if SAVE_PENDING.with(Cell::get) {
+        return;
+    }
     let live = VALUE.with(|v| v.borrow().clone());
     let original = ORIGINAL.with(|o| o.borrow_mut().take());
     if let Some(o) = &original {
@@ -728,13 +738,38 @@ pub fn dismiss() {
     for e in dismissal(&live, original.as_ref()) {
         post_ui(e);
     }
+    // gone at once, so nothing more can be changed before the app reads the close
+    hide();
+}
+
+/// Save (the button or Enter): the fields as they read now are reported, then the save. The
+/// window waits for the app's answer.
+fn save(current: &Settings) {
+    if SAVE_PENDING.with(Cell::get) {
+        return;
+    }
+    // a number field still being typed in counts as it reads now
+    let current = read(current).clamped();
+    if current != VALUE.with(|v| v.borrow().clone()) {
+        changed(current.clone());
+    }
+    // what is written is what the window shows
+    fill(&current);
+    SAVE_PENDING.with(|c| c.set(true));
+    post_ui(UiEvent::SettingsSave);
 }
 
 /// The settings were saved: they are what a later Cancel goes back to, and the window closes.
 pub fn saved() {
+    SAVE_PENDING.with(|c| c.set(false));
     let now = VALUE.with(|v| v.borrow().clone());
     ORIGINAL.with(|o| *o.borrow_mut() = Some(now));
     hide();
+}
+
+/// The settings could not be written: the window stays open and takes edits again.
+pub fn save_failed() {
+    SAVE_PENDING.with(|c| c.set(false));
 }
 
 /// The value chosen in a drop-down list of `T`s, or `prev` when nothing is.
@@ -815,7 +850,7 @@ fn refill_field(id: i32) {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_COMMAND if !SYNCING.with(Cell::get) => {
+        WM_COMMAND if !SYNCING.with(Cell::get) && !SAVE_PENDING.with(Cell::get) => {
             let (id, code) = ((wp.0 & 0xffff) as i32, ((wp.0 >> 16) & 0xffff) as u32);
             let current = VALUE.with(|v| v.borrow().clone());
             match (id, code) {
@@ -839,16 +874,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 (ID_PREFETCH | ID_CACHE | ID_NEAREST | ID_QUALITY, EN_KILLFOCUS) => refill_field(id),
                 // the Save button, or Enter anywhere in the window (the dialog manager's OK)
-                (ID_SAVE, BN_CLICKED) | (ID_OK, _) => {
-                    // a number field still being typed in counts as it reads now
-                    let current = read(&current).clamped();
-                    if current != VALUE.with(|v| v.borrow().clone()) {
-                        changed(current.clone());
-                    }
-                    // what is written is what the window shows
-                    fill(&current);
-                    post_ui(UiEvent::SettingsSave);
-                }
+                (ID_SAVE, BN_CLICKED) | (ID_OK, _) => save(&current),
                 (ID_REGISTER, BN_CLICKED) => post_ui(UiEvent::Register(true)),
                 (ID_UNREGISTER, BN_CLICKED) => post_ui(UiEvent::Register(false)),
                 (ID_THUMBNAILS_ON, BN_CLICKED) => post_ui(UiEvent::Thumbnails(true)),
@@ -982,6 +1008,27 @@ mod tests {
             matches!(&first, Some(UiEvent::SettingsChanged(s)) if s.sort_descending && *s == edited.clamped()),
             "{first:?}"
         );
+        while super::super::take_ui().is_some() {}
+
+        // Save, then Cancel before the app has answered (it was in a modal dialog): the Cancel
+        // is ignored, so the live settings end where the file does; after a failed write the
+        // window takes Cancel again
+        let mut edited = opened_with.clone();
+        edited.sort_descending = true;
+        opened(&opened_with);
+        fill(&edited);
+        changed(edited.clone());
+        save(&edited);
+        dismiss();
+        let mut events = Vec::new();
+        while let Some(e) = super::super::take_ui() {
+            events.push(e);
+        }
+        assert!(matches!(events.last(), Some(UiEvent::SettingsSave)), "nothing after the Save: {events:?}");
+        save_failed();
+        dismiss();
+        let first = super::super::take_ui();
+        assert!(matches!(&first, Some(UiEvent::SettingsChanged(s)) if *s == opened_with), "{first:?}");
         while super::super::take_ui().is_some() {}
         let hwnd = WINDOW.with(|c| c.borrow_mut().take().unwrap().hwnd);
         unsafe { DestroyWindow(hwnd).unwrap() };

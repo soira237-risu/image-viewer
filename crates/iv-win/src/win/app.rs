@@ -1810,6 +1810,8 @@ impl App {
                 if self.save_settings() {
                     self.settings_open = false;
                     settings_window::saved();
+                } else {
+                    settings_window::save_failed();
                 }
             }
             UiEvent::SettingsClosed => {
