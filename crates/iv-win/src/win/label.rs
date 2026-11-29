@@ -1,6 +1,10 @@
-//! Text drawn over the image (the frame number of an animation): GDI rasterises the line once,
-//! in the system's message font at the window's DPI, into a coverage mask that the renderer
-//! blends into the frame ([`crate::raster::draw_label`]).
+//! Text drawn over the image (the frame number of an animation): GDI rasterises it in the
+//! system's message font at the window's DPI into a coverage mask that the renderer blends into
+//! the frame ([`crate::raster::draw_label`]). A counter changes on every frame of a playing
+//! animation, so [`LabelCache`] rasterises each digit and each run of other text once and sets
+//! the pieces side by side.
+
+use std::collections::HashMap;
 
 use std::ffi::c_void;
 
@@ -14,6 +18,60 @@ use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
 use windows::Win32::UI::WindowsAndMessaging::{NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS};
 
 use crate::raster::Label;
+
+/// Pieces kept per [`LabelCache`] before it starts over (digits and a few words of a counter in
+/// one or two languages need far fewer).
+const MAX_PIECES: usize = 64;
+
+/// Rasterised pieces of text at one DPI: text that keeps changing in a few characters costs GDI
+/// work only for the pieces not seen before.
+#[derive(Default)]
+pub struct LabelCache {
+    dpi: u32,
+    pieces: HashMap<String, Label>,
+}
+
+impl LabelCache {
+    /// `text` rasterised at `dpi` like [`rasterise`], from cached pieces. `None` when GDI cannot
+    /// rasterise a piece or `text` is empty.
+    pub fn label(&mut self, text: &str, dpi: u32) -> Option<Label> {
+        if dpi != self.dpi || self.pieces.len() > MAX_PIECES {
+            self.pieces.clear();
+            self.dpi = dpi;
+        }
+        let parts = pieces(text);
+        if parts.is_empty() {
+            return None;
+        }
+        for &p in &parts {
+            if !self.pieces.contains_key(p) {
+                self.pieces.insert(p.to_owned(), rasterise(p, dpi)?);
+            }
+        }
+        let labels: Vec<&Label> = parts.iter().map(|&p| &self.pieces[p]).collect();
+        Some(Label::side_by_side(&labels))
+    }
+}
+
+/// `text` cut into the pieces [`LabelCache`] rasterises: every ASCII digit on its own, and each
+/// run of other characters whole.
+fn pieces(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if c.is_ascii_digit() {
+            if start < i {
+                out.push(&text[start..i]);
+            }
+            out.push(&text[i..i + 1]);
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
 
 /// `text` in white on black, as how much each pixel is covered. Grey anti-aliasing, not
 /// ClearType: the mask is one value per pixel, and the colour fringes would show on the plate.
@@ -107,5 +165,35 @@ mod tests {
         let large = rasterise("Frame 12 / 48", 192).expect("label at 192 DPI");
         assert!(large.height > small.height * 3 / 2 && large.width > small.width * 3 / 2);
         assert!(rasterise("", 96).is_none());
+    }
+
+    #[test]
+    fn a_counter_is_cut_into_digits_and_the_words_between_them() {
+        assert_eq!(pieces("Frame 12 / 48"), ["Frame ", "1", "2", " / ", "4", "8"]);
+        assert_eq!(pieces("7"), ["7"]);
+        assert_eq!(pieces("프레임 3 / 9 · 일시정지"), ["프레임 ", "3", " / ", "9", " · 일시정지"]);
+        assert!(pieces("").is_empty());
+    }
+
+    #[test]
+    fn a_label_from_cached_pieces_matches_the_line_rasterised_at_once() {
+        let mut cache = LabelCache::default();
+        for (text, dpi) in [
+            ("Frame 12 / 48", 96),
+            ("Frame 13 / 48", 96),
+            ("Frame 130 / 480 · paused", 144),
+            ("프레임 7 / 120 · 일시정지", 120),
+        ] {
+            assert_eq!(cache.label(text, dpi), rasterise(text, dpi), "{text} at {dpi} DPI");
+        }
+        // the next frames of a counter reuse what was rasterised: no new pieces
+        let mut cache = LabelCache::default();
+        cache.label("Frame 1 / 30", 96).unwrap();
+        cache.label("Frame 3 / 10", 96).unwrap();
+        let seen = cache.pieces.len();
+        cache.label("Frame 13 / 31", 96).unwrap();
+        cache.label("Frame 31 / 13", 96).unwrap();
+        assert_eq!(cache.pieces.len(), seen);
+        assert!(cache.label("", 96).is_none());
     }
 }

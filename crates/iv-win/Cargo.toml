@@ -24,6 +24,8 @@ toml.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+# the `#[implement]` macro (the folder picker's events, src/win/dialogs.rs) names this crate
+windows-core.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -294,6 +294,26 @@ pub struct Label {
     pub coverage: Vec<u8>,
 }
 
+impl Label {
+    /// `pieces` set side by side, left to right, top-aligned (pieces in one font share a height;
+    /// a shorter one is padded below). Text rasterised in pieces this way matches the whole line
+    /// rasterised at once, as GDI places each glyph at whole-pixel advances without kerning.
+    pub fn side_by_side(pieces: &[&Label]) -> Label {
+        let width = pieces.iter().map(|p| p.width).sum::<u32>();
+        let height = pieces.iter().map(|p| p.height).max().unwrap_or(0);
+        let mut coverage = vec![0; width as usize * height as usize];
+        let mut left = 0;
+        for p in pieces {
+            for (y, row) in p.coverage.chunks_exact(p.width.max(1) as usize).enumerate() {
+                let start = y * width as usize + left;
+                coverage[start..start + row.len()].copy_from_slice(row);
+            }
+            left += p.width as usize;
+        }
+        Label { width, height, coverage }
+    }
+}
+
 /// Share of the light behind a label's plate that still shows through it, out of 256.
 const PLATE_SHOWS: u32 = 96;
 
@@ -617,6 +637,19 @@ mod tests {
         let mut tiny = Frame::new(5, 3);
         draw_label(&mut tiny, &label, 4, (2, 1));
         draw_label(&mut tiny, &Label { width: 0, height: 0, coverage: vec![] }, 0, (0, 0));
+    }
+
+    #[test]
+    fn labels_set_side_by_side_keep_each_piece_where_it_was() {
+        let a = Label { width: 2, height: 2, coverage: vec![1, 2, 3, 4] };
+        let blank = Label { width: 1, height: 2, coverage: vec![0, 0] };
+        let short = Label { width: 1, height: 1, coverage: vec![9] };
+        let joined = Label::side_by_side(&[&a, &blank, &short]);
+        assert_eq!((joined.width, joined.height), (4, 2));
+        assert_eq!(joined.coverage, vec![1, 2, 0, 9, 3, 4, 0, 0]);
+        let empty = Label { width: 0, height: 2, coverage: vec![] };
+        assert_eq!(Label::side_by_side(&[&empty, &a]), a);
+        assert_eq!(Label::side_by_side(&[]).coverage, Vec::<u8>::new());
     }
 
     #[test]
