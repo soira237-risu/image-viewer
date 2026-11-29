@@ -767,24 +767,24 @@ dependencies = [
 
 [[package]]
 name = "iv-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iv-codec",
  "iv-core",
  "iv-ops",
  "iv-pipeline",
- "rayon",
 ]
 
 [[package]]
 name = "iv-codec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "avif-decode",
  "avif-parse",
+ "avif-serialize",
  "bytemuck",
- "gamut-core",
  "gamut-jxl",
+ "gamut-jxl-sys",
  "image",
  "iv-core",
  "iv-libjxl",
@@ -792,6 +792,9 @@ dependencies = [
  "kamadak-exif",
  "moxcms 0.9.2",
  "png",
+ "rav1e",
+ "ravif",
+ "rayon",
  "resvg",
  "tempfile",
  "webp",
@@ -802,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "iv-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "thiserror",
@@ -810,14 +813,14 @@ dependencies = [
 
 [[package]]
 name = "iv-libjxl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cmake",
 ]
 
 [[package]]
 name = "iv-ops"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "fast_image_resize",
@@ -827,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "iv-pipeline"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "iv-codec",
@@ -842,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "iv-thumb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "iv-codec",
@@ -855,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "iv-win"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "fast_image_resize",

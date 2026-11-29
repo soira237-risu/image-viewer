@@ -9,6 +9,8 @@ pub enum Command {
     FileSaveAs,
     /// Rename the file so its extension matches its content (a WebP named `.jpg`).
     FileFixExtension,
+    /// The batch conversion window: a whole folder to another format.
+    FileBatchConvert,
     /// Move the current file to the Recycle Bin (asking first) and show the next image.
     FileDelete,
     /// Put the file itself on the clipboard, for pasting in Explorer or a chat.
@@ -65,11 +67,12 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 39] = [
+    pub const ALL: [Command; 40] = [
         Command::FileOpen,
         Command::FileSave,
         Command::FileSaveAs,
         Command::FileFixExtension,
+        Command::FileBatchConvert,
         Command::FileDelete,
         Command::FileCopyFile,
         Command::FileCopyPath,
@@ -113,6 +116,7 @@ impl Command {
             Command::FileSave => "file.save",
             Command::FileSaveAs => "file.save_as",
             Command::FileFixExtension => "file.fix_extension",
+            Command::FileBatchConvert => "file.batch_convert",
             Command::FileDelete => "file.delete",
             Command::FileCopyFile => "file.copy_file",
             Command::FileCopyPath => "file.copy_path",

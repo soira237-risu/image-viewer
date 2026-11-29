@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use image::codecs::avif::AvifEncoder;
 use image::codecs::bmp::BmpEncoder;
 use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
@@ -15,18 +14,18 @@ use image::codecs::tiff::TiffEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ImageEncoder, RgbImage, RgbaImage};
 use iv_core::{Error, FormatId, ImageBuf, PixelFormat, Result};
-// links the libjxl that gamut-jxl calls
+// links the libjxl that `jxl_encode` and gamut-jxl call
 use iv_libjxl as _;
 
 /// What a value of an option may be.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionKind {
     Int { min: i64, max: i64, default: i64 },
     Bool { default: bool },
     Choice { values: &'static [&'static str], default: usize },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OptionSpec {
     pub key: &'static str,
     pub label: &'static str,
@@ -258,33 +257,90 @@ impl Encoder for Webp {
     }
 }
 
+/// AVIF through `ravif` (rav1e), the encoder `image` uses, called directly so that the bit depth
+/// and the alpha channel's quality can be chosen. `ravif` keeps colour at full resolution
+/// (4:4:4); for 4:2:2 and 4:2:0 the frames are made by [`crate::avif_encode`].
 struct Avif(EncoderInfo);
+
+const AVIF_OPTIONS: &[OptionSpec] = &[
+    OptionSpec { key: "quality", label: "Quality", kind: OptionKind::Int { min: 1, max: 100, default: 75 } },
+    OptionSpec {
+        key: "speed",
+        label: "Speed (1 slow – 10 fast)",
+        kind: OptionKind::Int { min: 1, max: 10, default: 6 },
+    },
+    // 8 bits is what every decoder reads; 10 keeps gradients smoother at the same size
+    OptionSpec { key: "depth", label: "Bit depth", kind: OptionKind::Choice { values: &["8", "10"], default: 0 } },
+    // the resolution of the colour planes: full, half the width, or half of both. Full is the
+    // sharpest (and what AV1 is best at); 4:2:0 is what the widest range of decoders reads.
+    OptionSpec {
+        key: "subsampling",
+        label: "Chroma subsampling",
+        kind: OptionKind::Choice { values: &["444", "422", "420"], default: 0 },
+    },
+    OptionSpec {
+        key: "alpha_quality",
+        label: "Alpha quality (0 = same as quality)",
+        kind: OptionKind::Int { min: 0, max: 100, default: 0 },
+    },
+];
+
 impl Encoder for Avif {
     fn info(&self) -> &EncoderInfo {
         &self.0
     }
     fn options(&self) -> &'static [OptionSpec] {
-        &[
-            OptionSpec { key: "quality", label: "Quality", kind: OptionKind::Int { min: 1, max: 100, default: 75 } },
-            OptionSpec {
-                key: "speed",
-                label: "Speed (1 slow – 10 fast)",
-                kind: OptionKind::Int { min: 1, max: 10, default: 6 },
-            },
-        ]
+        AVIF_OPTIONS
     }
     fn encode(&self, img: &DynamicImage, opts: &EncodeOptions, meta: &Metadata) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        let q = opts.get(self.options(), "quality") as u8;
-        let s = opts.get(self.options(), "speed") as u8;
-        // the AVIF encoder takes 8-bit RGBA
-        let rgba = DynamicImage::ImageRgba8(img.to_rgba8());
-        write_with(AvifEncoder::new_with_speed_quality(&mut out, s, q), &rgba, meta, self.0.id)?;
-        Ok(out)
+        use crate::avif_encode::{self, Subsampling};
+        let get = |key| opts.get(AVIF_OPTIONS, key);
+        let quality = get("quality") as f32;
+        let alpha_quality = match get("alpha_quality") {
+            0 => quality,
+            q => q as f32,
+        };
+        let (speed, ten_bits) = (get("speed") as u8, get("depth") == 1);
+        let exif = meta.exif.as_deref().filter(|e| !e.is_empty());
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        if w == 0 || h == 0 {
+            return Err(err(self.0.id, "the image is empty"));
+        }
+        // the encoders take 8-bit RGBA, and leave the alpha plane out when every pixel is opaque
+        let rgba = img.to_rgba8();
+        let subsampling = match get("subsampling") {
+            1 => Some(Subsampling::Cs422),
+            2 => Some(Subsampling::Cs420),
+            _ => None,
+        };
+        if let Some(subsampling) = subsampling {
+            let settings = avif_encode::Settings {
+                quality,
+                alpha_quality,
+                speed,
+                depth: if ten_bits { 10 } else { 8 },
+                subsampling,
+                exif,
+            };
+            return avif_encode::encode(rgba.as_raw(), w, h, &settings).map_err(|e| err(self.0.id, e));
+        }
+        let depth = if ten_bits { ravif::BitDepth::Ten } else { ravif::BitDepth::Eight };
+        let mut enc = ravif::Encoder::new()
+            .with_quality(quality)
+            .with_alpha_quality(alpha_quality)
+            .with_speed(speed)
+            .with_bit_depth(depth);
+        if let Some(exif) = exif {
+            enc = enc.with_exif(exif);
+        }
+        let pixels: &[ravif::RGBA8] = bytemuck::cast_slice(rgba.as_raw());
+        let encoded = enc.encode_rgba(ravif::Img::new(pixels, w, h)).map_err(|e| err(self.0.id, e))?;
+        Ok(encoded.avif_file)
     }
 }
 
-/// JPEG XL through the reference libjxl (`gamut-jxl`, linked statically by `iv-libjxl`).
+/// JPEG XL through the reference libjxl, linked statically by `iv-libjxl`: pixels through its
+/// encoder API ([`crate::jxl_encode`]), a JPEG's coefficients through `gamut-jxl`.
 ///
 /// Defaults follow libjxl's `cjxl`: quality 90 (distance 1.0, "visually lossless"), effort 7,
 /// and a JPEG source without pixel edits recompressed losslessly instead of decoded
@@ -300,6 +356,28 @@ const JXL_OPTIONS: &[OptionSpec] = &[
         kind: OptionKind::Int { min: 1, max: 9, default: 7 },
     },
     OptionSpec { key: "lossless_jpeg", label: "Recompress JPEG losslessly", kind: OptionKind::Bool { default: true } },
+    // which of JPEG XL's two coding tools a lossy encode uses: libjxl's own choice, the DCT one
+    // (photographs) or the modular one (drawings, screenshots). Lossless is always modular.
+    OptionSpec {
+        key: "modular",
+        label: "Coding tool (lossy)",
+        kind: OptionKind::Choice { values: &["auto", "vardct", "modular"], default: 0 },
+    },
+    // a coarse picture first and detail as more of the file arrives (`cjxl --progressive`)
+    OptionSpec { key: "progressive", label: "Progressive decoding", kind: OptionKind::Bool { default: false } },
+    // libjxl's decoding speed tier: higher decodes faster and compresses a little less
+    OptionSpec {
+        key: "decoding_speed",
+        label: "Decoding speed (0 small – 4 fast)",
+        kind: OptionKind::Int { min: 0, max: 4, default: 0 },
+    },
+    // film grain the decoder adds, as the ISO it resembles (`cjxl --photon_noise_iso`); not on
+    // a lossless file, which must decode to its original
+    OptionSpec {
+        key: "photon_noise",
+        label: "Film noise ISO (0 = none)",
+        kind: OptionKind::Int { min: 0, max: 25600, default: 0 },
+    },
 ];
 
 /// libjxl's `JxlEncoderDistanceFromQuality`: the Butteraugli distance for a JPEG-like quality.
@@ -316,9 +394,8 @@ pub fn jxl_distance_from_quality(quality: f32) -> f32 {
 }
 
 impl Jxl {
-    fn effort(opts: &EncodeOptions) -> gamut_jxl::Effort {
-        let level = opts.get(JXL_OPTIONS, "effort").clamp(1, 9) as u8;
-        gamut_jxl::Effort::from_level(level).expect("1..=9 is a libjxl effort")
+    fn effort(opts: &EncodeOptions) -> i64 {
+        opts.get(JXL_OPTIONS, "effort").clamp(1, 9)
     }
 }
 
@@ -361,65 +438,60 @@ impl Encoder for Jxl {
         JXL_OPTIONS
     }
     fn encode(&self, img: &DynamicImage, opts: &EncodeOptions, meta: &Metadata) -> Result<Vec<u8>> {
-        use gamut_core::{
-            Dimensions, EncodeImage, Gray8, Gray16, GrayAlpha8, GrayAlpha16, ImageRef, Rgb8, Rgb16, Rgba8, Rgba16,
-        };
-        use gamut_jxl::{ColorSpec, Container, Distance, JxlEncoder};
-        let id = self.0.id;
-        let quality = opts.get(JXL_OPTIONS, "quality");
-        let distance = jxl_distance_from_quality(quality as f32);
-        let mut enc = if opts.get(JXL_OPTIONS, "lossless") == 1 || distance <= 0.0 {
-            JxlEncoder::lossless()
-        } else {
-            JxlEncoder::lossy(Distance::new(distance).map_err(|e| err(id, e))?)
-        };
-        enc = enc.with_effort(Self::effort(opts));
+        use crate::jxl_encode::{self, Samples, Settings, Tool};
+        let get = |key| opts.get(JXL_OPTIONS, key);
+        let distance = jxl_distance_from_quality(get("quality") as f32);
+        let lossless = get("lossless") == 1 || distance <= 0.0;
         // A gray profile (a gray source) describes gray samples: the image is written as gray
         // with it, so tones under a non-sRGB curve stay as they were. Pixels an edit coloured,
         // and a CMYK profile left over from the source, describe nothing that is written: the
         // RGB pixels go out as sRGB.
         let gray_icc = icc_of(meta, b"GRAY").filter(|_| all_gray(img));
-        if let Some(icc) = icc_of(meta, b"RGB ").or(gray_icc) {
-            enc = enc.with_color(ColorSpec::Icc(icc.to_vec()));
-        }
-        // EXIF lives in a box of the container; without it the bare codestream is smaller
-        if let Some(exif) = meta.exif.as_deref().filter(|e| !e.is_empty()) {
-            enc = enc.with_container(Container::IsoBmff).with_exif(exif);
-        }
-        let dims = Dimensions::new(img.width(), img.height()).map_err(|e| err(id, e))?;
-        let encoded = match img {
-            DynamicImage::ImageRgb8(i) if gray_icc.is_some() => {
-                ImageRef::<Gray8>::new(&gray_samples(i.as_raw(), 3, false), dims).and_then(|r| enc.encode_to_vec(r))
-            }
-            DynamicImage::ImageRgba8(i) if gray_icc.is_some() => {
-                ImageRef::<GrayAlpha8>::new(&gray_samples(i.as_raw(), 4, true), dims).and_then(|r| enc.encode_to_vec(r))
-            }
-            DynamicImage::ImageRgb16(i) if gray_icc.is_some() => {
-                ImageRef::<Gray16>::new(&gray_samples(i.as_raw(), 3, false), dims).and_then(|r| enc.encode_to_vec(r))
-            }
-            DynamicImage::ImageRgba16(i) if gray_icc.is_some() => {
-                ImageRef::<GrayAlpha16>::new(&gray_samples(i.as_raw(), 4, true), dims)
-                    .and_then(|r| enc.encode_to_vec(r))
-            }
-            DynamicImage::ImageRgb8(i) => ImageRef::<Rgb8>::new(i.as_raw(), dims).and_then(|r| enc.encode_to_vec(r)),
-            DynamicImage::ImageRgba8(i) => ImageRef::<Rgba8>::new(i.as_raw(), dims).and_then(|r| enc.encode_to_vec(r)),
-            DynamicImage::ImageRgb16(i) => ImageRef::<Rgb16>::new(i.as_raw(), dims).and_then(|r| enc.encode_to_vec(r)),
-            DynamicImage::ImageRgba16(i) => {
-                ImageRef::<Rgba16>::new(i.as_raw(), dims).and_then(|r| enc.encode_to_vec(r))
-            }
-            other => {
-                let rgba = other.to_rgba8();
-                ImageRef::<Rgba8>::new(rgba.as_raw(), dims).and_then(|r| enc.encode_to_vec(r))
-            }
+        let settings = Settings {
+            distance: (!lossless).then_some(distance),
+            effort: Self::effort(opts),
+            tool: match get("modular") {
+                1 => Tool::VarDct,
+                2 => Tool::Modular,
+                _ => Tool::Auto,
+            },
+            progressive: get("progressive") == 1,
+            decoding_speed: get("decoding_speed"),
+            photon_noise_iso: get("photon_noise") as f32,
+            icc: icc_of(meta, b"RGB ").or(gray_icc),
+            // EXIF lives in a box of the container; without it the bare codestream is smaller
+            exif: meta.exif.as_deref(),
         };
-        encoded.map_err(|e| err(id, e))
+        let (w, h) = (img.width(), img.height());
+        let gray = gray_icc.is_some();
+        let encoded = match img {
+            DynamicImage::ImageRgb8(i) if gray => {
+                jxl_encode::encode(w, h, 1, Samples::U8(&gray_samples(i.as_raw(), 3, false)), &settings)
+            }
+            DynamicImage::ImageRgba8(i) if gray => {
+                jxl_encode::encode(w, h, 2, Samples::U8(&gray_samples(i.as_raw(), 4, true)), &settings)
+            }
+            DynamicImage::ImageRgb16(i) if gray => {
+                jxl_encode::encode(w, h, 1, Samples::U16(&gray_samples(i.as_raw(), 3, false)), &settings)
+            }
+            DynamicImage::ImageRgba16(i) if gray => {
+                jxl_encode::encode(w, h, 2, Samples::U16(&gray_samples(i.as_raw(), 4, true)), &settings)
+            }
+            DynamicImage::ImageRgb8(i) => jxl_encode::encode(w, h, 3, Samples::U8(i.as_raw()), &settings),
+            DynamicImage::ImageRgba8(i) => jxl_encode::encode(w, h, 4, Samples::U8(i.as_raw()), &settings),
+            DynamicImage::ImageRgb16(i) => jxl_encode::encode(w, h, 3, Samples::U16(i.as_raw()), &settings),
+            DynamicImage::ImageRgba16(i) => jxl_encode::encode(w, h, 4, Samples::U16(i.as_raw()), &settings),
+            other => jxl_encode::encode(w, h, 4, Samples::U8(other.to_rgba8().as_raw()), &settings),
+        };
+        encoded.map_err(|e| err(self.0.id, e))
     }
     fn recompress_jpeg(&self, jpeg: &[u8], opts: &EncodeOptions) -> Option<Result<Vec<u8>>> {
         if opts.get(JXL_OPTIONS, "lossless_jpeg") == 0 {
             return None;
         }
         let mut out = Vec::new();
-        let result = gamut_jxl::JxlEncoder::lossless().with_effort(Self::effort(opts)).recompress_jpeg(jpeg, &mut out);
+        let effort = gamut_jxl::Effort::from_level(Self::effort(opts) as u8).expect("1..=9 is a libjxl effort");
+        let result = gamut_jxl::JxlEncoder::lossless().with_effort(effort).recompress_jpeg(jpeg, &mut out);
         Some(result.map(|_| out).map_err(|e| err(self.0.id, e)))
     }
 }

@@ -16,13 +16,17 @@ zune-core.workspace = true
 kamadak-exif.workspace = true
 avif-decode.workspace = true
 avif-parse.workspace = true
+ravif.workspace = true
+rav1e.workspace = true
+avif-serialize.workspace = true
+rayon.workspace = true
 jxl-oxide.workspace = true
 resvg.workspace = true
 moxcms.workspace = true
 webp.workspace = true
 bytemuck.workspace = true
 gamut-jxl.workspace = true
-gamut-core.workspace = true
+gamut-jxl-sys.workspace = true
 iv-libjxl.workspace = true
 
 [dev-dependencies]

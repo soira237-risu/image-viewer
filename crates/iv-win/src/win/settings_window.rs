@@ -848,13 +848,6 @@ fn refill_field(id: i32) {
     });
 }
 
-/// Whether `hwnd` is a button control (push button or check box).
-fn is_button(hwnd: HWND) -> bool {
-    let mut class = [0u16; 16];
-    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
-    String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("button")
-}
-
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND if !SYNCING.with(Cell::get) && !SAVE_PENDING.with(Cell::get) => {
@@ -904,7 +897,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             }
             // buttons and check boxes in the dark look (the only children that custom-draw)
-            if header.code == NM_CUSTOMDRAW && THEMED.with(Cell::get) && is_button(header.hwndFrom) {
+            if header.code == NM_CUSTOMDRAW && THEMED.with(Cell::get) && theme::is_button(header.hwndFrom) {
                 // SAFETY: an NM_CUSTOMDRAW notification carries an NMCUSTOMDRAW
                 if let Some(r) = unsafe { theme::custom_draw_button(lp) } {
                     return r;

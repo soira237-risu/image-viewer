@@ -159,12 +159,21 @@ fn rebuilt_jpeg(
 ///   the original JPEG is rebuilt, turned in its EXIF and recompressed, so the file stays as small
 ///   and as able to give the JPEG back as it was.
 ///
+/// The result is written atomically ([`write_atomic`]).
+///
 /// Anything else, and a file one of those paths refuses (a JPEG libjxl cannot take, such as
-/// arithmetic coding or CMYK), is decoded (in the file's own colour space), edited, encoded and
-/// written atomically. Rotations and mirrors the file carries (EXIF, HEIF `irot`/`imir`) are
+/// arithmetic coding or CMYK), is decoded (in the file's own colour space), edited and encoded. Rotations and mirrors the file carries (EXIF, HEIF `irot`/`imir`) are
 /// baked into the pixels; a colour profile the target format cannot hold is applied to them
 /// (converted to sRGB) instead of being dropped.
 pub fn export(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> Result<ExportOutcome> {
+    let (bytes, outcome) = encode(registry, encoders, req)?;
+    write_atomic(&req.dest, |f| f.write_all(&bytes))?;
+    Ok(outcome)
+}
+
+/// What [`export`] would write for `req`, without writing it (`req.dest` is not touched): the
+/// file's bytes and how they were made. For previews of a conversion.
+pub fn encode(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> Result<(Vec<u8>, ExportOutcome)> {
     let src = crate::archive::source_for(&req.source)?;
     let identified = registry.identify(&src)?;
     let info = registry.probe(&src)?;
@@ -181,12 +190,11 @@ pub fn export(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
         // unless asked either
         if let Some(jpeg) = jpeg_shown_as(&bytes, info.orientation, g.orientation, req.keep_metadata) {
             if req.format == FormatId::Jpeg {
-                write_atomic(&req.dest, |f| f.write_all(&jpeg))?;
-                return Ok(ExportOutcome::LosslessOrientation);
+                return Ok((jpeg.into_owned(), ExportOutcome::LosslessOrientation));
             }
             if let Some(out) = recompress_as(encoder.as_ref(), &jpeg, g.orientation, &req.options) {
-                write_atomic(&req.dest, |f| f.write_all(&out))?;
-                return Ok(ExportOutcome::JpegRecompressed { bytes: out.len() });
+                let bytes = out.len();
+                return Ok((out, ExportOutcome::JpegRecompressed { bytes }));
             }
         }
     }
@@ -195,12 +203,12 @@ pub fn export(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
         let rebuilt = rebuilt_jpeg(registry, &src, (info.width, info.height), &req.ops, req.keep_metadata);
         if let Some((jpeg, target)) = rebuilt {
             if req.format == FormatId::Jpeg {
-                write_atomic(&req.dest, |f| f.write_all(&jpeg))?;
-                return Ok(ExportOutcome::JpegRebuilt { bytes: jpeg.len() });
+                let bytes = jpeg.len();
+                return Ok((jpeg, ExportOutcome::JpegRebuilt { bytes }));
             }
             if let Some(out) = recompress_as(encoder.as_ref(), &jpeg, target, &req.options) {
-                write_atomic(&req.dest, |f| f.write_all(&out))?;
-                return Ok(ExportOutcome::JpegRecompressed { bytes: out.len() });
+                let bytes = out.len();
+                return Ok((out, ExportOutcome::JpegRecompressed { bytes }));
             }
         }
     }
@@ -247,8 +255,8 @@ pub fn export(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
     drop(edited);
     let bytes = encoder.encode(&prepared, &req.options, &meta)?;
     drop(prepared);
-    write_atomic(&req.dest, |f| f.write_all(&bytes))?;
-    Ok(ExportOutcome::Encoded { bytes: bytes.len(), dropped_frames })
+    let len = bytes.len();
+    Ok((bytes, ExportOutcome::Encoded { bytes: len, dropped_frames }))
 }
 
 /// The file name with its extension replaced by the canonical one for `format`.
