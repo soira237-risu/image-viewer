@@ -285,6 +285,53 @@ pub fn render(frame: &mut Frame, pages: &[Page<'_>], selection: Option<ScreenRec
     }
 }
 
+/// A line of text to draw over the image, rasterised by the platform: how much each pixel is
+/// covered by the glyphs (0 none, 255 fully), row by row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    pub width: u32,
+    pub height: u32,
+    pub coverage: Vec<u8>,
+}
+
+/// Share of the light behind a label's plate that still shows through it, out of 256.
+const PLATE_SHOWS: u32 = 96;
+
+/// Draws `label` in white on a translucent dark plate in the bottom-left corner of the frame:
+/// the plate is `pad` pixels (x, y) larger than the text on each side and `margin` pixels from
+/// the frame's left and bottom edges. Whatever does not fit in the frame is left out.
+pub fn draw_label(frame: &mut Frame, label: &Label, margin: u32, pad: (u32, u32)) {
+    debug_assert_eq!(label.coverage.len(), label.width as usize * label.height as usize);
+    let plate_w = label.width + 2 * pad.0;
+    let plate_h = label.height + 2 * pad.1;
+    let (fw, fh) = (frame.width as i64, frame.height as i64);
+    let left = i64::from(margin);
+    let top = fh - i64::from(margin) - i64::from(plate_h);
+    let darken = |c: u32| c * PLATE_SHOWS / 256;
+    for py in 0..i64::from(plate_h) {
+        let y = top + py;
+        if !(0..fh).contains(&y) {
+            continue;
+        }
+        for px in 0..i64::from(plate_w) {
+            let x = left + px;
+            if !(0..fw).contains(&x) {
+                continue;
+            }
+            let i = (y * fw + x) as usize;
+            let p = frame.pixels[i];
+            let mut rgb = [darken(p >> 16 & 0xff), darken(p >> 8 & 0xff), darken(p & 0xff)];
+            // the glyphs: white over the darkened plate, as much as they cover the pixel
+            let (gx, gy) = (px - i64::from(pad.0), py - i64::from(pad.1));
+            if (0..i64::from(label.width)).contains(&gx) && (0..i64::from(label.height)).contains(&gy) {
+                let a = u32::from(label.coverage[(gy * i64::from(label.width) + gx) as usize]);
+                rgb = rgb.map(|c| c + (255 - c) * a / 255);
+            }
+            frame.pixels[i] = rgb[0] << 16 | rgb[1] << 8 | rgb[2];
+        }
+    }
+}
+
 /// Integer pixel span whose centres fall inside `[start, start + len)`, clipped to `0..limit`.
 fn pixel_span(start: f64, len: f64, limit: u32) -> (usize, usize) {
     let lo = (start - 0.5).ceil().clamp(0.0, limit as f64) as usize;
@@ -543,6 +590,33 @@ mod tests {
         for (x, y) in [(0, 25), (50, 50), (99, 74)] {
             assert_eq!(f.rgb(x, y), [200, 100, 50], "({x}, {y})");
         }
+    }
+
+    #[test]
+    fn a_label_sits_on_a_dark_plate_in_the_bottom_left_corner() {
+        let mut f = Frame::new(40, 30);
+        render(&mut f, &[], None, &Style { background: [200, 200, 200], ..Style::default() });
+        // 3×2 text: full, half and no coverage on the top row, nothing below
+        let label = Label { width: 3, height: 2, coverage: vec![255, 128, 0, 0, 0, 0] };
+        draw_label(&mut f, &label, 4, (2, 1));
+        // plate: x 4..11, y 22..26 (30 - 4 - 4)
+        let dark = (200 * PLATE_SHOWS / 256) as u8;
+        assert_eq!(f.rgb(4, 22), [dark; 3], "plate corner");
+        assert_eq!(f.rgb(10, 25), [dark; 3], "far plate corner");
+        assert_eq!(f.rgb(3, 22), [200; 3], "left of the plate");
+        assert_eq!(f.rgb(4, 26), [200; 3], "below the plate");
+        assert_eq!(f.rgb(11, 22), [200; 3], "right of the plate");
+        assert_eq!(f.rgb(4, 21), [200; 3], "above the plate");
+        // text starts at the padding: (6, 23)
+        assert_eq!(f.rgb(6, 23), [255; 3], "fully covered pixel is white");
+        let half = f.rgb(7, 23)[0];
+        assert!(half > dark && half < 255, "half covered pixel is between: {half}");
+        assert_eq!(f.rgb(8, 23), [dark; 3], "uncovered text pixel is the plate");
+
+        // a frame smaller than the plate draws what fits and does not panic
+        let mut tiny = Frame::new(5, 3);
+        draw_label(&mut tiny, &label, 4, (2, 1));
+        draw_label(&mut tiny, &Label { width: 0, height: 0, coverage: vec![] }, 0, (0, 0));
     }
 
     #[test]

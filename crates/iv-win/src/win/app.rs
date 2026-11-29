@@ -163,6 +163,8 @@ struct Playback {
     next_at: Instant,
     started_at: Instant,
     loop_logged: bool,
+    /// Held at `frame` (play / pause, or stepping frame by frame) until played again.
+    paused: bool,
 }
 
 impl Playback {
@@ -175,12 +177,39 @@ impl Playback {
             next_at: now + anim.frames[0].delay,
             started_at: now,
             loop_logged: false,
+            paused: false,
         })
     }
 
+    fn frame_count(&self) -> usize {
+        self.decoded.animation.as_ref().map_or(1, |a| a.frames.len())
+    }
+
+    /// Pauses a playing animation, or plays a paused one on from the frame on screen, which then
+    /// stays up for its whole delay.
+    fn toggle_pause(&mut self, now: Instant) {
+        self.paused = !self.paused;
+        if !self.paused
+            && let Some(anim) = self.decoded.animation.as_ref()
+        {
+            self.next_at = now + anim.frames[self.frame].delay;
+        }
+    }
+
+    /// Pauses and moves one frame forward or back, going round at the ends.
+    fn step(&mut self, forward: bool) {
+        let n = self.frame_count();
+        self.paused = true;
+        self.frame = if forward { (self.frame + 1) % n } else { (self.frame + n - 1) % n };
+    }
+
     /// Advances to the frame due at `now`, skipping frames when late. Returns whether it changed.
+    /// A paused animation stays where it is.
     fn advance(&mut self, now: Instant) -> bool {
         let Some(anim) = self.decoded.animation.as_ref() else { return false };
+        if self.paused {
+            return false;
+        }
         let before = self.frame;
         while now >= self.next_at {
             self.frame = (self.frame + 1) % anim.frames.len();
@@ -217,6 +246,9 @@ enum AfterSave {
 struct Restore {
     style: isize,
     placement: WINDOWPLACEMENT,
+    /// Whether the menu bar comes back on leaving full screen (it is hidden there unless turned
+    /// on in full screen).
+    menu_bar: bool,
 }
 
 pub struct App {
@@ -283,6 +315,12 @@ pub struct App {
     /// Another look was asked for while one ran: started when that one answers, and that
     /// answer (possibly read before the change asked about) is not shown.
     registration_again: bool,
+    /// The menu bar, built the first time it is shown (and again when the language changes).
+    menu_bar: Option<HMENU>,
+    /// The menu bar is on the window.
+    menu_bar_shown: bool,
+    /// The frame counter's text as last rasterised, the DPI it was rasterised at, and the result.
+    frame_label: Option<(String, u32, raster::Label)>,
 }
 
 fn file_name(p: &Path) -> String {
@@ -373,6 +411,9 @@ impl App {
             update: update::State::Idle,
             registration_running: false,
             registration_again: false,
+            menu_bar: None,
+            menu_bar_shown: false,
+            frame_label: None,
         }
     }
 
@@ -1132,6 +1173,15 @@ impl App {
                 }
             }
             Command::ViewToggleFullscreen => self.toggle_fullscreen(),
+            Command::ViewToggleMenuBar => {
+                let on = !self.menu_bar_shown;
+                self.show_menu_bar(on);
+                // turned on or off in full screen: that is how it stays after leaving it too
+                if let Some(r) = &mut self.fullscreen {
+                    r.menu_bar = on;
+                }
+            }
+            Command::AnimPlayPause | Command::AnimNextFrame | Command::AnimPrevFrame => self.control_animation(cmd),
             Command::Escape => {
                 if self.selection.take().is_some() {
                     self.invalidate();
@@ -1222,6 +1272,7 @@ impl App {
                 Some(r) => {
                     session::set_fullscreen_placement(None);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, r.style);
+                    self.show_menu_bar(r.menu_bar);
                     let _ = SetWindowPlacement(hwnd, &r.placement);
                     let _ = SetWindowPos(
                         hwnd,
@@ -1247,6 +1298,9 @@ impl App {
                         ..Default::default()
                     };
                     let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut mi);
+                    // the whole screen is the picture's
+                    let menu_bar = self.menu_bar_shown;
+                    self.show_menu_bar(false);
                     SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize) | WS_POPUP.0 as isize);
                     let r = mi.rcMonitor;
                     let _ = SetWindowPos(
@@ -1259,7 +1313,7 @@ impl App {
                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
                     );
                     session::set_fullscreen_placement(Some(placement));
-                    self.fullscreen = Some(Restore { style, placement });
+                    self.fullscreen = Some(Restore { style, placement, menu_bar });
                 }
             }
         }
@@ -1461,6 +1515,7 @@ impl App {
                     let t = self.t();
                     panel::set_language(t);
                     settings_window::set_language(t);
+                    self.rebuild_menu_bar();
                     self.update_title();
                 }
                 if help_changed {
@@ -2199,6 +2254,9 @@ impl Drop for App {
 impl App {
     fn schedule_animation(&self) {
         let (Some(h), Some(p)) = (self.hwnd, self.display.as_ref().and_then(|d| d.playback.as_ref())) else { return };
+        if p.paused {
+            return;
+        }
         let ms = p.next_at.saturating_duration_since(Instant::now()).as_millis().clamp(1, u32::MAX as u128) as u32;
         unsafe {
             SetTimer(Some(h), ANIMATION_TIMER, ms, None);
@@ -2229,6 +2287,93 @@ impl App {
             self.invalidate();
         }
         self.schedule_animation();
+    }
+
+    /// Play / pause, next frame, previous frame on the animation on screen (nothing for a still
+    /// image, or an image flipped past while a key is held, which does not play).
+    fn control_animation(&mut self, cmd: Command) {
+        let Some(d) = self.display.as_mut() else { return };
+        let Some(p) = d.playback.as_mut() else { return };
+        let before = p.frame;
+        match cmd {
+            Command::AnimPlayPause => p.toggle_pause(Instant::now()),
+            Command::AnimNextFrame => p.step(true),
+            Command::AnimPrevFrame => p.step(false),
+            _ => return,
+        }
+        if p.frame != before
+            && let Some(anim) = p.decoded.animation.as_ref()
+        {
+            d.picture = Picture::new(&anim.frames[p.frame].image, p.decoded.info.has_alpha);
+        }
+        self.trace.mark(&format!(
+            "animation {} at frame {}/{}",
+            if p.paused { "paused" } else { "playing" },
+            p.frame + 1,
+            p.frame_count()
+        ));
+        // a paused animation sets no timer, so one already set finds nothing to do
+        self.schedule_animation();
+        self.invalidate();
+    }
+
+    /// The frame counter for the animation on screen ("Frame 3 / 24", and whether it is paused),
+    /// when the setting shows it.
+    fn frame_counter_text(&self) -> Option<String> {
+        if !self.settings.frame_counter {
+            return None;
+        }
+        let p = self.display.as_ref()?.playback.as_ref()?;
+        let t = self.t();
+        let text = fill(t.frame_number, &[("n", &(p.frame + 1).to_string()), ("total", &p.frame_count().to_string())]);
+        Some(if p.paused { format!("{text} · {}", t.frame_paused) } else { text })
+    }
+}
+
+/// The menu bar.
+impl App {
+    /// Puts the menu bar on the window, or takes it off. The window keeps its size; the picture
+    /// gets the room that is left.
+    fn show_menu_bar(&mut self, on: bool) {
+        let Some(hwnd) = self.hwnd else { return };
+        if on && self.menu_bar.is_none() {
+            self.menu_bar = menu::bar(&self.keymap, self.t(), &self.menu_state());
+        }
+        let menu = if on { self.menu_bar } else { None };
+        if on && menu.is_none() {
+            diag::log("the menu bar could not be created");
+            return;
+        }
+        if on != self.menu_bar_shown {
+            unsafe {
+                let _ = SetMenu(hwnd, menu);
+            }
+            self.menu_bar_shown = on;
+            self.trace.mark(&format!("menu bar: {}", if on { "shown" } else { "hidden" }));
+        }
+    }
+
+    /// The language changed: the menu bar is built again in the new one.
+    fn rebuild_menu_bar(&mut self) {
+        let Some(old) = self.menu_bar.take() else { return };
+        if self.menu_bar_shown {
+            self.menu_bar = menu::bar(&self.keymap, self.t(), &self.menu_state());
+            if let Some(h) = self.hwnd {
+                unsafe {
+                    let _ = SetMenu(h, self.menu_bar);
+                }
+            }
+            self.menu_bar_shown = self.menu_bar.is_some();
+        }
+        // off the window now, so it can go
+        unsafe {
+            let _ = DestroyMenu(old);
+        }
+    }
+
+    /// DPI of the window (96 before it exists).
+    fn dpi(&self) -> u32 {
+        self.hwnd.map_or(96, |h| unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) }).max(96)
     }
 }
 
@@ -2294,6 +2439,16 @@ impl App {
                 raster::render(frame, &pages, selection, &self.style);
             }
         }
+        if let Some(text) = self.frame_counter_text() {
+            let dpi = self.dpi();
+            if self.frame_label.as_ref().is_none_or(|(t, d, _)| *t != text || *d != dpi) {
+                self.frame_label = super::label::rasterise(&text, dpi).map(|l| (text, dpi, l));
+            }
+            if let Some((_, _, label)) = &self.frame_label {
+                let px = |v: i32| super::controls::scale(v, dpi) as u32;
+                raster::draw_label(frame, label, px(12), (px(8), px(3)));
+            }
+        }
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             self.trace.mark(&format!("first frame drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0));
@@ -2354,6 +2509,7 @@ impl App {
             spread: self.spread,
             panel_open: self.panel.open,
             settings_open: self.settings_open,
+            menu_bar: self.menu_bar_shown,
             has_image: self.display.is_some(),
             can_undo: self.edits.can_undo(),
             can_redo: self.edits.can_redo(),
@@ -2367,6 +2523,7 @@ impl App {
             has_path: self.current.is_some(),
             on_disk: self.current.as_ref().is_some_and(|c| iv_pipeline::archive::split(&c.path).is_none()),
             loaded: self.current.as_ref().is_some_and(|c| c.full.is_some()),
+            animated: self.display.as_ref().is_some_and(|d| d.playback.is_some()),
         }
     }
 
@@ -2535,6 +2692,19 @@ impl App {
                 }
                 Some(LRESULT(0))
             }
+            // an item of the menu bar (a control's notification would carry its window in
+            // `lp`, an accelerator a 1 in the high word)
+            WM_COMMAND if (wp.0 >> 16) & 0xffff == 0 && lp.0 == 0 => {
+                let cmd = menu::command_of(wp.0 & 0xffff)?;
+                self.run_command(cmd, false);
+                Some(LRESULT(0))
+            }
+            // one of the menu bar's menus is opening (not the window menu): check and grey its
+            // items for what is on screen now
+            WM_INITMENUPOPUP if (lp.0 >> 16) & 0xffff == 0 => {
+                menu::update(HMENU(wp.0 as *mut _), &self.menu_state());
+                Some(LRESULT(0))
+            }
             WM_DROPFILES => {
                 let drop = HDROP(wp.0 as *mut _);
                 let mut buf = vec![0u16; 32768];
@@ -2606,6 +2776,36 @@ mod tests {
         assert!(p.advance(t0 + Duration::from_millis(250)));
         assert_eq!(p.frame, 2, "two frames were due");
         assert_eq!(p.next_at, t0 + Duration::from_millis(300), "schedule keeps its phase");
+    }
+
+    #[test]
+    fn stepping_pauses_and_goes_round_the_ends() {
+        let mut p = Playback::start(&animated(&[100, 100, 100])).unwrap();
+        let t0 = p.started_at;
+        p.step(false);
+        assert_eq!((p.frame, p.paused), (2, true), "back from the first frame is the last");
+        assert!(!p.advance(t0 + Duration::from_secs(10)), "a paused animation does not move");
+        assert_eq!(p.frame, 2);
+        p.step(true);
+        assert_eq!(p.frame, 0, "on from the last frame is the first");
+        p.step(true);
+        assert_eq!(p.frame, 1);
+    }
+
+    #[test]
+    fn playing_again_gives_the_frame_on_screen_its_whole_delay() {
+        let mut p = Playback::start(&animated(&[100, 50, 200])).unwrap();
+        let t0 = p.started_at;
+        p.toggle_pause(t0 + Duration::from_millis(30));
+        assert!(p.paused);
+        assert!(!p.advance(t0 + Duration::from_secs(5)));
+        p.step(true);
+        let resumed = t0 + Duration::from_secs(5);
+        p.toggle_pause(resumed);
+        assert!(!p.paused);
+        assert!(!p.advance(resumed + Duration::from_millis(49)), "frame 1 keeps its 50 ms");
+        assert!(p.advance(resumed + Duration::from_millis(50)));
+        assert_eq!(p.frame, 2);
     }
 
     #[test]
