@@ -7,6 +7,7 @@ pub mod controls;
 pub mod dialogs;
 pub mod help;
 pub mod keys;
+pub mod label;
 pub mod menu;
 pub mod panel;
 pub mod session;

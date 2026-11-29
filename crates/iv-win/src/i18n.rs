@@ -154,6 +154,9 @@ strings! {
     opt_jxl_effort_hint, opt_lossless_jpeg, opt_modular, opt_compression, choice_auto, choice_fast, choice_default,
     choice_best, choice_8bit, choice_10bit, opt_subsampling, opt_progressive, opt_decoding_speed,
     opt_decoding_speed_hint, opt_photon_noise, opt_photon_noise_hint,
+    // the menu bar (titles with their Alt+letter), its command, and animations frame by frame
+    menu_file, menu_edit, menu_view, menu_go, menu_animation, menu_help, menu_bar, play_pause, next_frame,
+    previous_frame, frame_number, frame_paused, frame_counter_setting,
 }
 
 impl Strings {
@@ -189,6 +192,10 @@ impl Strings {
             Command::ViewToggleEditPanel => self.edit_panel,
             Command::ViewToggleSpread => self.two_pages,
             Command::ViewToggleDirection => self.right_to_left,
+            Command::ViewToggleMenuBar => self.menu_bar,
+            Command::AnimPlayPause => self.play_pause,
+            Command::AnimNextFrame => self.next_frame,
+            Command::AnimPrevFrame => self.previous_frame,
             Command::AppSettings => self.settings,
             Command::AppHelp => self.help,
             Command::AppAbout => self.about,
@@ -499,6 +506,19 @@ pub static KO: Strings = Strings {
     opt_decoding_speed_hint: "0 작음 – 4 빠르게 열림",
     opt_photon_noise: "필름 노이즈 (ISO)",
     opt_photon_noise_hint: "0: 없음 (예: 800)",
+    menu_file: "파일(&F)",
+    menu_edit: "편집(&E)",
+    menu_view: "보기(&V)",
+    menu_go: "이동(&G)",
+    menu_animation: "애니메이션(&A)",
+    menu_help: "도움말(&H)",
+    menu_bar: "메뉴 표시줄",
+    play_pause: "재생 / 일시정지",
+    next_frame: "다음 프레임",
+    previous_frame: "이전 프레임",
+    frame_number: "프레임 {n} / {total}",
+    frame_paused: "일시정지",
+    frame_counter_setting: "움직이는 이미지의 프레임 번호를 왼쪽 아래에 표시",
 };
 
 pub static EN: Strings = Strings {
@@ -782,6 +802,19 @@ pub static EN: Strings = Strings {
     opt_decoding_speed_hint: "0 small – 4 fast to open",
     opt_photon_noise: "Film noise (ISO)",
     opt_photon_noise_hint: "0: none (e.g. 800)",
+    menu_file: "&File",
+    menu_edit: "&Edit",
+    menu_view: "&View",
+    menu_go: "&Go",
+    menu_animation: "&Animation",
+    menu_help: "&Help",
+    menu_bar: "Menu bar",
+    play_pause: "Play / pause",
+    next_frame: "Next frame",
+    previous_frame: "Previous frame",
+    frame_number: "Frame {n} / {total}",
+    frame_paused: "paused",
+    frame_counter_setting: "Show the frame number of animations in the bottom left",
 };
 
 #[cfg(test)]

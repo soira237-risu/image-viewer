@@ -47,6 +47,14 @@ pub enum Command {
     ViewToggleSpread,
     /// Two-page reading direction: right-to-left (manga) or left-to-right.
     ViewToggleDirection,
+    /// The menu bar under the title bar (hidden until asked for).
+    ViewToggleMenuBar,
+    /// Pause a playing animation, or play a paused one.
+    AnimPlayPause,
+    /// Pause the animation and show its next frame (the first after the last).
+    AnimNextFrame,
+    /// Pause the animation and show its previous frame (the last before the first).
+    AnimPrevFrame,
     /// The settings window.
     AppSettings,
     /// The keyboard and mouse help window.
@@ -59,7 +67,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 36] = [
+    pub const ALL: [Command; 40] = [
         Command::FileOpen,
         Command::FileSave,
         Command::FileSaveAs,
@@ -91,6 +99,10 @@ impl Command {
         Command::ViewToggleEditPanel,
         Command::ViewToggleSpread,
         Command::ViewToggleDirection,
+        Command::ViewToggleMenuBar,
+        Command::AnimPlayPause,
+        Command::AnimNextFrame,
+        Command::AnimPrevFrame,
         Command::AppSettings,
         Command::AppHelp,
         Command::AppAbout,
@@ -131,6 +143,10 @@ impl Command {
             Command::ViewToggleEditPanel => "view.toggle_edit_panel",
             Command::ViewToggleSpread => "view.toggle_spread",
             Command::ViewToggleDirection => "view.toggle_direction",
+            Command::ViewToggleMenuBar => "view.toggle_menu_bar",
+            Command::AnimPlayPause => "anim.play_pause",
+            Command::AnimNextFrame => "anim.next_frame",
+            Command::AnimPrevFrame => "anim.prev_frame",
             Command::AppSettings => "app.settings",
             Command::AppHelp => "app.help",
             Command::AppAbout => "app.about",
@@ -149,7 +165,7 @@ impl Command {
     }
 
     /// Whether a held key repeats the command. Only stepping commands do: navigation, zoom,
-    /// scrolling, undo and redo. Everything else runs once per press, so holding Delete cannot
+    /// scrolling, frame steps, undo and redo. Everything else runs once per press, so holding Delete cannot
     /// recycle file after file, Esc cannot go on to quit, and a toggle does not flicker.
     pub fn repeats(self) -> bool {
         self.is_navigation()
@@ -159,6 +175,8 @@ impl Command {
                     | Command::ViewZoomOut
                     | Command::ViewScrollUp
                     | Command::ViewScrollDown
+                    | Command::AnimNextFrame
+                    | Command::AnimPrevFrame
                     | Command::EditUndo
                     | Command::EditRedo
             )
@@ -181,7 +199,14 @@ mod tests {
 
     #[test]
     fn only_stepping_commands_repeat_while_a_key_is_held() {
-        for c in [Command::NavNext, Command::NavLast, Command::ViewZoomIn, Command::ViewZoomOut, Command::EditUndo] {
+        for c in [
+            Command::NavNext,
+            Command::NavLast,
+            Command::ViewZoomIn,
+            Command::ViewZoomOut,
+            Command::EditUndo,
+            Command::AnimNextFrame,
+        ] {
             assert!(c.repeats(), "{c:?}");
         }
         for c in [
@@ -192,6 +217,8 @@ mod tests {
             Command::AppQuit,
             Command::ViewToggleFullscreen,
             Command::EditCrop,
+            Command::AnimPlayPause,
+            Command::ViewToggleMenuBar,
         ] {
             assert!(!c.repeats(), "{c:?}");
         }

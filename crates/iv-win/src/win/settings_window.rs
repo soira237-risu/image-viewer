@@ -58,6 +58,7 @@ const ID_CHECK_UPDATE: i32 = 120;
 const ID_OPEN_RELEASE: i32 = 121;
 const ID_THUMBNAILS_ON: i32 = 122;
 const ID_THUMBNAILS_OFF: i32 = 123;
+const ID_FRAME_COUNTER: i32 = 124;
 /// The dialog manager's OK (Enter) and Cancel (Esc); Cancel is also the Cancel button's id.
 const ID_OK: i32 = 1;
 const ID_CANCEL: i32 = 2;
@@ -195,6 +196,7 @@ struct Window {
     swatch: HWND,
     nearest: HWND,
     rtl: HWND,
+    frame_counter: HWND,
     sort: HWND,
     descending: HWND,
     at_end: HWND,
@@ -431,6 +433,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
         label(|s| s.sharp_pixels, top + 66)?;
         let nearest = field(top + 66, ID_NEAREST, false)?;
         let rtl = check(|s| s.spread_rtl, top + 98, ID_RTL)?;
+        let frame_counter = check(|s| s.frame_counter_setting, top + 124, ID_FRAME_COUNTER)?;
 
         page.set(NAVIGATION);
         label(|s| s.sort_by, top)?;
@@ -472,6 +475,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
             swatch,
             nearest,
             rtl,
+            frame_counter,
             sort,
             descending,
             at_end,
@@ -563,6 +567,7 @@ fn fill(s: &Settings) {
         controls::set_text(w.prefetch, &s.prefetch_count.to_string());
         controls::set_text(w.cache, &s.cache_mib.to_string());
         controls::set_checked(w.rtl, s.spread_right_to_left);
+        controls::set_checked(w.frame_counter, s.frame_counter);
         controls::set_checked(w.wheel, s.wheel_navigates);
         controls::set_checked(w.confirm_delete, s.confirm_delete);
         controls::set_checked(w.descending, s.sort_descending);
@@ -757,6 +762,7 @@ fn read(prev: &Settings) -> Settings {
             s.nearest_above_zoom = v;
         }
         s.spread_right_to_left = controls::checked(w.rtl);
+        s.frame_counter = controls::checked(w.frame_counter);
         s.wheel_navigates = controls::checked(w.wheel);
         s.confirm_delete = controls::checked(w.confirm_delete);
         s.sort_descending = controls::checked(w.descending);
@@ -814,7 +820,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let current = VALUE.with(|v| v.borrow().clone());
             match (id, code) {
                 (ID_PREFETCH | ID_CACHE | ID_NEAREST | ID_QUALITY, EN_CHANGE)
-                | (ID_RTL | ID_WHEEL | ID_CONFIRM_DELETE | ID_DESCENDING, BN_CLICKED)
+                | (ID_RTL | ID_FRAME_COUNTER | ID_WHEEL | ID_CONFIRM_DELETE | ID_DESCENDING, BN_CLICKED)
                 | (ID_LANGUAGE | ID_ZOOM | ID_SORT | ID_AT_END | ID_STARTUP, CBN_SELCHANGE) => {
                     changed(read(&current));
                 }

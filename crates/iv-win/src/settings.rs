@@ -174,6 +174,9 @@ pub struct Settings {
     pub wheel_navigates: bool,
     /// Ask before moving a file to the Recycle Bin (Delete). Unsaved edits are always asked about.
     pub confirm_delete: bool,
+    /// While an animation is shown, its frame number (and whether it is paused) in the bottom
+    /// left corner.
+    pub frame_counter: bool,
 }
 
 /// The main window's restored (not maximised, not full-screen) rectangle in workspace
@@ -245,6 +248,7 @@ impl Default for Settings {
             language: Language::Korean,
             wheel_navigates: false,
             confirm_delete: true,
+            frame_counter: true,
         }
     }
 }
@@ -380,6 +384,9 @@ mod tests {
         assert!(partial.confirm_delete, "deleting asks first unless turned off");
         std::fs::write(&path, "confirm_delete = false\n").unwrap();
         assert!(!Settings::load(&path).0.confirm_delete);
+        assert!(partial.frame_counter, "the frame number shows unless turned off");
+        std::fs::write(&path, "frame_counter = false\n").unwrap();
+        assert!(!Settings::load(&path).0.frame_counter);
 
         std::fs::write(&path, "cache_mib = 1\nsave_quality = 0\nnearest_above_zoom = 1000.0\n").unwrap();
         let (clamped, _) = Settings::load(&path);
