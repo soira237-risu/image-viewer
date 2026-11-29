@@ -1892,28 +1892,33 @@ mod tests {
         let mut window = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut window).unwrap() };
         let (ww, wh) = (window.right - window.left, window.bottom - window.top);
-        // the window resized as the user would: by 300 x 200 pixels (at 96 DPI)
+        // the window resized as the user would: larger by 300 x 200 pixels (at 96 DPI), as far as
+        // the screen allows (Windows keeps a resizable window within it)
         unsafe {
             SetWindowPos(hwnd, None, 0, 0, ww + 300, wh + 200, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap()
         };
+        let (cw, ch) = client_size(hwnd);
+        let (dx, dy) = (cw - WIDTH, ch - HEIGHT);
+        assert!(dx > 0 && dy > 0, "the window grew: {cw}x{ch}");
+        let (left_dx, right_dx) = (dx / 2, dx - dx / 2);
         with(|w| {
             let (l, p) = (rect(w.list), rect(w.preview));
             assert_eq!(
                 (l.right - l.left, l.bottom - l.top),
-                (list.right - list.left + 150, list.bottom - list.top + 200)
+                (list.right - list.left + left_dx, list.bottom - list.top + dy)
             );
             assert_eq!(
                 (p.left, p.right - p.left, p.bottom - p.top),
-                (preview.left + 150, preview.right - preview.left + 150, preview.bottom - preview.top + 200)
+                (preview.left + left_dx, preview.right - preview.left + right_dx, preview.bottom - preview.top + dy)
             );
-            assert_eq!(file_column(w.list), before_column + 150, "the file column takes the list's new width");
+            assert_eq!(
+                file_column(w.list),
+                before_column + left_dx as isize,
+                "the file column takes the list's new width"
+            );
         });
         let c = rect(unsafe { GetDlgItem(Some(hwnd), ID_CLOSE).unwrap() });
-        assert_eq!(
-            (c.left, c.top),
-            (close_button.left + 300, close_button.top + 200),
-            "the buttons keep to the corner"
-        );
+        assert_eq!((c.left, c.top), (close_button.left + dx, close_button.top + dy), "the buttons keep to the corner");
         // the smallest size it can be dragged to is the design
         let mut info = MINMAXINFO::default();
         unsafe { SendMessageW(hwnd, WM_GETMINMAXINFO, None, Some(LPARAM(&mut info as *mut _ as isize))) };
