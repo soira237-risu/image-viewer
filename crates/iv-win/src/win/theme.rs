@@ -18,18 +18,19 @@ use windows::Win32::Graphics::Gdi::{
     PS_SOLID, Polyline, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
-    BST_CHECKED, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT, CDRF_SKIPDEFAULT,
-    COMBOBOXINFO, GetComboBoxInfo, NMCUSTOMDRAW, SetWindowTheme, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMCOUNT,
-    TCM_GETITEMRECT, TCM_GETITEMW,
+    BST_CHECKED, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT,
+    CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, COMBOBOXINFO, GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR,
+    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, SetWindowTheme, TCIF_TEXT, TCITEMW,
+    TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, GWL_STYLE, GetClientRect,
-    GetWindowLongW, GetWindowTextW, SM_CXMENUCHECK, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageW, SystemParametersInfoW, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_ERASEBKGND, WM_GETFONT, WM_PAINT,
+    BM_GETCHECK, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, GWL_STYLE, GetClassNameW,
+    GetClientRect, GetWindowLongW, GetWindowTextW, SM_CXMENUCHECK, SPI_GETHIGHCONTRAST,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SystemParametersInfoW, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETFONT, WM_NOTIFY, WM_PAINT,
 };
 use windows::core::{PWSTR, w};
 
@@ -119,6 +120,57 @@ pub fn dark_control(hwnd: HWND) {
             let _ = SetWindowTheme(info.hwndList, w!("DarkMode_Explorer"), None);
         }
     }
+}
+
+/// Gives a report list view the dark look: dark rows and scroll bars, and a dark header whose
+/// titles are drawn light (the header's own dark theme leaves them black).
+pub fn dark_list_view(list: HWND) {
+    unsafe {
+        let _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
+        SendMessageW(list, LVM_SETBKCOLOR, None, Some(LPARAM(colour::SURFACE as isize)));
+        SendMessageW(list, LVM_SETTEXTBKCOLOR, None, Some(LPARAM(colour::SURFACE as isize)));
+        SendMessageW(list, LVM_SETTEXTCOLOR, None, Some(LPARAM(colour::TEXT as isize)));
+        let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut _);
+        if !header.is_invalid() {
+            let _ = SetWindowTheme(header, w!("DarkMode_ItemsView"), None);
+        }
+        // the header reports its drawing to the list, not to the window
+        let _ = SetWindowSubclass(list, Some(list_view_proc), 2, 0);
+    }
+}
+
+unsafe extern "system" fn list_view_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_NOTIFY {
+        // SAFETY: WM_NOTIFY carries an NMHDR
+        let header = unsafe { &*(lp.0 as *const NMHDR) };
+        let from_header = unsafe { SendMessageW(hwnd, LVM_GETHEADER, None, None) }.0 == header.hwndFrom.0 as isize;
+        if from_header && header.code == NM_CUSTOMDRAW {
+            // SAFETY: an NM_CUSTOMDRAW notification carries an NMCUSTOMDRAW
+            let cd = unsafe { &*(lp.0 as *const NMCUSTOMDRAW) };
+            if cd.dwDrawStage == CDDS_PREPAINT {
+                return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+            }
+            if cd.dwDrawStage == CDDS_ITEMPREPAINT {
+                unsafe { SetTextColor(cd.hdc, COLORREF(colour::TEXT)) };
+                return LRESULT(CDRF_DODEFAULT as isize);
+            }
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+/// Whether `hwnd` is a button control (push button or check box): the children [`custom_draw_button`] draws.
+pub fn is_button(hwnd: HWND) -> bool {
+    let mut class = [0u16; 16];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("button")
 }
 
 /// The answer to a `WM_CTLCOLOR*` message from a child: light text on the window's background

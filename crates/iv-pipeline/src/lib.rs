@@ -3,6 +3,7 @@
 //! and the decoding service with its bounded cache.
 
 pub mod archive;
+pub mod batch;
 pub mod export;
 mod folder;
 pub mod natord;

@@ -391,3 +391,170 @@ fn jpeg_xl_writes_gray_pixels_as_gray_with_their_profile() {
         default_registry().decode_unmanaged(&Source::from_bytes("c.jxl", bytes), &CancelToken::never()).unwrap();
     assert_eq!(stored.image.to_rgba8(), coloured.to_rgba8());
 }
+
+/// The JPEG XL coding tool can be chosen for a lossy encode: both give a file that decodes to
+/// the picture, and they are different files. A lossless encode is modular whatever is asked.
+#[test]
+fn jpeg_xl_coding_tool_can_be_chosen_for_lossy() {
+    let enc = Encoders::default();
+    let jxl = enc.for_format(FormatId::Jxl).unwrap();
+    assert!(EncodeOptions::parse(jxl.options(), &["modular=squeeze".into()]).is_err());
+    let img = photo(96, 64);
+    let none = Metadata::default();
+    let (auto, auto_bytes) = round_trip(FormatId::Jxl, &img, &["quality=80"], &none);
+    let (dct, dct_bytes) = round_trip(FormatId::Jxl, &img, &["quality=80", "modular=vardct"], &none);
+    let (modular, modular_bytes) = round_trip(FormatId::Jxl, &img, &["quality=80", "modular=modular"], &none);
+    for (name, d) in [("auto", &auto), ("vardct", &dct), ("modular", &modular)] {
+        assert!(psnr(&d.image, &img) > 30.0, "{name}: {:.1} dB", psnr(&d.image, &img));
+    }
+    assert_ne!(dct_bytes, modular_bytes, "the two tools write different streams");
+    assert_eq!(auto_bytes, dct_bytes, "libjxl's own choice for a lossy photograph is the DCT");
+    let (exact, _) = round_trip(FormatId::Jxl, &img, &["lossless=true", "modular=vardct"], &none);
+    assert_eq!(exact.image.to_rgba8(), img.to_rgba8(), "lossless is not refused for it");
+}
+
+/// Whether the AV1 stream of an AVIF file is coded with more than 8 bits (`av1C`'s
+/// `high_bitdepth` flag), for each `av1C` in the file (colour, then alpha).
+fn avif_high_bit_depth(file: &[u8]) -> Vec<bool> {
+    file.windows(4).enumerate().filter(|(_, w)| w == b"av1C").map(|(i, _)| file[i + 6] & 0x40 != 0).collect()
+}
+
+/// AVIF's own options: the bit depth is what is asked for (8 unless told otherwise), the alpha
+/// channel's quality can differ from the colour's, and speed and both are checked.
+#[test]
+fn avif_bit_depth_and_alpha_quality_can_be_chosen() {
+    let enc = Encoders::default();
+    let avif = enc.for_format(FormatId::Avif).unwrap();
+    for bad in ["depth=12", "alpha_quality=101", "speed=0", "speed=11"] {
+        assert!(EncodeOptions::parse(avif.options(), &[bad.into()]).is_err(), "{bad}");
+    }
+    let none = Metadata::default();
+    let img = photo(96, 64);
+    let (eight, eight_bytes) = round_trip(FormatId::Avif, &img, &["speed=10"], &none);
+    let (ten, ten_bytes) = round_trip(FormatId::Avif, &img, &["speed=10", "depth=10"], &none);
+    assert_eq!(avif_high_bit_depth(&eight_bytes), [false]);
+    assert_eq!(avif_high_bit_depth(&ten_bytes), [true]);
+    for (name, d) in [("8-bit", &eight), ("10-bit", &ten)] {
+        assert_eq!((d.image.width(), d.image.height()), (96, 64));
+        assert!(psnr(&d.image, &img) > 30.0, "{name}: {:.1} dB", psnr(&d.image, &img));
+    }
+
+    // an alpha ramp: a coarser alpha plane makes a smaller file, and the colour stays as it was
+    let translucent = gradient(96, 64, true);
+    let (same, same_bytes) = round_trip(FormatId::Avif, &translucent, &["speed=10", "quality=80"], &none);
+    let (coarse, coarse_bytes) =
+        round_trip(FormatId::Avif, &translucent, &["speed=10", "quality=80", "alpha_quality=5"], &none);
+    let (explicit, explicit_bytes) =
+        round_trip(FormatId::Avif, &translucent, &["speed=10", "quality=80", "alpha_quality=80"], &none);
+    assert_eq!(avif_high_bit_depth(&same_bytes), [false, false], "colour and alpha");
+    assert!(coarse_bytes.len() < same_bytes.len(), "alpha 5: {} vs {}", coarse_bytes.len(), same_bytes.len());
+    assert_eq!(explicit_bytes, same_bytes, "0 is the colour's quality");
+    assert!(!same.image.is_opaque() && !coarse.image.is_opaque() && !explicit.image.is_opaque());
+}
+
+/// Progressive JPEG XL (what `cjxl --progressive` sets) is a different stream that decodes to
+/// the same picture, lossy by either tool and lossless; so do a faster decoding tier and film
+/// noise, which is added on decoding and so costs a few bytes and some fidelity.
+#[test]
+fn jpeg_xl_progressive_decoding_speed_and_film_noise() {
+    let enc = Encoders::default();
+    let jxl = enc.for_format(FormatId::Jxl).unwrap();
+    for bad in ["decoding_speed=5", "photon_noise=-1", "progressive=maybe"] {
+        assert!(EncodeOptions::parse(jxl.options(), &[bad.into()]).is_err(), "{bad}");
+    }
+    let img = photo(192, 128);
+    let none = Metadata::default();
+    let (plain, plain_bytes) = round_trip(FormatId::Jxl, &img, &["quality=85"], &none);
+    for extra in [vec!["progressive=true"], vec!["progressive=true", "modular=modular"], vec!["decoding_speed=4"]] {
+        let mut opts = vec!["quality=85"];
+        opts.extend(&extra);
+        let (d, bytes) = round_trip(FormatId::Jxl, &img, &opts, &none);
+        assert_ne!(bytes, plain_bytes, "{extra:?} changes the stream");
+        assert!(psnr(&d.image, &img) > 30.0, "{extra:?}: {:.1} dB", psnr(&d.image, &img));
+    }
+    let (exact, exact_bytes) = round_trip(FormatId::Jxl, &img, &["lossless=true"], &none);
+    let (progressive, progressive_bytes) =
+        round_trip(FormatId::Jxl, &img, &["lossless=true", "progressive=true"], &none);
+    assert_ne!(exact_bytes, progressive_bytes);
+    assert_eq!(exact.image.to_rgba8(), img.to_rgba8());
+    assert_eq!(progressive.image.to_rgba8(), img.to_rgba8(), "progressive lossless is still exact");
+
+    let (noisy, noisy_bytes) = round_trip(FormatId::Jxl, &img, &["quality=85", "photon_noise=3200"], &none);
+    assert_ne!(noisy_bytes, plain_bytes);
+    assert!(psnr(&noisy.image, &img) < psnr(&plain.image, &img), "grain is added to the picture");
+    assert!(psnr(&noisy.image, &img) > 20.0, "and it is still the picture");
+}
+
+/// The size of the colour planes an AVIF file declares: `av1C`'s two subsampling flags
+/// (horizontal, vertical) and its profile, for the first `av1C` (the colour image).
+fn avif_colour_layout(file: &[u8]) -> (bool, bool, u8) {
+    let at = file.windows(4).position(|w| w == b"av1C").expect("av1C");
+    (file[at + 6] & 0x08 != 0, file[at + 6] & 0x04 != 0, file[at + 5] >> 5)
+}
+
+/// AVIF colour at half resolution: the file says how it is sampled and in which AV1 profile,
+/// decodes to the picture at its own size (odd sizes too), is smaller than full-resolution
+/// colour, and keeps transparency, 10 bits and EXIF.
+#[test]
+fn avif_colour_can_be_subsampled() {
+    let enc = Encoders::default();
+    let avif = enc.for_format(FormatId::Avif).unwrap();
+    assert!(EncodeOptions::parse(avif.options(), &["subsampling=411".into()]).is_err());
+    let none = Metadata::default();
+    let img = photo(97, 65);
+    let (full, full_bytes) = round_trip(FormatId::Avif, &img, &["speed=10", "quality=80"], &none);
+    assert_eq!(avif_colour_layout(&full_bytes), (false, false, 1));
+    for (name, layout) in [("422", (true, false, 2)), ("420", (true, true, 0))] {
+        let option = format!("subsampling={name}");
+        let (d, bytes) = round_trip(FormatId::Avif, &img, &["speed=10", "quality=80", &option], &none);
+        assert_eq!(avif_colour_layout(&bytes), layout, "{name}");
+        assert_eq!((d.image.width(), d.image.height()), (97, 65), "{name}");
+        assert!(psnr(&d.image, &img) > 28.0, "{name}: {:.1} dB", psnr(&d.image, &img));
+        assert!(psnr(&d.image, &img) <= psnr(&full.image, &img) + 0.5, "{name} is not sharper than full colour");
+    }
+
+    // fine colour detail is what the colour planes cost: with fewer samples the file is smaller
+    let mut seed = 12345u32;
+    let mut busy = Vec::new();
+    for _ in 0..128 * 96 {
+        for _ in 0..3 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            busy.push((seed >> 24) as u8);
+        }
+        busy.push(255);
+    }
+    let busy = ImageBuf::new(128, 96, PixelFormat::Rgba8, busy).unwrap();
+    let size = |sampling: &str| {
+        let option = format!("subsampling={sampling}");
+        round_trip(FormatId::Avif, &busy, &["speed=10", "quality=60", &option], &none).1.len()
+    };
+    let sizes = [size("444"), size("422"), size("420")];
+    assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], "4:4:4, 4:2:2, 4:2:0: {sizes:?}");
+
+    // flat colours come back as they were: the planes are where the decoder expects them
+    let mut flat = Vec::new();
+    for _ in 0..64 * 48 {
+        flat.extend_from_slice(&[200, 60, 40, 255]);
+    }
+    let flat = ImageBuf::new(64, 48, PixelFormat::Rgba8, flat).unwrap();
+    let (d, _) = round_trip(FormatId::Avif, &flat, &["speed=10", "quality=90", "subsampling=420"], &none);
+    let px = d.image.to_rgba8();
+    let centre = &px[(24 * 64 + 32) * 4..][..4];
+    assert!(
+        centre.iter().zip([200u8, 60, 40, 255]).all(|(a, b)| a.abs_diff(b) <= 4),
+        "a flat red came back as {centre:?}"
+    );
+
+    // transparency, 10 bits and EXIF with 4:2:0
+    let translucent = gradient(96, 64, true);
+    let exif = exif_with_orientation(1);
+    let meta = Metadata { icc: None, exif: Some(exif.clone()) };
+    let opts = ["speed=10", "quality=80", "subsampling=420", "depth=10", "alpha_quality=40"];
+    let (d, bytes) = round_trip(FormatId::Avif, &translucent, &opts, &meta);
+    assert_eq!(avif_high_bit_depth(&bytes), [true, true], "colour and alpha");
+    assert!(!d.image.is_opaque());
+    let (a, b) = (d.image.to_rgba8(), translucent.to_rgba8());
+    let alpha_error = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).map(|(p, q)| p[3].abs_diff(q[3])).max();
+    assert!(alpha_error.unwrap() < 40, "alpha is off by up to {alpha_error:?}");
+    assert!(bytes.windows(exif.len()).any(|w| w == exif), "the EXIF block is in the file");
+}

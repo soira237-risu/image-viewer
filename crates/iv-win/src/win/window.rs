@@ -31,7 +31,7 @@ use windows::core::{PCWSTR, w};
 
 use super::app::App;
 use super::controls::scale;
-use super::{controls, help, panel, session, settings_window};
+use super::{batch_window, controls, help, panel, session, settings_window};
 use crate::keymap::Keymap;
 use crate::raster::Frame;
 use crate::settings::{Settings, WindowPlacement};
@@ -199,11 +199,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
-/// Hands keyboard navigation (Tab, Esc, arrow keys on controls) to the panel and settings
-/// windows when a message is for them; Ctrl+Tab switches the settings window's tabs.
+/// Hands keyboard navigation (Tab, Esc, arrow keys on controls) to the panel, settings, help and
+/// batch windows when a message is for them; Ctrl+Tab switches the settings window's tabs.
 fn dialog_message(msg: &MSG) -> bool {
     let settings = settings_window::hwnd();
-    for aux in [panel::hwnd(), settings, help::hwnd()].into_iter().flatten() {
+    for aux in [panel::hwnd(), settings, help::hwnd(), batch_window::hwnd()].into_iter().flatten() {
         unsafe {
             if msg.hwnd != aux && !IsChild(aux, msg.hwnd).as_bool() {
                 continue;

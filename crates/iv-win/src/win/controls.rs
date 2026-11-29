@@ -164,6 +164,14 @@ pub fn text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+/// The whole text of a control, however long (a path field: [`text`] stops at 255 characters).
+pub fn long_text(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
+    let mut buf = vec![0u16; len + 1];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..(n.max(0) as usize).min(len)])
+}
+
 pub fn enable(hwnd: HWND, on: bool) {
     unsafe {
         let _ = EnableWindow(hwnd, on);

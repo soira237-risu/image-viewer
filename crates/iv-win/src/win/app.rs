@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use iv_codec::Decoded;
 use iv_codec::encode::Encoders;
-use iv_core::{FormatId, ImageBuf, ImageInfo, Orientation};
+use iv_core::{CancelToken, FormatId, ImageBuf, ImageInfo, Orientation};
 use iv_ops::{EditStack, Geometry, Op, Rect};
+use iv_pipeline::batch::{BatchEvent, Listing, Preview, Summary};
 use iv_pipeline::export::{ExportOutcome, ExportRequest, export};
 use iv_pipeline::{
     AtEnd, FolderList, Move, Pipeline, PipelineConfig, PipelineEvent, SortKey, SortOrder, entry_index, prefetch_order,
@@ -28,8 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::dialogs::{self, Answer, Filter};
 use super::shell::{self, Clip};
-use super::{UiEvent, help, keys, menu, panel, session, settings_window, wake, wide};
+use super::{UiEvent, batch_window, help, keys, menu, panel, session, settings_window, wake, wide};
 use crate::assoc::Check;
+use crate::batch::{self, Progress};
 use crate::clipboard;
 use crate::commands::Command;
 use crate::diag;
@@ -84,6 +86,20 @@ pub enum AppEvent {
         thumbnails: Check,
         thumbnails_repaired: Option<Result<(), String>>,
         elapsed: Duration,
+    },
+    /// The running batch conversion listed its files or finished one.
+    Batch(BatchEvent),
+    /// The batch conversion ended: how it went, or why it broke off.
+    BatchDone(Result<Summary, String>),
+    /// The images of the batch window's source, listed for its request number `seq`.
+    BatchListed {
+        seq: u64,
+        listing: Listing,
+    },
+    /// The preview the batch window asked for with request number `seq`.
+    BatchPreview {
+        seq: u64,
+        result: Result<Box<Preview>, String>,
     },
 }
 
@@ -204,6 +220,16 @@ struct SaveJob {
     ops: Vec<Op>,
 }
 
+/// A batch conversion running on its own thread. The viewer goes on as usual meanwhile; the
+/// batch window shows how far it is.
+struct BatchRun {
+    cancel: CancelToken,
+    progress: Progress,
+    /// The window shows an older state than `progress`: brought up to date once per drain, not
+    /// once per file.
+    stale: bool,
+}
+
 /// What the user asked for while a save was running (or by answering Yes to "save changes?"):
 /// done once the save has succeeded, dropped if it failed (the edits are still unsaved).
 #[derive(Clone, Debug, PartialEq)]
@@ -272,6 +298,13 @@ pub struct App {
     settings_path: Option<PathBuf>,
     settings_open: bool,
     help_open: bool,
+    batch_open: bool,
+    batch: Option<BatchRun>,
+    /// The batch window's latest request for a listing: an answer to an older one is dropped.
+    batch_list_seq: u64,
+    /// Its latest request for a preview, and how to stop making it once another is asked for.
+    batch_preview_seq: u64,
+    batch_preview_cancel: CancelToken,
     style: Style,
     fullscreen: Option<Restore>,
     /// A key handled as WM_SYSKEYDOWN: swallow the WM_SYSCHAR that follows (else: a beep).
@@ -367,6 +400,11 @@ impl App {
             settings_path,
             settings_open: false,
             help_open: false,
+            batch_open: false,
+            batch: None,
+            batch_list_seq: 0,
+            batch_preview_seq: 0,
+            batch_preview_cancel: CancelToken::new(),
             style,
             fullscreen: None,
             swallow_syschar: false,
@@ -417,6 +455,15 @@ impl App {
                     AppEvent::Registration { check, repaired, thumbnails, thumbnails_repaired, elapsed } => {
                         self.handle_registration(check, repaired, (thumbnails, thumbnails_repaired), elapsed)
                     }
+                    AppEvent::Batch(e) => self.handle_batch(e),
+                    AppEvent::BatchDone(result) => self.handle_batch_done(result),
+                    AppEvent::BatchListed { seq, listing } => self.handle_batch_listed(seq, listing),
+                    AppEvent::BatchPreview { seq, result } => {
+                        // a preview of a row chosen before the latest one is not shown
+                        if seq == self.batch_preview_seq {
+                            batch_window::set_preview(result.as_deref().map_err(String::as_str));
+                        }
+                    }
                 }
             } else if let Some(e) = super::take_ui() {
                 self.handle_ui(e);
@@ -424,6 +471,8 @@ impl App {
                 break;
             }
         }
+        // once for everything that just arrived, however many files finished meanwhile
+        self.show_batch_progress();
     }
 
     /// The window's client area is now `w`×`h`.
@@ -1083,6 +1132,7 @@ impl App {
             Command::FileSave => self.save_in_place(None),
             Command::FileSaveAs => self.save_as(None),
             Command::FileFixExtension => self.fix_extension(),
+            Command::FileBatchConvert => self.toggle_batch(),
             Command::FileDelete => self.delete_current(),
             Command::FileCopyFile => self.copy_file(),
             Command::FileCopyPath => self.copy_path(),
@@ -1147,6 +1197,18 @@ impl App {
 
     /// Closes the window unless unsaved edits make the user change their mind.
     pub fn quit(&mut self) {
+        // a running batch conversion is the user's to stop: quitting asks first, then waits for
+        // the files being converted, so every output is a whole file
+        if self.batch.is_some() {
+            let Some(hwnd) = self.hwnd else { return };
+            if !dialogs::ask_yes_no(hwnd, self.t().batch_quit) {
+                session::take_deferred_close();
+                return;
+            }
+            self.trace.mark("batch stopped to quit");
+            session::finish_batch();
+            self.batch = None;
+        }
         let go = self.confirm_discard(AfterSave::Quit);
         // a close asked for again while that question was up has had its answer
         session::take_deferred_close();
@@ -1422,6 +1484,220 @@ impl App {
         }
     }
 
+    /// Opens the batch conversion window on the folder (or archive) being viewed, or hides it.
+    /// Hiding it does not stop a conversion.
+    fn toggle_batch(&mut self) {
+        self.batch_open = !self.batch_open;
+        self.trace.mark(&format!("batch window: {}", if self.batch_open { "open" } else { "closed" }));
+        match (self.batch_open, self.hwnd) {
+            (true, Some(h)) => {
+                let (source, out_dir) = batch::start_folders(self.current.as_ref().map(|c| c.path.as_path()));
+                let start = batch_window::Start { source, out_dir, quality: self.panel.quality };
+                let choices = batch::formats(&self.encoders);
+                if let Err(e) = batch_window::show(h, self.t(), choices, &start, !self.no_activate) {
+                    self.batch_open = false;
+                    self.set_notice(e);
+                }
+            }
+            _ => batch_window::hide(),
+        }
+    }
+
+    /// Starts the conversion `form` describes on a thread of its own, unless one is running or
+    /// the form cannot be converted (the window's status line says why). Its events come back as
+    /// [`AppEvent::Batch`], its end as [`AppEvent::BatchDone`].
+    fn start_batch(&mut self, form: batch::Form) {
+        if self.batch.is_some() {
+            return;
+        }
+        let t = self.t();
+        let plan = match batch::plan(&form, &self.encoders) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.trace.mark(&format!("batch not started: {e:?}"));
+                batch_window::set_status(&e.message(t));
+                return;
+            }
+        };
+        self.trace.mark(&format!("batch started: {plan:?}"));
+        // the conversion lists the files itself: an answer still on its way is not for its list
+        self.batch_list_seq += 1;
+        let cancel = CancelToken::new();
+        let (tx, encoders, token) = (self.tx.clone(), self.encoders.clone(), cancel.clone());
+        let spawned = std::thread::Builder::new().name("batch".into()).spawn(move || {
+            let events = tx.clone();
+            let report = move |e| send(&events, AppEvent::Batch(e));
+            // a crash outside any one file's conversion must still report back, or the window
+            // would show a conversion running forever
+            let result = iv_core::panic::catch("batch conversion", || {
+                Ok(iv_pipeline::batch::run(&plan, &iv_codec::default_registry(), &encoders, &token, &report))
+            });
+            send(&tx, AppEvent::BatchDone(result.map_err(|e| e.to_string())));
+        });
+        match spawned {
+            Ok(thread) => {
+                // kept where quitting and logoff can stop it and wait for it (see `session`)
+                session::set_batch(cancel.clone(), thread);
+                self.batch = Some(BatchRun { cancel, progress: Progress::default(), stale: true });
+                batch_window::set_running(true);
+                self.show_batch_progress();
+            }
+            Err(e) => {
+                self.trace.mark(&format!("batch not started: {e}"));
+                batch_window::set_status(&fill(t.batch_not_started, &[("error", &e.to_string())]));
+            }
+        }
+    }
+
+    /// Stops the running conversion: the files being converted finish, no more are started.
+    fn stop_batch(&mut self) {
+        if let Some(run) = &mut self.batch {
+            run.cancel.cancel();
+            run.stale = true;
+            self.trace.mark("batch stop asked for");
+        }
+        self.show_batch_progress();
+    }
+
+    fn handle_batch(&mut self, e: BatchEvent) {
+        let t = self.t();
+        let Some(run) = &mut self.batch else { return };
+        run.progress.apply(&e);
+        run.stale = true;
+        match e {
+            // the list becomes exactly what is converted, in the conversion's order
+            BatchEvent::Listed { files } => {
+                self.trace.mark(&format!("batch listed: {} files", files.len()));
+                batch_window::set_files(&files);
+            }
+            BatchEvent::ListFailed { path, error } => {
+                batch_window::set_summary(&batch::list_failure_text(&path, &error, t));
+            }
+            BatchEvent::Item { index, outcome, .. } => batch_window::set_row(index, batch::row_state(&outcome, t)),
+        }
+    }
+
+    /// Lists the images of the batch window's source on a thread of its own (a large tree on a
+    /// slow drive takes a while): the answer comes back as [`AppEvent::BatchListed`]. Not while
+    /// a conversion runs, whose list is what it converts.
+    fn list_batch(&mut self, source: &str, recursive: bool, out_dir: &str) {
+        if self.batch.is_some() {
+            return;
+        }
+        self.batch_list_seq += 1;
+        let seq = self.batch_list_seq;
+        let t = self.t();
+        let (source, out_dir) = match batch::folders(source, out_dir) {
+            Ok(folders) => folders,
+            Err(e) => {
+                batch_window::set_files(&[]);
+                batch_window::set_summary(&e.message(t));
+                return;
+            }
+        };
+        batch_window::set_summary(t.batch_listing);
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("batch-list".into()).spawn(move || {
+            let listing = iv_pipeline::batch::list(&[source], recursive, out_dir.as_deref());
+            send(&tx, AppEvent::BatchListed { seq, listing });
+        });
+        if let Err(e) = spawned {
+            batch_window::set_summary(&fill(t.batch_not_started, &[("error", &e.to_string())]));
+        }
+    }
+
+    fn handle_batch_listed(&mut self, seq: u64, listing: Listing) {
+        // superseded by a newer request, or by a conversion that has listed the files itself
+        if seq != self.batch_list_seq || self.batch.is_some() {
+            return;
+        }
+        self.trace.mark(&format!("batch window listed: {} files", listing.found.len()));
+        batch_window::set_files(&listing.found);
+        if let Some((path, error)) = listing.errors.first() {
+            batch_window::set_summary(&batch::list_failure_text(path, error, self.t()));
+        }
+    }
+
+    /// Makes the preview the batch window asked for on a thread of its own: `path` as it is,
+    /// or as `form`'s conversion would make it. The one being made for an earlier request is
+    /// told to stop, and its answer is dropped. The answer comes back as
+    /// [`AppEvent::BatchPreview`].
+    fn preview_batch(&mut self, path: Option<PathBuf>, form: Option<batch::Form>, side: u32) {
+        self.batch_preview_cancel.cancel();
+        self.batch_preview_seq += 1;
+        let Some(path) = path else { return };
+        let seq = self.batch_preview_seq;
+        let plan = match form.map(|f| batch::plan(&f, &self.encoders)) {
+            Some(Ok(plan)) => Some(plan),
+            // the form cannot be converted as it is: the preview says why
+            Some(Err(e)) => return batch_window::set_preview(Err(&e.message(self.t()))),
+            None => None,
+        };
+        let cancel = CancelToken::new();
+        self.batch_preview_cancel = cancel.clone();
+        let (tx, encoders) = (self.tx.clone(), self.encoders.clone());
+        let spawned = std::thread::Builder::new().name("batch-preview".into()).spawn(move || {
+            // a codec crashing on the file is that preview's failure
+            let result = iv_core::panic::catch("preview", || {
+                iv_pipeline::batch::preview(
+                    &iv_codec::default_registry(),
+                    &encoders,
+                    &path,
+                    plan.as_ref(),
+                    side,
+                    &cancel,
+                )
+            });
+            // nobody waits for a preview that was told to stop
+            if !cancel.is_cancelled() {
+                send(&tx, AppEvent::BatchPreview { seq, result: result.map(Box::new).map_err(|e| e.to_string()) });
+            }
+        });
+        if let Err(e) = spawned {
+            batch_window::set_preview(Err(&e.to_string()));
+        }
+    }
+
+    /// Brings the batch window's bar and status line up to date with the running conversion.
+    fn show_batch_progress(&mut self) {
+        let t = self.t();
+        let Some(run) = &mut self.batch else { return };
+        if !std::mem::take(&mut run.stale) {
+            return;
+        }
+        batch_window::set_progress(run.progress.done(), run.progress.total);
+        let text = if run.cancel.is_cancelled() {
+            t.batch_stopping.to_string()
+        } else {
+            batch::progress_text(&run.progress, t)
+        };
+        batch_window::set_status(&text);
+    }
+
+    fn handle_batch_done(&mut self, result: Result<Summary, String>) {
+        if self.batch.take().is_none() {
+            return;
+        }
+        // the thread has sent its last word: this returns at once
+        session::finish_batch();
+        self.trace.mark(&format!("batch finished: {result:?}"));
+        let t = self.t();
+        let text = match &result {
+            Ok(summary) => {
+                batch_window::set_progress(summary.total - summary.not_started, summary.total);
+                batch::summary_text(summary, t)
+            }
+            Err(e) => {
+                diag::log(&format!("batch conversion: {e}"));
+                fill(t.batch_failed, &[("error", e)])
+            }
+        };
+        batch_window::set_running(false);
+        batch_window::set_status(&text);
+        // the window may be closed: the title bar says how it ended too
+        self.set_notice(text);
+    }
+
     fn help_rows(&self) -> Vec<crate::help::Row> {
         crate::help::rows(&self.keymap, self.t(), self.settings.wheel_navigates)
     }
@@ -1461,6 +1737,11 @@ impl App {
                     let t = self.t();
                     panel::set_language(t);
                     settings_window::set_language(t);
+                    batch_window::set_language(t);
+                    // the status line of a running conversion is worded again
+                    if let Some(run) = &mut self.batch {
+                        run.stale = true;
+                    }
                     self.update_title();
                 }
                 if help_changed {
@@ -1511,6 +1792,14 @@ impl App {
                 };
                 self.set_notice(notice);
                 self.check_registration(false);
+            }
+            UiEvent::BatchList { source, recursive, out_dir } => self.list_batch(&source, recursive, &out_dir),
+            UiEvent::BatchPreview { path, form, side } => self.preview_batch(path, form.map(|f| *f), side),
+            UiEvent::BatchStart(form) => self.start_batch(form),
+            UiEvent::BatchStop => self.stop_batch(),
+            UiEvent::BatchClosed => {
+                self.batch_open = false;
+                batch_window::hide();
             }
             UiEvent::CheckUpdate => self.check_update(),
             UiEvent::OpenReleasePage => self.open_release_page(),
@@ -2352,6 +2641,7 @@ impl App {
             spread: self.spread,
             panel_open: self.panel.open,
             settings_open: self.settings_open,
+            batch_open: self.batch_open,
             has_image: self.display.is_some(),
             can_undo: self.edits.can_undo(),
             can_redo: self.edits.can_redo(),

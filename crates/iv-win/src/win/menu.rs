@@ -18,6 +18,7 @@ const ITEMS: &[Option<Command>] = &[
     Some(Command::FileSave),
     Some(Command::FileSaveAs),
     Some(Command::FileFixExtension),
+    Some(Command::FileBatchConvert),
     None,
     Some(Command::EditCopyImage),
     Some(Command::FileCopyFile),
@@ -60,6 +61,7 @@ pub struct MenuState {
     pub spread: Option<bool>,
     pub panel_open: bool,
     pub settings_open: bool,
+    pub batch_open: bool,
     pub has_image: bool,
     pub can_undo: bool,
     pub can_redo: bool,
@@ -89,6 +91,7 @@ fn flags_for(cmd: Command, s: &MenuState) -> MENU_ITEM_FLAGS {
         Command::ViewToggleDirection => s.spread == Some(true),
         Command::ViewToggleEditPanel => s.panel_open,
         Command::AppSettings => s.settings_open,
+        Command::FileBatchConvert => s.batch_open,
         _ => false,
     };
     let enabled = match cmd {

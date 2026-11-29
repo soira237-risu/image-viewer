@@ -7,11 +7,12 @@ use crate::keymap::{Chord, Keymap};
 use crate::wheel::{WheelUse, wheel_use};
 
 /// Commands in the order the help lists them: files, browsing, view, editing, windows.
-const ORDER: [Command; 35] = [
+const ORDER: [Command; 36] = [
     Command::FileOpen,
     Command::FileSave,
     Command::FileSaveAs,
     Command::FileFixExtension,
+    Command::FileBatchConvert,
     Command::FileDelete,
     Command::EditCopyImage,
     Command::FileCopyFile,

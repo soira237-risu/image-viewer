@@ -6,12 +6,14 @@
 //! runs). These messages, and a `WM_CLOSE` from another program, can arrive while the app is
 //! borrowed by a modal dialog, so the window procedure answers them from what is kept here: what
 //! would be lost (published by the app after everything it handles), the save thread, and where
-//! the window placement goes.
+//! the window placement goes. A running batch conversion is stopped the same way: ending the
+//! session waits for the files it is converting, so none is left half written.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
+use iv_core::CancelToken;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -46,6 +48,8 @@ thread_local! {
     /// What the app last published, and the reason registered with Windows for it.
     static STAKE: RefCell<(Stake, String)> = const { RefCell::new((Stake::Nothing, String::new())) };
     static SAVE_THREAD: RefCell<Option<JoinHandle<()>>> = const { RefCell::new(None) };
+    /// The running batch conversion: how to stop it, and its thread.
+    static BATCH: RefCell<Option<(CancelToken, JoinHandle<()>)>> = const { RefCell::new(None) };
     static CLOSE_DEFERRED: Cell<bool> = const { Cell::new(false) };
     /// The window state file, and the placement from before full screen while it is on.
     static PLACEMENT: RefCell<(Option<PathBuf>, Option<WINDOWPLACEMENT>)> = const { RefCell::new((None, None)) };
@@ -83,6 +87,23 @@ pub fn end(hwnd: HWND) {
         crate::diag::log(&format!("window placement not saved: {e}"));
     }
     finish_save();
+    finish_batch();
+}
+
+/// The batch conversion running on `thread`, stopped through `cancel` by [`finish_batch`].
+pub fn set_batch(cancel: CancelToken, thread: JoinHandle<()>) {
+    BATCH.with(|b| *b.borrow_mut() = Some((cancel, thread)));
+}
+
+/// Stops the running batch conversion, if any, and waits for the files it is converting: each
+/// output is then a whole file, and no temporary file is left behind. The files not started stay
+/// unconverted (the same conversion started again goes on with them).
+pub fn finish_batch() {
+    let batch = BATCH.try_with(|b| b.borrow_mut().take()).ok().flatten();
+    if let Some((cancel, thread)) = batch {
+        cancel.cancel();
+        let _ = thread.join();
+    }
 }
 
 /// The save running on `thread`, to be waited for by [`finish_save`].
@@ -163,6 +184,27 @@ mod tests {
         defer_close();
         assert!(take_deferred_close());
         assert!(!take_deferred_close());
+    }
+
+    #[test]
+    fn finishing_stops_the_batch_and_waits_for_its_thread() {
+        let cancel = CancelToken::new();
+        let seen = cancel.clone();
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stopped.clone();
+        set_batch(
+            cancel,
+            std::thread::spawn(move || {
+                // works until told to stop, like a conversion between two files
+                while !seen.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }),
+        );
+        finish_batch();
+        assert!(stopped.load(std::sync::atomic::Ordering::Acquire));
+        finish_batch(); // nothing left to stop
     }
 
     #[test]

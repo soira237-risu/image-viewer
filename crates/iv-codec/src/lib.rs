@@ -12,10 +12,12 @@ mod builtin {
     #[cfg(windows)]
     pub mod wic;
 }
+mod avif_encode;
 pub mod color;
 mod decoder;
 pub mod encode;
 pub mod exif_edit;
+mod jxl_encode;
 mod registry;
 pub mod sniff;
 mod webp_container;

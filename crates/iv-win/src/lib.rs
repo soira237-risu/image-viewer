@@ -1,11 +1,12 @@
 //! The image viewer on plain Win32. Everything here except `win` is platform independent and
 //! tested without a window: the CPU renderer, view math, commands, key bindings, settings,
 //! editing helpers, help contents, wheel handling, clipboard data, the "Open with" and thumbnail
-//! registration plans and reading the answer to a check for updates.
+//! registration plans, reading the answer to a check for updates and the batch conversion form.
 
 #[cfg(test)]
 mod app_icon;
 pub mod assoc;
+pub mod batch;
 pub mod clipboard;
 pub mod commands;
 pub mod diag;

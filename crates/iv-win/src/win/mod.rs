@@ -1,6 +1,8 @@
-//! The Win32 shell: window, input, dialogs and the native edit panel and settings windows.
+//! The Win32 shell: window, input, dialogs and the native edit panel, settings and batch
+//! conversion windows.
 
 pub mod app;
+pub mod batch_window;
 pub mod controls;
 pub mod dialogs;
 pub mod help;
@@ -65,6 +67,25 @@ pub enum UiEvent {
     CheckUpdate,
     /// Open the page of the newer release that the last check found.
     OpenReleasePage,
+    /// List the images of the batch window's source (it changed, or the window opened).
+    BatchList {
+        source: String,
+        recursive: bool,
+        out_dir: String,
+    },
+    /// Show `path` in the batch window's preview, no longer than `side` pixels: as it is, or
+    /// (`form`) as that conversion would make it. `None`: nothing is chosen.
+    BatchPreview {
+        path: Option<std::path::PathBuf>,
+        form: Option<Box<crate::batch::Form>>,
+        side: u32,
+    },
+    /// Start the conversion the batch window's form describes.
+    BatchStart(crate::batch::Form),
+    /// Stop the running batch conversion after the files being converted.
+    BatchStop,
+    /// Hide the batch window (a running conversion goes on).
+    BatchClosed,
 }
 
 thread_local! {

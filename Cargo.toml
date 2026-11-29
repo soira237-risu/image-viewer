@@ -42,6 +42,13 @@ serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 avif-decode = { version = "3.0.0", default-features = false }
 avif-parse = "2.1"
+# the AVIF encoder `image` uses, called directly for the options `image` does not pass on (bit
+# depth, alpha quality); the features are the ones `image` turns on, so it is built once
+ravif = { version = "0.13", default-features = false, features = ["threading"] }
+# what ravif is built on, called directly for colour planes at half resolution (4:2:0, 4:2:2),
+# which ravif does not do; again with the features already on
+rav1e = { version = "0.8.1", default-features = false, features = ["threading"] }
+avif-serialize = "0.8.9"
 jxl-oxide = { version = "0.12.6", features = ["image"] }
 resvg = "0.50"
 png = "0.18"
@@ -55,7 +62,9 @@ sevenz-rust2 = { version = "0.25", default-features = false }
 # itself is compiled by iv-libjxl from the source in jpegxl-src (see crates/iv-libjxl/build.rs and
 # GAMUT_JXL_SYS_SKIP_NATIVE in .cargo/config.toml).
 gamut-jxl = { version = "0.5.0", default-features = false, features = ["encode"] }
-gamut-core = "3"
+# libjxl's encoder API as declared for gamut-jxl, called directly for the frame settings
+# gamut-jxl does not pass on (progressive decoding, decoding speed, film noise)
+gamut-jxl-sys = "0.1.1"
 iv-libjxl = { path = "crates/iv-libjxl" }
 cmake = "0.1.58"
 windows = { version = "0.62.2", features = [
