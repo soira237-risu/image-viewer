@@ -19,6 +19,7 @@ iv-ops.workspace = true
 iv-pipeline.workspace = true
 fast_image_resize.workspace = true
 rayon.workspace = true
+bytemuck.workspace = true
 serde.workspace = true
 toml.workspace = true
 
@@ -29,6 +30,5 @@ windows-core.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-bytemuck.workspace = true
 # the app icon's generator and its check (src/app_icon.rs)
 png.workspace = true

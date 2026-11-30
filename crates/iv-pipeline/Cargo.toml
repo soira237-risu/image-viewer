@@ -17,6 +17,7 @@ sevenz-rust2.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
+bytemuck.workspace = true
 moxcms.workspace = true
 zip.workspace = true
 image.workspace = true

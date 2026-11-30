@@ -832,6 +832,7 @@ dependencies = [
 name = "iv-pipeline"
 version = "0.3.0"
 dependencies = [
+ "bytemuck",
  "image",
  "iv-codec",
  "iv-core",

@@ -18,13 +18,18 @@
 //!   being made, the edit panel is open), the resampled region is kept, and a redraw that only
 //!   changes what is applied after resampling (selection, tone sliders, background) reuses it.
 //!   Otherwise it and the resampler's scratch are freed after each redraw.
+//!
+//! For an HDR screen ([`Frame::set_hdr`]) the frame also keeps a layer of scRGB pixels (linear
+//! half floats, 1.0 = 80 nits) where pages with an [`HdrGain`] are drawn with their highlights:
+//! the 8-bit pixels' light times their gain, fitted to the screen's headroom. Everything else on
+//! the HDR screen is the 8-bit frame at the SDR white level ([`Frame::scrgb_into`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fast_image_resize::images::{CroppedImage, Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use iv_core::{ImageBuf, PixelFormat};
+use iv_core::{HdrGain, ImageBuf, PixelFormat, ToneCurve, srgb_decode};
 use iv_ops::{Adjust, ToneTable};
 use rayon::prelude::*;
 
@@ -50,7 +55,28 @@ pub struct Frame {
     keep: bool,
     /// Resampled regions of the pages drawn last, at most one per page.
     resampled: Vec<Resampled>,
+    /// The scRGB layer drawn for an HDR screen.
+    hdr: Option<HdrLayer>,
 }
+
+/// How an HDR screen shows light, in multiples of SDR white and in scRGB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrTarget {
+    /// The brightest the screen shows, in multiples of SDR white (above 1).
+    pub headroom: f32,
+    /// SDR white in scRGB (its luminance / 80 nits): where 8-bit white lands.
+    pub sdr_white: f32,
+}
+
+/// Pixels of pages drawn with their highlights for an HDR screen: scRGB half floats, alpha 0
+/// where the 8-bit frame shows instead.
+struct HdrLayer {
+    target: HdrTarget,
+    pixels: Vec<[u16; 4]>,
+}
+
+/// Half-float 1.0.
+const F16_ONE: u16 = 0x3c00;
 
 impl Frame {
     pub fn new(width: u32, height: u32) -> Self {
@@ -66,6 +92,55 @@ impl Frame {
             self.width = width;
             self.height = height;
             self.pixels = vec![0; width as usize * height as usize];
+            if let Some(l) = &mut self.hdr {
+                l.pixels = vec![[0; 4]; self.pixels.len()];
+            }
+        }
+    }
+
+    /// Draws pages that have an [`HdrGain`] for an HDR screen too (`Some`), or only in 8 bits
+    /// (`None`, which frees the layer). Returns whether this changed anything.
+    pub fn set_hdr(&mut self, target: Option<HdrTarget>) -> bool {
+        if self.hdr.as_ref().map(|l| l.target) == target {
+            return false;
+        }
+        self.hdr = target.map(|target| HdrLayer { target, pixels: vec![[0; 4]; self.pixels.len()] });
+        // regions resampled without gains are of no use now, nor the other way round
+        self.resampled.clear();
+        true
+    }
+
+    /// The HDR screen this frame is drawn for, if any.
+    pub fn hdr(&self) -> Option<HdrTarget> {
+        self.hdr.as_ref().map(|l| l.target)
+    }
+
+    /// Rows `rows` of the frame as scRGB half floats, one after another in `out` (`width` pixels
+    /// each): the HDR layer where pages were drawn with their highlights, elsewhere the 8-bit
+    /// pixels at SDR white. Without an HDR target, SDR white is scRGB 1.0.
+    pub fn scrgb_into(&self, rows: std::ops::Range<usize>, out: &mut [[u16; 4]]) {
+        let w = self.width as usize;
+        assert!(rows.end <= self.height as usize && out.len() == rows.len() * w, "one output row per row");
+        let (first, last) = (rows.start * w, rows.end * w);
+        let white = self.hdr().map_or(1.0, |t| t.sdr_white);
+        let lut: [u16; 256] = std::array::from_fn(|v| f16_bits(srgb_decode(v as f32 / 255.0) * white));
+        let sdr =
+            |p: u32| [lut[(p >> 16 & 0xff) as usize], lut[(p >> 8 & 0xff) as usize], lut[(p & 0xff) as usize], F16_ONE];
+        let out = out.par_chunks_mut(w);
+        let pixels = &self.pixels[first..last];
+        match &self.hdr {
+            Some(l) => {
+                out.zip(pixels.par_chunks(w)).zip(l.pixels[first..last].par_chunks(w)).for_each(|((o, row), hrow)| {
+                    for ((o, &p), h) in o.iter_mut().zip(row).zip(hrow) {
+                        *o = if h[3] != 0 { *h } else { sdr(p) };
+                    }
+                })
+            }
+            None => out.zip(pixels.par_chunks(w)).for_each(|(o, row)| {
+                for (o, &p) in o.iter_mut().zip(row) {
+                    *o = sdr(p);
+                }
+            }),
         }
     }
 
@@ -110,22 +185,42 @@ impl Frame {
 pub struct Picture {
     image: ImageBuf,
     has_alpha: bool,
+    /// How much brighter than the 8-bit pixels the image is (float images).
+    gain: Option<HdrGain>,
     /// Tells pictures apart for the resampling cache; clones share it (and the pixels).
     id: u64,
-    /// The mip level last drawn from, `(k, the picture box-filtered to 1/2^k of its size)`,
-    /// shared by clones.
-    level: Arc<Mutex<Option<(u32, ImageBuf)>>>,
+    /// The mip level last drawn from, shared by clones.
+    level: Arc<Mutex<Option<Level>>>,
+}
+
+/// The picture box-filtered to 1/2^k of its size, and its gains when they were asked for.
+struct Level {
+    k: u32,
+    image: ImageBuf,
+    gain: Option<HdrGain>,
 }
 
 impl Picture {
     pub fn new(img: &ImageBuf, has_alpha: bool) -> Self {
+        Self::with_gain(img, has_alpha, None)
+    }
+
+    /// A picture whose highlights an HDR screen can show: `img` is the image mapped for an SDR
+    /// screen and `gain` how much each pixel was darkened (ignored unless it matches in size).
+    pub fn with_gain(img: &ImageBuf, has_alpha: bool, gain: Option<&HdrGain>) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let image = match img.format() {
             PixelFormat::Rgba8 => img.clone(),
             _ => ImageBuf::new(img.width(), img.height(), PixelFormat::Rgba8, img.to_rgba8().into_owned())
                 .expect("RGBA8 conversion keeps the dimensions"),
         };
-        Self { image, has_alpha, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), level: Default::default() }
+        let gain = gain.filter(|g| (g.width(), g.height()) == (img.width(), img.height())).cloned();
+        Self { image, has_alpha, gain, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), level: Default::default() }
+    }
+
+    /// Whether an HDR screen shows this picture brighter than its 8-bit pixels.
+    pub fn has_gain(&self) -> bool {
+        self.gain.is_some()
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -135,22 +230,33 @@ impl Picture {
     /// The picture at 1/2^k of its size (k = 0: the picture itself). Built from the level kept
     /// when that one is larger, else from the picture; then kept instead of it. Drawing the
     /// picture itself frees the kept level.
-    fn level(&self, k: u32) -> ImageBuf {
+    /// With `gain`, the picture's gains at that size as well (when it has any).
+    fn level(&self, k: u32, gain: bool) -> (ImageBuf, Option<HdrGain>) {
+        let gain = if gain { self.gain.as_ref() } else { None };
         let mut kept = self.level.lock().unwrap_or_else(|e| e.into_inner());
         if k == 0 {
             *kept = None;
-            return self.image.clone();
+            return (self.image.clone(), gain.cloned());
         }
-        let (mut at, mut img) = match kept.take() {
-            Some((at, img)) if at <= k => (at, img),
-            _ => (0, self.image.clone()),
-        };
+        let kept_level = kept.take().filter(|l| l.k <= k);
+        let (mut at, mut img) = kept_level.as_ref().map_or((0, self.image.clone()), |l| (l.k, l.image.clone()));
         while at < k {
             img = half(&img, self.has_alpha);
             at += 1;
         }
-        *kept = Some((k, img.clone()));
-        img
+        let gain = gain.map(|g| {
+            let (mut at, mut g) = match kept_level.as_ref().and_then(|l| Some((l.k, l.gain.clone()?))) {
+                Some(found) => found,
+                None => (0, g.clone()),
+            };
+            while at < k {
+                g = half_gain(&g);
+                at += 1;
+            }
+            g
+        });
+        *kept = Some(Level { k, image: img.clone(), gain: gain.clone() });
+        (img, gain)
     }
 }
 
@@ -185,6 +291,23 @@ fn half(img: &ImageBuf, alpha: bool) -> ImageBuf {
     ImageBuf::new(hw as u32, hh as u32, PixelFormat::Rgba8, out).expect("size matches")
 }
 
+/// `gain` averaged to half its size, like [`half`] (in stops, so the average is geometric).
+fn half_gain(gain: &HdrGain) -> HdrGain {
+    let (w, h) = (gain.width() as usize, gain.height() as usize);
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    let src = gain.data();
+    let mut out = vec![0u16; hw * hh];
+    out.par_chunks_mut(hw).enumerate().for_each(|(y, row)| {
+        let rows = [2 * y, (2 * y + 1).min(h - 1)];
+        for (x, o) in row.iter_mut().enumerate() {
+            let cols = [2 * x, (2 * x + 1).min(w - 1)];
+            let sum: u32 = rows.iter().flat_map(|&sy| cols.map(|sx| src[sy * w + sx] as u32)).sum();
+            *o = ((sum + 2) / 4) as u16;
+        }
+    });
+    HdrGain::new(hw as u32, hh as u32, gain.peak(), out).expect("size matches")
+}
+
 /// Which mip level to resample from at `scale` screen pixels per stored pixel: the smallest one
 /// that still has at least as many pixels as the screen region (so it is only ever shrunk).
 fn level_for(scale: f64, (w, h): (u32, u32)) -> u32 {
@@ -217,6 +340,8 @@ struct Resampled {
     key: ResampleKey,
     /// `size.0 × size.1` RGBA8 pixels.
     pixels: Vec<u8>,
+    /// Their gains (`size.0 × size.1`), when the page is drawn for an HDR screen; else empty.
+    gains: Vec<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -228,6 +353,7 @@ struct ResampleKey {
     size: (usize, usize),
     nearest: bool,
     alpha: bool,
+    gain: bool,
 }
 
 /// One image placed on screen.
@@ -273,6 +399,9 @@ fn dim_table() -> &'static [u8; 256] {
 /// pixels are dimmed.
 pub fn render(frame: &mut Frame, pages: &[Page<'_>], selection: Option<ScreenRect>, style: &Style) {
     frame.pixels.fill(pack(style.background));
+    if let Some(l) = &mut frame.hdr {
+        l.pixels.fill([0; 4]);
+    }
     let mut previous = std::mem::take(&mut frame.resampled);
     for (i, page) in pages.iter().enumerate() {
         let last = i + 1 == pages.len();
@@ -372,6 +501,10 @@ pub fn draw_label(frame: &mut Frame, label: &Label, margin: u32, pad: (u32, u32)
                 rgb = rgb.map(|c| c + (255 - c) * a / 255);
             }
             frame.pixels[i] = rgb[0] << 16 | rgb[1] << 8 | rgb[2];
+            // the plate covers whatever was drawn there for an HDR screen
+            if let Some(l) = &mut frame.hdr {
+                l.pixels[i] = [0; 4];
+            }
         }
     }
 }
@@ -424,6 +557,7 @@ fn draw_page(
     let (ow, oh) = if swapped { (dh, dw) } else { (dw, dh) };
     let scale = (ow as f64 / (s1 - s0)).max(oh as f64 / (t1 - t0));
     let nearest = scale >= style.nearest_above_zoom;
+    let with_gain = frame.hdr.is_some() && page.picture.has_gain();
     let level = if nearest { 0 } else { level_for(scale, (sw, sh)) };
     let div = f64::from(1u32 << level);
     let crop = [s0 / div, t0 / div, s1 / div, t1 / div];
@@ -434,6 +568,7 @@ fn draw_page(
         size: (ow, oh),
         nearest,
         alpha: page.picture.has_alpha,
+        gain: with_gain,
     };
 
     let resampled = match previous.iter().position(|r| r.key == key) {
@@ -442,19 +577,27 @@ fn draw_page(
         None => {
             // reuse an old region's allocation for the new one, but only for the last page: an
             // earlier page could take the region a later page still matches
-            let mut pixels = match if last { previous.pop() } else { None } {
-                Some(r) => r.pixels,
+            let (mut pixels, mut gains) = match if last { previous.pop() } else { None } {
+                Some(r) => (r.pixels, r.gains),
                 // zeroed by the OS as pages are touched, not written twice
-                None => vec![0u8; ow * oh * 4],
+                None => (vec![0u8; ow * oh * 4], Vec::new()),
             };
             pixels.resize(ow * oh * 4, 0);
-            resample(&mut frame.resizer, &page.picture.level(level), crop, (ow, oh), nearest, key.alpha, &mut pixels);
+            let (image, gain) = page.picture.level(level, with_gain);
+            resample(&mut frame.resizer, &image, crop, (ow, oh), nearest, key.alpha, &mut pixels);
+            match gain {
+                Some(g) => {
+                    gains.resize(ow * oh, 0);
+                    resample_gain(&mut frame.resizer, &g, crop, (ow, oh), nearest, &mut gains);
+                }
+                None => gains = Vec::new(),
+            }
             // scratch larger than the region it made (a large enlargement, a wide reduction) is
             // not kept for the next redraws
             if frame.resizer.size_of_internal_buffers() > 2 * pixels.len() {
                 frame.resizer.reset_internal_buffers();
             }
-            Resampled { key, pixels }
+            Resampled { key, pixels, gains }
         }
     };
     let out = &resampled.pixels;
@@ -477,32 +620,113 @@ fn draw_page(
     let tones = ToneTable::new(page.adjusts, 256);
     let dim = selection.filter(|s| s.width > 0.0 && s.height > 0.0).map(|s| (s, dim_table()));
     let width = frame.width as usize;
-    frame.pixels[y0 * width..y1 * width].par_chunks_mut(width).enumerate().for_each(|(j, row)| {
+    // for an HDR screen: the curve that fits the page's highlights into its headroom, and the
+    // scRGB value of SDR white
+    let hdr = frame.hdr.as_ref().filter(|_| with_gain).map(|l| {
+        let peak = page.picture.gain.as_ref().map_or(1.0, HdrGain::peak);
+        (ToneCurve::new(peak, l.target.headroom), l.target.sdr_white)
+    });
+    let gains = &resampled.gains;
+    let draw_row = |j: usize, row: &mut [u32], mut hdr_row: Option<&mut [[u16; 4]]>| {
         let y = y0 + j;
         let (base, step) = row_start(j as isize);
         for i in 0..dw {
             let x = x0 + i;
-            let k = (base + i as isize * step) as usize * 4;
+            let at = (base + i as isize * step) as usize;
+            let k = at * 4;
             let px = &out[k..k + 4];
             let mut rgb = [px[0], px[1], px[2]];
             if let Some(t) = &tones {
                 rgb = t.map8(rgb);
             }
-            if has_alpha && px[3] < 255 {
-                let bg = CHECKER[(x / CHECKER_CELL + y / CHECKER_CELL) & 1];
-                let a = px[3] as u32;
+            let toned = rgb;
+            let behind =
+                (has_alpha && px[3] < 255).then(|| (px[3], CHECKER[(x / CHECKER_CELL + y / CHECKER_CELL) & 1]));
+            if let Some((a, bg)) = behind {
+                let a = a as u32;
                 rgb = std::array::from_fn(|c| ((rgb[c] as u32 * a + bg[c] as u32 * (255 - a) + 127) / 255) as u8);
             }
+            let mut dimmed = false;
             if let Some((s, table)) = dim {
                 let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
                 if !(cx >= s.x && cx < s.x + s.width && cy >= s.y && cy < s.y + s.height) {
                     rgb = rgb.map(|c| table[c as usize]);
+                    dimmed = true;
                 }
             }
             row[x] = pack(rgb);
+            if let (Some(h), Some((curve, white))) = (hdr_row.as_deref_mut(), &hdr) {
+                h[x] = hdr_pixel(toned, behind, gains[at], dimmed, curve, *white);
+            }
         }
-    });
+    };
+    let rows = frame.pixels[y0 * width..y1 * width].par_chunks_mut(width);
+    match frame.hdr.as_mut().filter(|_| hdr.is_some()) {
+        Some(l) => rows
+            .zip(l.pixels[y0 * width..y1 * width].par_chunks_mut(width))
+            .enumerate()
+            .for_each(|(j, (row, h))| draw_row(j, row, Some(h))),
+        None => rows.enumerate().for_each(|(j, row)| draw_row(j, row, None)),
+    }
     Some(resampled)
+}
+
+/// One pixel of a page drawn for an HDR screen, in scRGB: the 8-bit colour (after the tone
+/// adjustments) brightened by its gain, over the checkerboard `behind` it (alpha and colour)
+/// when translucent, dimmed outside a selection, fitted to the screen by `curve`, with SDR white
+/// at `white`.
+fn hdr_pixel(
+    rgb: [u8; 3],
+    behind: Option<(u8, [u8; 3])>,
+    gain: u16,
+    dimmed: bool,
+    curve: &ToneCurve,
+    white: f32,
+) -> [u16; 4] {
+    let lin = linear_table();
+    let g = HdrGain::decode(gain);
+    let mut light = rgb.map(|c| lin[c as usize] * g);
+    if let Some((a, bg)) = behind {
+        let a = a as f32 / 255.0;
+        light = std::array::from_fn(|c| light[c] * a + lin[bg[c] as usize] * (1.0 - a));
+    }
+    if dimmed {
+        light = light.map(|c| c * SELECTION_DIM as f32);
+    }
+    let [r, g, b] = curve.apply(light);
+    [f16_bits(r * white), f16_bits(g * white), f16_bits(b * white), F16_ONE]
+}
+
+/// sRGB value → linear light.
+fn linear_table() -> &'static [f32; 256] {
+    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| srgb_decode(i as f32 / 255.0)))
+}
+
+/// `v` as an IEEE half float (round to nearest even), saturating at the largest finite one;
+/// NaN becomes 0.
+fn f16_bits(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0;
+    }
+    let sign = ((v.to_bits() >> 16) & 0x8000) as u16;
+    let a = v.abs();
+    if a >= 65520.0 {
+        return sign | 0x7bff;
+    }
+    if a < 6.103_515_6e-5 {
+        // subnormal: a multiple of 2^-24 (rounding up to 1024 gives the smallest normal)
+        return sign | (a * 16_777_216.0).round_ties_even() as u16;
+    }
+    let bits = a.to_bits();
+    let exp = (bits >> 23) as i32 - 127 + 15;
+    let mant = bits & 0x7f_ffff;
+    let mut h = (exp as u32) << 10 | mant >> 13;
+    let rest = mant & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+        h += 1; // a carry out of the mantissa steps the exponent, as it should
+    }
+    sign | h as u16
 }
 
 /// Resamples `[x0, y0, x1, y1]` of `src` to `size` into `out` (RGBA8), reading only the part of
@@ -511,18 +735,52 @@ fn draw_page(
 fn resample(
     resizer: &mut Resizer,
     src: &ImageBuf,
+    crop: [f64; 4],
+    size: (usize, usize),
+    nearest: bool,
+    alpha: bool,
+    out: &mut [u8],
+) {
+    let src_size = (src.width(), src.height());
+    resample_window(resizer, (src.data(), src_size, PixelType::U8x4), crop, size, nearest, alpha, out);
+}
+
+/// [`resample`] for the gains of a picture: the same region to the same size.
+fn resample_gain(
+    resizer: &mut Resizer,
+    src: &HdrGain,
+    crop: [f64; 4],
+    size: (usize, usize),
+    nearest: bool,
+    out: &mut [u16],
+) {
+    let src_size = (src.width(), src.height());
+    let data = bytemuck::cast_slice(src.data());
+    resample_window(
+        resizer,
+        (data, src_size, PixelType::U16),
+        crop,
+        size,
+        nearest,
+        false,
+        bytemuck::cast_slice_mut(out),
+    );
+}
+
+fn resample_window(
+    resizer: &mut Resizer,
+    (data, (w, h), pixel_type): (&[u8], (u32, u32), PixelType),
     [x0, y0, x1, y1]: [f64; 4],
     (ow, oh): (usize, usize),
     nearest: bool,
     alpha: bool,
     out: &mut [u8],
 ) {
-    let (wx, ww) = source_window(x0, x1, ow, src.width());
-    let (wy, wh) = source_window(y0, y1, oh, src.height());
-    let full =
-        ImageRef::new(src.width(), src.height(), src.data(), PixelType::U8x4).expect("RGBA8 buffer matches its size");
+    let (wx, ww) = source_window(x0, x1, ow, w);
+    let (wy, wh) = source_window(y0, y1, oh, h);
+    let full = ImageRef::new(w, h, data, pixel_type).expect("buffer matches its size");
     let window = CroppedImage::new(&full, wx, wy, ww, wh).expect("window inside the image");
-    let mut dst = Image::from_slice_u8(ow as u32, oh as u32, out, PixelType::U8x4).expect("buffer of the output size");
+    let mut dst = Image::from_slice_u8(ow as u32, oh as u32, out, pixel_type).expect("buffer of the output size");
     let alg = if nearest { ResizeAlg::Nearest } else { ResizeAlg::Convolution(FilterType::Bilinear) };
     let opts =
         ResizeOptions::new().resize_alg(alg).crop(x0 - wx as f64, y0 - wy as f64, x1 - x0, y1 - y0).use_alpha(alpha);
@@ -846,7 +1104,7 @@ mod tests {
             dest: ScreenRect { x: 0.0, y: 0.0, width: 6.0, height: 4.0 },
         };
         render(&mut f, &[page], None, &Style::default());
-        assert_eq!(pic.level.lock().unwrap().as_ref().map(|l| l.0), Some(2), "drawn from the quarter-size level");
+        assert_eq!(pic.level.lock().unwrap().as_ref().map(|l| l.k), Some(2), "drawn from the quarter-size level");
         let direct = resample_whole(&img, [0.0, 0.0, 24.0, 16.0], (6, 4), false);
         for y in 0..4 {
             for x in 0..6 {
@@ -912,6 +1170,166 @@ mod tests {
         assert!(f.resampled[0].key.picture == other.id);
         f.keep_resampled(false);
         assert!(f.resampled.is_empty() && f.resizer.size_of_internal_buffers() == 0, "freed when no longer useful");
+    }
+
+    /// A w×h float-like picture: 8-bit grey `v` everywhere, with gain `g` (as stored) on the
+    /// right half, and its highlights reaching `peak`.
+    fn bright_right_half(w: u32, h: u32, v: u8, g: f32, peak: f32) -> Picture {
+        let img = ImageBuf::new(w, h, PixelFormat::Rgba8, [v, v, v, 255].repeat((w * h) as usize)).unwrap();
+        let gains = (0..h).flat_map(|_| (0..w).map(|x| if x >= w / 2 { HdrGain::encode(g) } else { 0 })).collect();
+        Picture::with_gain(&img, false, Some(&HdrGain::new(w, h, peak, gains).unwrap()))
+    }
+
+    fn f16_value(h: u16) -> f32 {
+        let (sign, exp, mant) = ((h >> 15) as i32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
+        let v = if exp == 0 { mant * 2f32.powi(-24) } else { (1.0 + mant / 1024.0) * 2f32.powi(exp - 15) };
+        if sign == 1 { -v } else { v }
+    }
+
+    #[test]
+    fn half_floats_round_to_nearest_and_saturate() {
+        for (v, bits) in [
+            (0.0, 0x0000),
+            (1.0, 0x3c00),
+            (-2.0, 0xc000),
+            (0.5, 0x3800),
+            (65504.0, 0x7bff),
+            (1e9, 0x7bff),
+            (f32::NAN, 0),
+            (6.103_515_6e-5, 0x0400),     // smallest normal
+            (5.960_464_5e-8, 0x0001),     // smallest subnormal
+            (1.0 + 1.0 / 2048.0, 0x3c00), // a tie rounds to even
+            (1.0 + 3.0 / 2048.0, 0x3c02),
+        ] {
+            assert_eq!(f16_bits(v), bits, "{v}");
+        }
+        for v in [0.001f32, 0.18, 1.7, 12.5, 333.3, 40000.0] {
+            assert!((f16_value(f16_bits(v)) / v - 1.0).abs() < 1.0 / 2048.0, "{v}");
+        }
+    }
+
+    #[test]
+    fn an_hdr_screen_gets_the_highlights_and_everything_else_at_sdr_white() {
+        let pic = bright_right_half(8, 4, 255, 4.0, 4.0);
+        let g = Geometry::new((8, 4), Orientation::Normal, &[]);
+        let page = |dest| Page { picture: &pic, uv: g.display_to_stored_uv(), adjusts: &[], dest };
+        let mut f = Frame::new(12, 4);
+        let target = HdrTarget { headroom: 5.0, sdr_white: 2.5 };
+        assert!(f.set_hdr(Some(target)));
+        assert!(!f.set_hdr(Some(target)), "unchanged");
+        let style = Style { background: [255, 0, 0], ..Style::default() };
+        render(&mut f, &[page(ScreenRect { x: 0.0, y: 0.0, width: 8.0, height: 4.0 })], None, &style);
+        let mut out = vec![[0u16; 4]; 12 * 4];
+        f.scrgb_into(0..f.height() as usize, &mut out);
+        let at = |out: &[[u16; 4]], x: usize, y: usize| out[y * 12 + x].map(f16_value);
+        // the 8-bit frame is what an SDR screen shows: both halves white
+        assert_eq!((f.rgb(1, 1), f.rgb(6, 1)), ([255; 3], [255; 3]));
+        // on the HDR screen: SDR white, the highlight 4x brighter (inside the headroom), and the
+        // background at SDR white too
+        assert_eq!(at(&out, 1, 1), [2.5, 2.5, 2.5, 1.0]);
+        assert_eq!(at(&out, 6, 1), [10.0, 10.0, 10.0, 1.0]);
+        assert_eq!(at(&out, 10, 1), [2.5, 0.0, 0.0, 1.0]);
+
+        // a screen with less headroom than the image: its peak is brought down to the screen's
+        f.set_hdr(Some(HdrTarget { headroom: 2.0, sdr_white: 1.0 }));
+        render(&mut f, &[page(ScreenRect { x: 0.0, y: 0.0, width: 8.0, height: 4.0 })], None, &style);
+        f.scrgb_into(0..f.height() as usize, &mut out);
+        let top = at(&out, 6, 1)[0];
+        assert!((top - 2.0).abs() < 0.01, "{top}");
+        assert_eq!(at(&out, 1, 1)[0], 1.0, "below the knee: unchanged");
+
+        // a selection dims outside it on the HDR screen as well
+        let sel = ScreenRect { x: 0.0, y: 0.0, width: 2.0, height: 2.0 };
+        render(&mut f, &[page(ScreenRect { x: 0.0, y: 0.0, width: 8.0, height: 4.0 })], Some(sel), &style);
+        f.scrgb_into(0..f.height() as usize, &mut out);
+        assert_eq!(at(&out, 1, 1)[0], 1.0);
+        assert!((at(&out, 1, 3)[0] - SELECTION_DIM as f32).abs() < 1e-3, "{:?}", at(&out, 1, 3));
+
+        // a label's plate covers the highlights under it
+        let label = Label { width: 2, height: 1, coverage: vec![0, 0] };
+        draw_label(&mut f, &label, 0, (2, 1));
+        f.scrgb_into(0..f.height() as usize, &mut out);
+        let plate = f.rgb(5, 3)[0];
+        assert!(plate < 100);
+        assert_eq!(
+            at(&out, 5, 3)[0],
+            f16_value(f16_bits(srgb_decode(plate as f32 / 255.0))),
+            "plate over the bright half"
+        );
+
+        // no HDR target: nothing kept for it, and scRGB is the 8-bit frame at 1.0
+        assert!(f.set_hdr(None));
+        render(&mut f, &[page(ScreenRect { x: 0.0, y: 0.0, width: 8.0, height: 4.0 })], None, &style);
+        f.scrgb_into(0..f.height() as usize, &mut out);
+        assert_eq!(at(&out, 6, 1), [1.0; 4]);
+    }
+
+    #[test]
+    fn scrgb_comes_a_strip_of_rows_at_a_time() {
+        let mut f = Frame::new(3, 4);
+        render(&mut f, &[], None, &Style { background: [255, 255, 255], ..Style::default() });
+        // a dark plate over the bottom-left corner: rows 2 and 3
+        draw_label(&mut f, &Label { width: 0, height: 0, coverage: vec![] }, 0, (1, 1));
+        let white = [F16_ONE; 4];
+        let mut out = vec![[7u16; 4]; 2 * 3];
+        f.scrgb_into(0..2, &mut out);
+        assert_eq!(out, [white; 6]);
+        f.scrgb_into(2..4, &mut out);
+        assert!(out[0][0] < F16_ONE && out[2] == white, "{out:?}");
+    }
+
+    #[test]
+    fn a_picture_without_gains_is_the_8_bit_frame_on_an_hdr_screen() {
+        let img = coords(4, 4);
+        let pic = Picture::new(&img, false);
+        let g = Geometry::new((4, 4), Orientation::Normal, &[]);
+        let mut f = Frame::new(4, 4);
+        f.set_hdr(Some(HdrTarget { headroom: 4.0, sdr_white: 2.0 }));
+        let page = Page {
+            picture: &pic,
+            uv: g.display_to_stored_uv(),
+            adjusts: &[],
+            dest: ScreenRect { x: 0.0, y: 0.0, width: 4.0, height: 4.0 },
+        };
+        render(&mut f, &[page], None, &Style::default());
+        assert!(f.hdr.as_ref().unwrap().pixels.iter().all(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn shrunk_highlights_come_from_a_gain_level_of_the_same_size() {
+        let pic = bright_right_half(64, 32, 200, 8.0, 8.0);
+        let g = Geometry::new((64, 32), Orientation::Normal, &[]);
+        let mut f = Frame::new(16, 8);
+        f.set_hdr(Some(HdrTarget { headroom: 16.0, sdr_white: 1.0 }));
+        let page = Page {
+            picture: &pic,
+            uv: g.display_to_stored_uv(),
+            adjusts: &[],
+            dest: ScreenRect { x: 0.0, y: 0.0, width: 16.0, height: 8.0 },
+        };
+        render(&mut f, &[page], None, &Style::default());
+        {
+            let level = pic.level.lock().unwrap();
+            let level = level.as_ref().unwrap();
+            assert_eq!(level.k, 2);
+            let gain = level.gain.as_ref().expect("gains kept with the level");
+            assert_eq!((gain.width(), gain.height()), (16, 8));
+        }
+        let mut out = vec![[0u16; 4]; 16 * 8];
+        f.scrgb_into(0..f.height() as usize, &mut out);
+        let lin = srgb_decode(200.0 / 255.0);
+        assert!((f16_value(out[3 * 16 + 2][0]) - lin).abs() < 1e-3, "left: no gain");
+        assert!((f16_value(out[3 * 16 + 13][0]) / (lin * 8.0) - 1.0).abs() < 2e-3, "right: 8x");
+        // drawn again without an HDR screen, the level drops the gains it no longer needs
+        f.set_hdr(None);
+        let page = Page {
+            picture: &pic,
+            uv: g.display_to_stored_uv(),
+            adjusts: &[],
+            dest: ScreenRect { x: 0.0, y: 0.0, width: 16.0, height: 8.0 },
+        };
+        render(&mut f, &[page], None, &Style::default());
+        assert!(pic.level.lock().unwrap().as_ref().unwrap().gain.is_none());
     }
 
     #[test]

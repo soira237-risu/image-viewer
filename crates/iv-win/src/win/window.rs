@@ -31,7 +31,7 @@ use windows::core::{PCWSTR, w};
 
 use super::app::App;
 use super::controls::scale;
-use super::{batch_window, controls, help, panel, session, settings_window};
+use super::{batch_window, controls, hdr, help, panel, session, settings_window};
 use crate::keymap::Keymap;
 use crate::raster::Frame;
 use crate::settings::{Settings, WindowPlacement};
@@ -41,6 +41,8 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// What the window shows; painting needs only this, so it works while the app is busy.
     static FRAME: RefCell<Frame> = RefCell::new(Frame::default());
+    /// The HDR monitor lookup and, while highlights are shown on one, the swap chain.
+    static OUTPUT: RefCell<hdr::Output> = RefCell::new(hdr::Output::default());
 }
 
 pub struct Options {
@@ -80,25 +82,68 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 /// Brings the frame up to date with the app, without draining its queues: draining can open a
 /// modal dialog, which must not happen while the frame is borrowed and the window unpainted.
-fn render(frame: &mut Frame) {
+fn render(hwnd: HWND, frame: &mut Frame) {
     APP.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(app) = guard.as_mut()
         {
             app.apply_pending_size();
-            app.render_if_dirty(frame);
+            OUTPUT.with(|o| {
+                let mut output = o.borrow_mut();
+                app.render_if_dirty(frame, &mut || output.target(hwnd));
+                for note in output.take_notes() {
+                    app.trace(&note);
+                }
+            });
         }
     });
 }
 
-/// Blits the frame. If the frame is busy (a paint nested inside another paint), the window is
-/// only validated, so the nested paint neither fails nor repeats forever.
+/// Passes what the HDR output noted to the trace, when the app is free to take it.
+fn trace_output_notes() {
+    let notes = OUTPUT.with(|o| o.borrow_mut().take_notes());
+    if notes.is_empty() {
+        return;
+    }
+    APP.with(|cell| {
+        if let Ok(guard) = cell.try_borrow()
+            && let Some(app) = guard.as_ref()
+        {
+            for note in &notes {
+                app.trace(note);
+            }
+        }
+    });
+}
+
+/// Runs `f` on the app if it is free, without draining its queues (inside a paint).
+fn with_app_free(f: impl FnOnce(&mut App)) {
+    APP.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(app) = guard.as_mut()
+        {
+            f(app);
+        }
+    });
+}
+
+/// Shows the frame: through the HDR swap chain when it was drawn for an HDR monitor, else blits
+/// it with GDI (and then lets go of a swap chain no longer needed). If the frame is busy (a
+/// paint nested inside another paint), the window is only validated, so the nested paint
+/// neither fails nor repeats forever.
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         FRAME.with(|f| {
             let Ok(f) = f.try_borrow() else { return };
+            if f.hdr().is_some() {
+                if OUTPUT.with(|o| o.borrow_mut().present(hwnd, &f)) {
+                    return;
+                }
+                // no swap chain there: drawn again for SDR at the next paint, GDI meanwhile
+                with_app_free(App::redraw);
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -124,9 +169,11 @@ fn paint(hwnd: HWND) {
                 &bmi,
                 DIB_RGB_COLORS,
             );
+            OUTPUT.with(|o| o.borrow_mut().release());
         });
         let _ = EndPaint(hwnd, &ps);
     }
+    trace_output_notes();
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -134,7 +181,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_PAINT => {
             FRAME.with(|f| {
                 if let Ok(mut frame) = f.try_borrow_mut() {
-                    render(&mut frame);
+                    render(hwnd, &mut frame);
                 }
             });
             paint(hwnd);
@@ -155,6 +202,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         // every pixel is painted from the frame
         WM_ERASEBKGND => LRESULT(1),
+        // HDR switched on or off, the SDR white level or the monitors changed: look again
+        WM_DISPLAYCHANGE => {
+            OUTPUT.with(|o| o.borrow_mut().forget());
+            with_app(App::redraw);
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        // onto another monitor, which may or may not be in HDR mode
+        WM_MOVE => {
+            if OUTPUT.with(|o| o.borrow_mut().moved(hwnd)) {
+                with_app(App::redraw);
+            }
+            match with_app(|app| app.on_message(hwnd, msg, wp, lp)).flatten() {
+                Some(r) => r,
+                None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
+        }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
             LRESULT(0)

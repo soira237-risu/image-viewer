@@ -5,6 +5,7 @@ pub mod app;
 pub mod batch_window;
 pub mod controls;
 pub mod dialogs;
+pub mod hdr;
 pub mod help;
 pub mod keys;
 pub mod label;
