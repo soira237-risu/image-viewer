@@ -59,6 +59,7 @@ const ID_OPEN_RELEASE: i32 = 121;
 const ID_THUMBNAILS_ON: i32 = 122;
 const ID_THUMBNAILS_OFF: i32 = 123;
 const ID_FRAME_COUNTER: i32 = 124;
+const ID_HDR_OUTPUT: i32 = 125;
 /// The dialog manager's OK (Enter) and Cancel (Esc); Cancel is also the Cancel button's id.
 const ID_OK: i32 = 1;
 const ID_CANCEL: i32 = 2;
@@ -197,6 +198,7 @@ struct Window {
     nearest: HWND,
     rtl: HWND,
     frame_counter: HWND,
+    hdr_output: HWND,
     sort: HWND,
     descending: HWND,
     at_end: HWND,
@@ -439,6 +441,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
         let nearest = field(top + 66, ID_NEAREST, false)?;
         let rtl = check(|s| s.spread_rtl, top + 98, ID_RTL)?;
         let frame_counter = check(|s| s.frame_counter_setting, top + 124, ID_FRAME_COUNTER)?;
+        let hdr_output = check(|s| s.hdr_output_setting, top + 150, ID_HDR_OUTPUT)?;
 
         page.set(NAVIGATION);
         label(|s| s.sort_by, top)?;
@@ -481,6 +484,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
             nearest,
             rtl,
             frame_counter,
+            hdr_output,
             sort,
             descending,
             at_end,
@@ -573,6 +577,7 @@ fn fill(s: &Settings) {
         controls::set_text(w.cache, &s.cache_mib.to_string());
         controls::set_checked(w.rtl, s.spread_right_to_left);
         controls::set_checked(w.frame_counter, s.frame_counter);
+        controls::set_checked(w.hdr_output, s.hdr_output);
         controls::set_checked(w.wheel, s.wheel_navigates);
         controls::set_checked(w.confirm_delete, s.confirm_delete);
         controls::set_checked(w.descending, s.sort_descending);
@@ -798,6 +803,7 @@ fn read(prev: &Settings) -> Settings {
         }
         s.spread_right_to_left = controls::checked(w.rtl);
         s.frame_counter = controls::checked(w.frame_counter);
+        s.hdr_output = controls::checked(w.hdr_output);
         s.wheel_navigates = controls::checked(w.wheel);
         s.confirm_delete = controls::checked(w.confirm_delete);
         s.sort_descending = controls::checked(w.descending);
@@ -855,7 +861,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let current = VALUE.with(|v| v.borrow().clone());
             match (id, code) {
                 (ID_PREFETCH | ID_CACHE | ID_NEAREST | ID_QUALITY, EN_CHANGE)
-                | (ID_RTL | ID_FRAME_COUNTER | ID_WHEEL | ID_CONFIRM_DELETE | ID_DESCENDING, BN_CLICKED)
+                | (
+                    ID_RTL | ID_FRAME_COUNTER | ID_HDR_OUTPUT | ID_WHEEL | ID_CONFIRM_DELETE | ID_DESCENDING,
+                    BN_CLICKED,
+                )
                 | (ID_LANGUAGE | ID_ZOOM | ID_SORT | ID_AT_END | ID_STARTUP, CBN_SELCHANGE) => {
                     changed(read(&current));
                 }
@@ -1288,6 +1297,27 @@ mod tests {
                 unsafe { DestroyWindow(w.hwnd).unwrap() };
             }
         }
+    }
+
+    #[test]
+    fn hdr_output_checkbox_round_trips_through_fill_and_read() {
+        controls::init_common_controls();
+        let w = create(HWND::default(), 96, &crate::i18n::EN).expect("settings window");
+        let box_hwnd = w.hdr_output;
+        WINDOW.with(|c| *c.borrow_mut() = Some(w));
+        let start = Settings::default();
+        opened(&start);
+        assert!(controls::checked(box_hwnd));
+        assert!(read(&start).hdr_output);
+
+        let mut off = start.clone();
+        off.hdr_output = false;
+        fill(&off);
+        assert!(!controls::checked(box_hwnd));
+        assert!(!read(&start).hdr_output);
+
+        let hwnd = WINDOW.with(|c| c.borrow_mut().take().unwrap().hwnd);
+        unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
     #[test]

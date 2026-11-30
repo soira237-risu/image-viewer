@@ -157,7 +157,7 @@ strings! {
     opt_decoding_speed_hint, opt_photon_noise, opt_photon_noise_hint,
     // the menu bar (titles with their Alt+letter), its command, and animations frame by frame
     menu_file, menu_edit, menu_view, menu_go, menu_animation, menu_help, menu_bar, play_pause, next_frame,
-    previous_frame, frame_number, frame_paused, frame_counter_setting,
+    previous_frame, frame_number, frame_paused, frame_counter_setting, hdr_output_setting,
 }
 
 impl Strings {
@@ -521,6 +521,7 @@ pub static KO: Strings = Strings {
     frame_number: "프레임 {n} / {total}",
     frame_paused: "일시정지",
     frame_counter_setting: "움직이는 이미지의 프레임 번호를 왼쪽 아래에 표시",
+    hdr_output_setting: "HDR 모니터에서 HDR 이미지 하이라이트 표시",
 };
 
 pub static EN: Strings = Strings {
@@ -818,6 +819,7 @@ pub static EN: Strings = Strings {
     frame_number: "Frame {n} / {total}",
     frame_paused: "paused",
     frame_counter_setting: "Show the frame number of animations in the bottom left",
+    hdr_output_setting: "Show HDR image highlights on HDR monitors",
 };
 
 #[cfg(test)]

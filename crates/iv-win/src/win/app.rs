@@ -2676,11 +2676,14 @@ impl App {
 
 /// Drawing and window messages.
 impl App {
-    /// Whether a picture on screen has highlights an HDR monitor shows brighter than GDI can.
+    /// Whether a picture on screen should show its highlights brighter than GDI can on an HDR
+    /// monitor (turned on in settings and at least one visible page carries a gain map).
     pub fn shows_highlights(&self) -> bool {
-        self.display
-            .as_ref()
-            .is_some_and(|d| d.picture.has_gain() || d.second.as_ref().is_some_and(|s| s.picture.has_gain()))
+        self.settings.hdr_output
+            && self
+                .display
+                .as_ref()
+                .is_some_and(|d| d.picture.has_gain() || d.second.as_ref().is_some_and(|s| s.picture.has_gain()))
     }
 
     /// Draws again from scratch at the next paint (the monitor changed under the window).
@@ -3151,5 +3154,59 @@ mod tests {
         assert!((f - 0.5).abs() < 1e-9);
         let (_, f) = spread_layout((1600, 1200), (800, 1200));
         assert!((f - 2.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hdr_output_setting_gates_hdr_rendering_and_monitor_lookup() {
+        let mut app = App::new(Keymap::defaults(), Trace::new(Instant::now(), false), Settings::default(), None, true);
+        app.viewport = (16, 16);
+        let img = ImageBuf::new(2, 2, PixelFormat::Rgba8, vec![255; 2 * 2 * 4]).unwrap();
+        let gain = iv_core::HdrGain::new(2, 2, 4.0, vec![iv_core::HdrGain::encode(4.0); 4]).unwrap();
+        let picture = Picture::with_gain(&img, false, Some(&gain));
+        app.display = Some(Display {
+            path: PathBuf::from("bright.exr"),
+            kind: Shown::Full,
+            view: ViewState::new((2, 2), (16, 16)),
+            picture,
+            stored: (2, 2),
+            orientation: Orientation::Normal,
+            playback: None,
+            second: None,
+            saved_edits: None,
+        });
+
+        let target = HdrTarget { headroom: 4.0, sdr_white: 2.5 };
+        let mut frame = Frame::new(16, 16);
+        let mut lookups = 0usize;
+
+        assert!(app.shows_highlights());
+        app.render_if_dirty(&mut frame, &mut || {
+            lookups += 1;
+            Some(target)
+        });
+        assert_eq!(frame.hdr(), Some(target));
+        assert_eq!(lookups, 1);
+
+        // turning HDR output off in settings switches back to SDR without probing the monitor
+        let mut off = Settings::default();
+        off.hdr_output = false;
+        app.handle_ui(UiEvent::SettingsChanged(off));
+        assert!(!app.shows_highlights());
+        app.render_if_dirty(&mut frame, &mut || {
+            lookups += 1;
+            Some(target)
+        });
+        assert_eq!(frame.hdr(), None);
+        assert_eq!(lookups, 1, "monitor lookup is skipped while HDR output is disabled");
+
+        // turning it back on restores the HDR layer on the next render
+        app.handle_ui(UiEvent::SettingsChanged(Settings::default()));
+        assert!(app.shows_highlights());
+        app.render_if_dirty(&mut frame, &mut || {
+            lookups += 1;
+            Some(target)
+        });
+        assert_eq!(frame.hdr(), Some(target));
+        assert_eq!(lookups, 2);
     }
 }
