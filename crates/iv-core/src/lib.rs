@@ -10,11 +10,13 @@ mod image;
 mod info;
 pub mod panic;
 mod source;
+mod tone;
 
 pub use cancel::CancelToken;
 pub use error::{Error, Result};
 pub use format::FormatId;
 pub use image::MAX_BUFFER_BYTES;
-pub use image::{ImageBuf, PixelFormat};
+pub use image::{ImageBuf, PixelFormat, srgb_decode, srgb_encode};
 pub use info::{ImageInfo, Orientation};
 pub use source::{Source, SourceReader};
+pub use tone::{HdrGain, ToneCurve, hdr_peak};

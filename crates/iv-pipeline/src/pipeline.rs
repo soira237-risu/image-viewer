@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use iv_codec::{Decoded, Registry};
-use iv_core::{CancelToken, Error, FormatId, ImageBuf, ImageInfo, PixelFormat};
+use iv_core::{CancelToken, Error, FormatId, HdrGain, ImageBuf, ImageInfo, PixelFormat, ToneCurve};
 use rayon::prelude::*;
 
 /// Longest side asked of a preview.
@@ -457,9 +457,11 @@ fn expected_bytes(info: &ImageInfo) -> u64 {
     frames_of(info).saturating_mul(pixel)
 }
 
-/// Pixel memory the cache keeps for `info`: 8-bit RGBA (see [`display_ready`]).
+/// Pixel memory the cache keeps for `info`: 8-bit RGBA (see [`display_ready`]), plus 16-bit
+/// gains for float images.
 fn cached_bytes(info: &ImageInfo) -> u64 {
-    frames_of(info).saturating_mul(4)
+    let per_pixel = if info.bits_per_channel > 16 { 6 } else { 4 };
+    frames_of(info).saturating_mul(per_pixel)
 }
 
 /// Pixels of every frame of `info` (one when the count is unknown).
@@ -471,15 +473,34 @@ fn frames_of(info: &ImageInfo) -> u64 {
 /// Pixels per parallel work item when converting.
 const CHUNK_PIXELS: usize = 64 * 1024;
 
-/// `img` as 8-bit RGBA: shared as it is when it already is, else converted in parallel.
+/// `img` as 8-bit RGBA: shared as it is when it already is, else converted in parallel (float
+/// pixels tone-mapped for an SDR screen, see [`ImageBuf::tone_curve`]).
 fn to_display(img: ImageBuf) -> ImageBuf {
+    to_display_hdr(img, false).0
+}
+
+/// [`to_display`], and with `gains` for a float image whose highlights were brought down, how
+/// much (so an HDR screen can show them).
+fn to_display_hdr(img: ImageBuf, gains: bool) -> (ImageBuf, Option<HdrGain>) {
     if img.format() == PixelFormat::Rgba8 {
-        return img;
+        return (img, None);
     }
-    ImageBuf::with_samples::<u8>(img.width(), img.height(), PixelFormat::Rgba8, |out| {
-        out.par_chunks_mut(CHUNK_PIXELS * 4).enumerate().for_each(|(i, chunk)| img.rgba8_into(i * CHUNK_PIXELS, chunk));
+    let peak = img.highlight_peak();
+    let curve = ToneCurve::new(peak, 1.0);
+    let rgba = ImageBuf::with_samples::<u8>(img.width(), img.height(), PixelFormat::Rgba8, |out| {
+        out.par_chunks_mut(CHUNK_PIXELS * 4)
+            .enumerate()
+            .for_each(|(i, chunk)| img.rgba8_into(i * CHUNK_PIXELS, chunk, &curve));
     })
-    .expect("an 8-bit copy is smaller than the image")
+    .expect("an 8-bit copy is smaller than the image");
+    if !(gains && curve.compresses()) {
+        return (rgba, None);
+    }
+    let mut data = vec![0u16; img.width() as usize * img.height() as usize];
+    data.par_chunks_mut(CHUNK_PIXELS)
+        .enumerate()
+        .for_each(|(i, chunk)| img.gains_into(i * CHUNK_PIXELS, chunk, &curve));
+    (rgba, HdrGain::new(img.width(), img.height(), peak, data).ok())
 }
 
 /// Whether every pixel of an RGBA8 image is fully opaque.
@@ -499,7 +520,7 @@ fn display_ready(mut d: Decoded) -> Decoded {
             // the first frame is the still image: keep sharing it
             d.image = anim.frames[0].image.clone();
         }
-        None => d.image = to_display(d.image.clone()),
+        None => (d.image, d.hdr) = to_display_hdr(d.image.clone(), true),
     }
     if d.info.has_alpha {
         let opaque = match &d.animation {

@@ -41,7 +41,7 @@ use crate::edit::{
 use crate::i18n::{Strings, fill};
 use crate::keymap::{Chord, Keymap};
 use crate::panel::{PanelAction, PanelContext, PanelState, typed_resize};
-use crate::raster::{self, Frame, Page, Picture, Style};
+use crate::raster::{self, Frame, HdrTarget, Page, Picture, Style};
 use crate::settings::Settings;
 use crate::trace::Trace;
 use crate::update::{self, Failure, Outcome};
@@ -867,9 +867,11 @@ impl App {
         let same_image = self.display.as_ref().is_some_and(|d| d.path == cur.path);
         let shown = self.display.as_ref().filter(|_| same_image).map(|d| d.kind);
 
-        let (image, info, kind) = match (&cur.full, &cur.preview, &cur.info) {
-            (Some(full), _, _) if shown != Some(Shown::Full) => (&full.image, &full.info, Shown::Full),
-            (None, Some(preview), Some(info)) if shown.is_none() => (preview, info, Shown::Preview),
+        let (image, info, kind, gain) = match (&cur.full, &cur.preview, &cur.info) {
+            (Some(full), _, _) if shown != Some(Shown::Full) => {
+                (&full.image, &full.info, Shown::Full, full.hdr.as_ref())
+            }
+            (None, Some(preview), Some(info)) if shown.is_none() => (preview, info, Shown::Preview, None),
             _ => {
                 // the full image is up already, e.g. shown while flipping past it with a key
                 // held (that display does not play): start its animation now that it is current
@@ -887,7 +889,7 @@ impl App {
             }
         };
         let t = Instant::now();
-        let picture = Picture::new(image, info.has_alpha);
+        let picture = Picture::with_gain(image, info.has_alpha, gain);
         self.trace.mark(&format!(
             "{} ready {}x{} in {:.1} ms",
             if kind == Shown::Full { "image" } else { "preview" },
@@ -962,7 +964,7 @@ impl App {
                 let (total, fraction) = spread_layout(main_size, size);
                 d.second = Some(Second {
                     path: partner,
-                    picture: Picture::new(&page.image, page.info.has_alpha),
+                    picture: Picture::with_gain(&page.image, page.info.has_alpha, page.hdr.as_ref()),
                     stored: (page.info.width, page.info.height),
                     orientation: page.info.orientation,
                     size,
@@ -1009,7 +1011,7 @@ impl App {
             path,
             kind: Shown::Full,
             view: ViewState::opened(info.display_size(), self.viewport, self.settings.zoom_on_open),
-            picture: Picture::new(&decoded.image, info.has_alpha),
+            picture: Picture::with_gain(&decoded.image, info.has_alpha, decoded.hdr.as_ref()),
             stored: (info.width, info.height),
             orientation: info.orientation,
             playback: None,
@@ -2674,8 +2676,36 @@ impl App {
 
 /// Drawing and window messages.
 impl App {
-    /// Redraws the frame if the state changed since the last paint.
-    pub fn render_if_dirty(&mut self, frame: &mut Frame) {
+    /// Whether a picture on screen should show its highlights brighter than GDI can on an HDR
+    /// monitor (turned on in settings and at least one visible page carries a gain map).
+    pub fn shows_highlights(&self) -> bool {
+        self.settings.hdr_output
+            && self
+                .display
+                .as_ref()
+                .is_some_and(|d| d.picture.has_gain() || d.second.as_ref().is_some_and(|s| s.picture.has_gain()))
+    }
+
+    /// Draws again from scratch at the next paint (the monitor changed under the window).
+    pub fn redraw(&mut self) {
+        self.invalidate();
+    }
+
+    /// Redraws the frame if the state changed since the last paint. `hdr` tells how an HDR
+    /// monitor under the window shows light; it is asked only while a picture with highlights
+    /// is on screen.
+    pub fn render_if_dirty(&mut self, frame: &mut Frame, hdr: &mut dyn FnMut() -> Option<HdrTarget>) {
+        let target = if self.shows_highlights() { hdr() } else { None };
+        if frame.set_hdr(target) {
+            self.dirty = true;
+            self.trace.mark(&match target {
+                Some(t) => format!(
+                    "drawing highlights for HDR: headroom {:.2}, SDR white {:.2} scRGB",
+                    t.headroom, t.sdr_white
+                ),
+                None => "drawing for SDR".into(),
+            });
+        }
         if !self.dirty && (frame.width(), frame.height()) == self.viewport {
             return;
         }
@@ -3049,7 +3079,13 @@ mod tests {
         };
         let frames =
             delays_ms.iter().map(|ms| AnimationFrame { image: frame(), delay: Duration::from_millis(*ms) }).collect();
-        Arc::new(Decoded { info, image: frame(), animation: Some(Animation { frames }), color_managed: false })
+        Arc::new(Decoded {
+            info,
+            image: frame(),
+            animation: Some(Animation { frames }),
+            color_managed: false,
+            hdr: None,
+        })
     }
 
     #[test]
@@ -3118,5 +3154,59 @@ mod tests {
         assert!((f - 0.5).abs() < 1e-9);
         let (_, f) = spread_layout((1600, 1200), (800, 1200));
         assert!((f - 2.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hdr_output_setting_gates_hdr_rendering_and_monitor_lookup() {
+        let mut app = App::new(Keymap::defaults(), Trace::new(Instant::now(), false), Settings::default(), None, true);
+        app.viewport = (16, 16);
+        let img = ImageBuf::new(2, 2, PixelFormat::Rgba8, vec![255; 2 * 2 * 4]).unwrap();
+        let gain = iv_core::HdrGain::new(2, 2, 4.0, vec![iv_core::HdrGain::encode(4.0); 4]).unwrap();
+        let picture = Picture::with_gain(&img, false, Some(&gain));
+        app.display = Some(Display {
+            path: PathBuf::from("bright.exr"),
+            kind: Shown::Full,
+            view: ViewState::new((2, 2), (16, 16)),
+            picture,
+            stored: (2, 2),
+            orientation: Orientation::Normal,
+            playback: None,
+            second: None,
+            saved_edits: None,
+        });
+
+        let target = HdrTarget { headroom: 4.0, sdr_white: 2.5 };
+        let mut frame = Frame::new(16, 16);
+        let mut lookups = 0usize;
+
+        assert!(app.shows_highlights());
+        app.render_if_dirty(&mut frame, &mut || {
+            lookups += 1;
+            Some(target)
+        });
+        assert_eq!(frame.hdr(), Some(target));
+        assert_eq!(lookups, 1);
+
+        // turning HDR output off in settings switches back to SDR without probing the monitor
+        let mut off = Settings::default();
+        off.hdr_output = false;
+        app.handle_ui(UiEvent::SettingsChanged(off));
+        assert!(!app.shows_highlights());
+        app.render_if_dirty(&mut frame, &mut || {
+            lookups += 1;
+            Some(target)
+        });
+        assert_eq!(frame.hdr(), None);
+        assert_eq!(lookups, 1, "monitor lookup is skipped while HDR output is disabled");
+
+        // turning it back on restores the HDR layer on the next render
+        app.handle_ui(UiEvent::SettingsChanged(Settings::default()));
+        assert!(app.shows_highlights());
+        app.render_if_dirty(&mut frame, &mut || {
+            lookups += 1;
+            Some(target)
+        });
+        assert_eq!(frame.hdr(), Some(target));
+        assert_eq!(lookups, 2);
     }
 }

@@ -177,6 +177,8 @@ pub struct Settings {
     /// While an animation is shown, its frame number (and whether it is paused) in the bottom
     /// left corner.
     pub frame_counter: bool,
+    /// Show highlights of floating-point images above SDR white on monitors in HDR mode.
+    pub hdr_output: bool,
 }
 
 /// The main window's restored (not maximised, not full-screen) rectangle in workspace
@@ -249,6 +251,7 @@ impl Default for Settings {
             wheel_navigates: false,
             confirm_delete: true,
             frame_counter: true,
+            hdr_output: true,
         }
     }
 }
@@ -387,6 +390,9 @@ mod tests {
         assert!(partial.frame_counter, "the frame number shows unless turned off");
         std::fs::write(&path, "frame_counter = false\n").unwrap();
         assert!(!Settings::load(&path).0.frame_counter);
+        assert!(partial.hdr_output, "HDR highlights show unless turned off");
+        std::fs::write(&path, "hdr_output = false\n").unwrap();
+        assert!(!Settings::load(&path).0.hdr_output);
 
         std::fs::write(&path, "cache_mib = 1\nsave_quality = 0\nnearest_above_zoom = 1000.0\n").unwrap();
         let (clamped, _) = Settings::load(&path);

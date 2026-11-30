@@ -76,6 +76,37 @@ fn foreground_load_reports_probe_then_ready_and_then_hits_the_cache() {
     assert!(Arc::ptr_eq(&hit, &d), "same decoded image, no re-decode");
 }
 
+/// `testdata/jxl/float-hdr.jxl` (4×2 float, linear light up to 12): kept as 8-bit pixels for an
+/// SDR screen, with the highlights tone-mapped instead of clipped and their gains kept for an HDR
+/// screen.
+#[test]
+fn float_images_are_kept_tone_mapped_with_their_hdr_gain() {
+    let path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/jxl/float-hdr.jxl"));
+    let (p, rx) = pipeline(u64::MAX, 1);
+    assert!(p.request(&path, &[]).is_none());
+    let d = ready_for(&rx, &path);
+    assert_eq!(d.image.format(), iv_core::PixelFormat::Rgba8);
+    let gain = d.hdr.as_ref().expect("highlights above SDR white leave a gain");
+    assert_eq!((gain.width(), gain.height()), (4, 2));
+    assert!(gain.peak() >= 12.0 && gain.peak() < 14.0, "{}", gain.peak());
+    assert_eq!(d.memory_size(), 4 * 2 * 4 + 4 * 2 * 2);
+
+    // what the decoder gave, in linear light, is the 8-bit pixel's light times its gain
+    let float =
+        iv_codec::default_registry().decode_unmanaged(&Source::from_path(&path), &CancelToken::never()).unwrap();
+    let src: &[f32] = bytemuck::cast_slice(float.image.data());
+    let lin = |v: u8| iv_core::srgb_decode(v as f32 / 255.0);
+    for (i, (s, o)) in src.as_chunks::<4>().0.iter().zip(d.image.data().as_chunks::<4>().0).enumerate() {
+        let g = iv_core::HdrGain::decode(gain.data()[i]);
+        for c in 0..3 {
+            let back = lin(o[c]) * g;
+            // 8-bit steps: within half a step of the 8-bit value, scaled by the gain
+            let tolerance = 0.01 * g + s[c].max(0.0) * 0.02;
+            assert!((back - s[c].max(0.0)).abs() <= tolerance, "pixel {i} channel {c}: {back} vs {}", s[c]);
+        }
+    }
+}
+
 #[test]
 fn neighbours_are_prefetched_and_then_served_instantly() {
     let dir = tempfile::tempdir().unwrap();

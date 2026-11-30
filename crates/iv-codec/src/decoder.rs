@@ -1,4 +1,4 @@
-use iv_core::{CancelToken, FormatId, ImageBuf, ImageInfo, Result, Source};
+use iv_core::{CancelToken, FormatId, HdrGain, ImageBuf, ImageInfo, Result, Source};
 
 /// Static description of a decoder.
 #[derive(Clone, Debug)]
@@ -25,18 +25,21 @@ pub struct Decoded {
     pub animation: Option<Animation>,
     /// Pixels were converted from the embedded ICC profile to sRGB.
     pub color_managed: bool,
+    /// For float pixels that the viewer's pipeline reduced to 8 bits for an SDR screen: how much
+    /// each pixel was darkened, so an HDR screen can show the highlights. Decoders leave it out.
+    pub hdr: Option<HdrGain>,
 }
 
 impl Decoded {
     pub fn still(info: ImageInfo, image: ImageBuf) -> Self {
-        Self { info, image, animation: None, color_managed: false }
+        Self { info, image, animation: None, color_managed: false, hdr: None }
     }
 
     /// Pixel memory held, counting every animation frame once.
     pub fn memory_size(&self) -> usize {
         match &self.animation {
             Some(a) => a.frames.iter().map(|f| f.image.memory_size()).sum(),
-            None => self.image.memory_size(),
+            None => self.image.memory_size() + self.hdr.as_ref().map_or(0, HdrGain::memory_size),
         }
     }
 }
