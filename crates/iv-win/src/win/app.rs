@@ -354,6 +354,9 @@ pub struct App {
     menu_bar_shown: bool,
     /// The frame counter's text as last rasterised, the DPI it was rasterised at, and the result.
     frame_label: Option<(String, u32, raster::Label)>,
+    /// The pieces frame counters are put together from: a playing animation changes its counter
+    /// on every frame, and only digits not drawn before at this DPI are rasterised.
+    frame_label_pieces: super::label::LabelCache,
 }
 
 fn file_name(p: &Path) -> String {
@@ -452,6 +455,7 @@ impl App {
             menu_bar: None,
             menu_bar_shown: false,
             frame_label: None,
+            frame_label_pieces: Default::default(),
         }
     }
 
@@ -1315,13 +1319,7 @@ impl App {
 
     fn open_dialog(&mut self) {
         let Some(hwnd) = self.hwnd else { return };
-        let mut patterns: Vec<String> =
-            FormatId::ALL.iter().flat_map(|f| f.extensions().iter().map(|e| format!("*.{e}"))).collect();
-        patterns.extend(iv_pipeline::archive::extensions().map(|e| format!("*.{e}")));
-        let filters = [
-            Filter { name: self.t().filter_images.into(), patterns: patterns.join(";") },
-            Filter { name: self.t().filter_all.into(), patterns: "*.*".into() },
-        ];
+        let filters = dialogs::viewer_filters(self.t().filter_images, self.t().filter_all);
         if let Some(path) = dialogs::open_file(hwnd, &filters) {
             self.open(path);
         }
@@ -2739,7 +2737,7 @@ impl App {
         if let Some(text) = self.frame_counter_text() {
             let dpi = self.dpi();
             if self.frame_label.as_ref().is_none_or(|(t, d, _)| *t != text || *d != dpi) {
-                self.frame_label = super::label::rasterise(&text, dpi).map(|l| (text, dpi, l));
+                self.frame_label = self.frame_label_pieces.label(&text, dpi).map(|l| (text, dpi, l));
             }
             if let Some((_, _, label)) = &self.frame_label {
                 let px = |v: i32| super::controls::scale(v, dpi) as u32;

@@ -149,6 +149,29 @@ impl Layout {
         }
         dpi
     }
+
+    /// Places every control at `dpi` where `stretch` moves its 96-DPI rectangle, all in one
+    /// go (for a window that can be resized: `stretch` hands out the room beyond its design).
+    pub fn place(&self, dpi: u32, stretch: impl Fn([i32; 4]) -> [i32; 4]) {
+        unsafe {
+            let Ok(mut batch) = BeginDeferWindowPos(self.items.len() as i32) else { return };
+            for (h, rect) in &self.items {
+                let [x, y, w, hh] = stretch(*rect).map(|v| scale(v, dpi));
+                match DeferWindowPos(batch, *h, None, x, y, w, hh, SWP_NOZORDER | SWP_NOACTIVATE) {
+                    Ok(next) => batch = next,
+                    // the batch is gone: each control on its own
+                    Err(_) => {
+                        for (h, rect) in &self.items {
+                            let [x, y, w, hh] = stretch(*rect).map(|v| scale(v, dpi));
+                            let _ = MoveWindow(*h, x, y, w, hh, true);
+                        }
+                        return;
+                    }
+                }
+            }
+            let _ = EndDeferWindowPos(batch);
+        }
+    }
 }
 
 pub fn set_text(hwnd: HWND, text: &str) {

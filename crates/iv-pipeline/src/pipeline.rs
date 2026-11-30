@@ -375,11 +375,6 @@ impl Shared {
             if st.in_flight.get(&job.path).is_some_and(|t| t.same(&cancel)) {
                 st.in_flight.remove(&job.path);
             }
-            if job.kind == Kind::Foreground
-                && let Some(i) = st.foreground_running.iter().position(|(_, t)| t.same(&cancel))
-            {
-                st.foreground_running.remove(i);
-            }
             // the file was written while this decode ran: its pixels may be the old ones
             let result = match st.stale.iter().position(|t| t.same(&cancel)) {
                 Some(i) => {
@@ -432,13 +427,21 @@ impl Shared {
                 }
             }
         };
+        if let Some(e) = event {
+            (self.sink)(e);
+        }
+        // A foreground decode holds its quick-browse slot until its result is announced: the
+        // next image may start only now, so it can never be announced (or shown) before this one.
+        if kind == Kind::Foreground {
+            let mut st = self.lock();
+            if let Some(i) = st.foreground_running.iter().position(|(_, t)| t.same(&cancel)) {
+                st.foreground_running.remove(i);
+            }
+        }
         // freed budget lets a waiting prefetch start; a finished foreground decode lets the next
         // quick-browse image start; a load queued above needs a worker
         if reserved > 0 || kind == Kind::Foreground || requeued {
             self.wake.notify_all();
-        }
-        if let Some(e) = event {
-            (self.sink)(e);
         }
     }
 }

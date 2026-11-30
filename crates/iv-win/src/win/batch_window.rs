@@ -106,9 +106,10 @@ const STATUS_COLUMN: i32 = 200;
 /// The right column: the preview and the conversion's options.
 const RIGHT_X: i32 = MARGIN + LEFT_W + 16;
 const RIGHT_W: i32 = WIDTH - MARGIN - RIGHT_X;
+const PREVIEW_Y: i32 = 16;
 const PREVIEW_H: i32 = 204;
 /// The two lines under the preview, and below them the box that makes it show the conversion.
-const INFO_Y: i32 = 16 + PREVIEW_H + 8;
+const INFO_Y: i32 = PREVIEW_Y + PREVIEW_H + 8;
 const RIGHT_LABEL_W: i32 = 116;
 const RIGHT_FIELD_X: i32 = RIGHT_X + RIGHT_LABEL_W + 4;
 const NUMBER_W: i32 = 56;
@@ -209,8 +210,10 @@ struct Window {
     form: Vec<HWND>,
     /// Controls showing translated text.
     texts: Vec<(HWND, Text)>,
-    /// Every control, for laying the window out again on a DPI change.
+    /// Every control, for laying the window out again when its size or DPI changes.
     layout: controls::Layout,
+    /// The DPI the window is laid out for.
+    dpi: Cell<u32>,
 }
 
 /// What the preview pane shows: a picture, or a line saying why there is none.
@@ -365,6 +368,77 @@ fn column_widths(width: i32) -> [i32; 3] {
     [width - SIZE_COLUMN - STATUS_COLUMN - 20, SIZE_COLUMN, STATUS_COLUMN]
 }
 
+/// Sets the list's columns for a list `width` wide (96-DPI units) at `dpi`.
+fn fit_columns(list: HWND, width: i32, dpi: u32) {
+    for (i, width) in column_widths(width).into_iter().enumerate() {
+        let col = LVCOLUMNW { mask: LVCF_WIDTH, cx: controls::scale(width, dpi), ..Default::default() };
+        unsafe {
+            SendMessageW(list, LVM_SETCOLUMNW, Some(WPARAM(i)), Some(LPARAM(&col as *const _ as isize)));
+        }
+    }
+}
+
+/// Where a control designed at `r` (x, y, width, height in 96-DPI units) goes in a window
+/// `extra` units wider and taller than its design. The room is the file list's and the
+/// preview's: the left column gets half the width (its paths and lines widen, the Browse
+/// buttons move with their ends) and all the height below the source (the list grows, what is
+/// under it moves down); the right column moves over by that half and gets the other (lines
+/// reaching its edge widen) and the height below the preview's top (the preview grows, the
+/// options move down); the buttons keep to the bottom-right corner.
+fn stretched(r: [i32; 4], extra: (i32, i32)) -> [i32; 4] {
+    let [x, y, w, h] = r;
+    let (dx, dy) = (extra.0.max(0), extra.1.max(0));
+    let left_dx = dx / 2;
+    if y >= BUTTONS_Y {
+        return [x + dx, y + dy, w, h];
+    }
+    if x < RIGHT_X {
+        let (x, w) = match () {
+            _ if x >= BROWSE_X => (x + left_dx, w),
+            // a path field ends beside its Browse button; the other wide ones at the column's edge
+            _ if x + w >= BROWSE_X - 6 => (x, w + left_dx),
+            _ => (x, w),
+        };
+        let (y, h) = match () {
+            _ if y == LIST_Y => (y, h + dy),
+            _ if y > LIST_Y => (y + dy, h),
+            _ => (y, h),
+        };
+        [x, y, w, h]
+    } else {
+        let w = if x + w >= WIDTH - MARGIN { w + dx - left_dx } else { w };
+        let (y, h) = match () {
+            _ if y == PREVIEW_Y => (y, h + dy),
+            _ => (y + dy, h),
+        };
+        [x + left_dx, y, w, h]
+    }
+}
+
+/// Lays the window out for its client area of `client` pixels (no smaller than its design:
+/// the extra room goes where [`stretched`] says). The list's file column takes its new width,
+/// and a preview pane of a new size is made again once the size has settled.
+fn arrange(w: &Window, client: (i32, i32)) {
+    let dpi = w.dpi.get();
+    let unscale = |v: i32| v * 96 / dpi as i32;
+    let extra = ((unscale(client.0) - WIDTH).max(0), (unscale(client.1) - HEIGHT).max(0));
+    let pane = pane_size(w.preview);
+    w.layout.place(dpi, |r| stretched(r, extra));
+    fit_columns(w.list, stretched([MARGIN, LIST_Y, LEFT_W, LIST_H], extra)[2], dpi);
+    if pane_size(w.preview) != pane {
+        schedule(w.hwnd, PREVIEW_TIMER, PREVIEW_DELAY_MS);
+    }
+}
+
+/// The window's client area in pixels.
+fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+    }
+    (r.right, r.bottom)
+}
+
 fn set_column(list: HWND, index: usize, title: &str, width: Option<i32>, insert: bool) {
     let mut text = wide(title);
     let mut col = LVCOLUMNW {
@@ -429,7 +503,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings, choices: Vec<FormatChoice>
             ..Default::default()
         };
         RegisterClassW(&pane_class);
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX;
         let ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
         let mut r = RECT { left: 0, top: 0, right: controls::scale(WIDTH, dpi), bottom: controls::scale(HEIGHT, dpi) };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, ex, dpi);
@@ -544,7 +618,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings, choices: Vec<FormatChoice>
         }
         let status = line(MARGIN, PROGRESS_Y + 20, LEFT_W)?;
 
-        let preview = b.add(w!("iv-batch-preview"), "", 0, RIGHT_X, 16, RIGHT_W, PREVIEW_H, 0)?;
+        let preview = b.add(w!("iv-batch-preview"), "", 0, RIGHT_X, PREVIEW_Y, RIGHT_W, PREVIEW_H, 0)?;
         let info = [line(RIGHT_X, INFO_Y, RIGHT_W)?, line(RIGHT_X, INFO_Y + 20, RIGHT_W)?];
         let show_result = check(|s| s.batch_preview_result_check, RIGHT_X, INFO_Y + 44, RIGHT_W, ID_SHOW_RESULT)?;
         let y = OPTIONS_Y;
@@ -621,6 +695,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings, choices: Vec<FormatChoice>
             form: form.into_inner(),
             texts: texts.into_inner(),
             layout: b.finish(),
+            dpi: Cell::new(dpi),
         };
         show_options(&window);
         Ok(window)
@@ -1020,19 +1095,25 @@ pub fn set_language(s: &'static Strings) {
     }
 }
 
-/// The folder picker for the source (`id` [`ID_BROWSE_SOURCE`]) or the output folder, starting
-/// at what the field holds; the choice goes into the field.
+/// The picker for the source (`id` [`ID_BROWSE_SOURCE`]) or the output folder, starting at what
+/// the field holds; the choice goes into the field. The source's lists the pictures in each
+/// folder, so the user sees what a folder holds before choosing it (or one file or archive).
 fn browse(hwnd: HWND, id: i32) {
     let field = WINDOW.with(|w| w.borrow().as_ref().map(|w| if id == ID_BROWSE_SOURCE { w.source } else { w.out }));
     let Some(field) = field else { return };
     let s = STRINGS.with(Cell::get);
-    let title = if id == ID_BROWSE_SOURCE { s.pick_source_folder } else { s.pick_output_folder };
     let current = controls::long_text(field);
-    let current = current.trim().trim_matches('"');
-    let start = Some(Path::new(current)).filter(|p| p.is_dir());
-    if let Some(folder) = dialogs::pick_folder(hwnd, title, start) {
+    let current = Path::new(current.trim().trim_matches('"'));
+    let chosen = if id == ID_BROWSE_SOURCE {
+        let start = Some(current).filter(|p| p.exists());
+        let filters = dialogs::viewer_filters(s.filter_images, s.filter_all);
+        dialogs::pick_folder_or_file(hwnd, s.pick_source_folder, s.pick_this_folder, &filters, start)
+    } else {
+        dialogs::pick_folder(hwnd, s.pick_output_folder, Some(current).filter(|p| p.is_dir()))
+    };
+    if let Some(chosen) = chosen {
         // setting the text reports EN_CHANGE, which brings the fields and the list up to date
-        controls::set_text(field, &folder.display().to_string());
+        controls::set_text(field, &chosen.display().to_string());
     }
 }
 
@@ -1199,18 +1280,39 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             post_ui(UiEvent::BatchClosed);
             LRESULT(0)
         }
+        WM_SIZE => {
+            WINDOW.with(|w| {
+                if let Some(w) = w.borrow().as_ref().filter(|w| w.hwnd == hwnd) {
+                    arrange(w, client_size(hwnd));
+                }
+            });
+            LRESULT(0)
+        }
+        // no smaller than the design: everything fits there
+        WM_GETMINMAXINFO => {
+            let dpi = WINDOW.with(|w| w.borrow().as_ref().map(|w| w.dpi.get()));
+            if let Some(dpi) = dpi {
+                let mut r =
+                    RECT { left: 0, top: 0, right: controls::scale(WIDTH, dpi), bottom: controls::scale(HEIGHT, dpi) };
+                unsafe {
+                    let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
+                    let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+                    let _ = AdjustWindowRectExForDpi(&mut r, style, false, ex, dpi);
+                    let info = &mut *(lp.0 as *mut MINMAXINFO);
+                    info.ptMinTrackSize.x = r.right - r.left;
+                    info.ptMinTrackSize.y = r.bottom - r.top;
+                }
+            }
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             WINDOW.with(|w| {
                 if let Some(w) = w.borrow().as_ref() {
                     SYNCING.with(|c| c.set(true));
                     let dpi = w.layout.dpi_changed(hwnd, wp, lp);
-                    for (i, width) in column_widths(LEFT_W).into_iter().enumerate() {
-                        let col = LVCOLUMNW { mask: LVCF_WIDTH, cx: controls::scale(width, dpi), ..Default::default() };
-                        let col = LPARAM(&col as *const _ as isize);
-                        unsafe {
-                            SendMessageW(w.list, LVM_SETCOLUMNW, Some(WPARAM(i)), Some(col));
-                        }
-                    }
+                    w.dpi.set(dpi);
+                    // the size Windows suggests may be more than the design: the room is handed out
+                    arrange(w, client_size(hwnd));
                     SYNCING.with(|c| c.set(false));
                 }
             });
@@ -1227,6 +1329,7 @@ mod tests {
     use super::*;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{DT_SINGLELINE, GetDC, ReleaseDC, ScreenToClient};
+    use windows::Win32::UI::Controls::LVM_GETCOLUMNWIDTH;
     use windows::Win32::UI::Controls::{LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, PBM_GETPOS, PBM_GETRANGE};
     use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -1763,6 +1866,69 @@ mod tests {
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
     }
 
+    /// Resizing the window gives the room to the file list and the preview: the buttons keep to
+    /// the corner, the file column widens, and the window cannot be made smaller than its design.
+    #[test]
+    fn a_larger_window_gives_the_list_and_the_preview_the_room() {
+        let hwnd = open();
+        let rect = |h: HWND| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(h, &mut r).unwrap() };
+            let mut corners = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+            for p in &mut corners {
+                unsafe { assert!(ScreenToClient(hwnd, p).as_bool()) };
+            }
+            RECT { left: corners[0].x, top: corners[0].y, right: corners[1].x, bottom: corners[1].y }
+        };
+        let file_column = |list: HWND| unsafe { SendMessageW(list, LVM_GETCOLUMNWIDTH, Some(WPARAM(0)), None).0 };
+        let (list, preview, close_button, before_column) = with(|w| {
+            (
+                rect(w.list),
+                rect(w.preview),
+                rect(unsafe { GetDlgItem(Some(hwnd), ID_CLOSE).unwrap() }),
+                file_column(w.list),
+            )
+        });
+        let mut window = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut window).unwrap() };
+        let (ww, wh) = (window.right - window.left, window.bottom - window.top);
+        // the window resized as the user would: larger by 300 x 200 pixels (at 96 DPI), as far as
+        // the screen allows (Windows keeps a resizable window within it)
+        unsafe {
+            SetWindowPos(hwnd, None, 0, 0, ww + 300, wh + 200, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap()
+        };
+        let (cw, ch) = client_size(hwnd);
+        let (dx, dy) = (cw - WIDTH, ch - HEIGHT);
+        assert!(dx > 0 && dy > 0, "the window grew: {cw}x{ch}");
+        let (left_dx, right_dx) = (dx / 2, dx - dx / 2);
+        with(|w| {
+            let (l, p) = (rect(w.list), rect(w.preview));
+            assert_eq!(
+                (l.right - l.left, l.bottom - l.top),
+                (list.right - list.left + left_dx, list.bottom - list.top + dy)
+            );
+            assert_eq!(
+                (p.left, p.right - p.left, p.bottom - p.top),
+                (preview.left + left_dx, preview.right - preview.left + right_dx, preview.bottom - preview.top + dy)
+            );
+            assert_eq!(
+                file_column(w.list),
+                before_column + left_dx as isize,
+                "the file column takes the list's new width"
+            );
+        });
+        let c = rect(unsafe { GetDlgItem(Some(hwnd), ID_CLOSE).unwrap() });
+        assert_eq!((c.left, c.top), (close_button.left + dx, close_button.top + dy), "the buttons keep to the corner");
+        // the smallest size it can be dragged to is the design
+        let mut info = MINMAXINFO::default();
+        unsafe { SendMessageW(hwnd, WM_GETMINMAXINFO, None, Some(LPARAM(&mut info as *mut _ as isize))) };
+        assert_eq!((info.ptMinTrackSize.x, info.ptMinTrackSize.y), (ww, wh));
+        // and back to it, everything is where it was
+        unsafe { SetWindowPos(hwnd, None, 0, 0, ww, wh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap() };
+        with(|w| assert_eq!((rect(w.list), rect(w.preview), file_column(w.list)), (list, preview, before_column)));
+        close();
+    }
+
     /// The window as it is built at 100, 125, 150 and 200 % in both languages (hidden, never
     /// shown): every label, check box, button and format name fits on one line in its control,
     /// no two controls overlap, everything is inside the window, the list's columns fill it
@@ -1774,12 +1940,14 @@ mod tests {
             let px = |v: i32| controls::scale(v, dpi);
             for s in [&crate::i18n::KO, &crate::i18n::EN] {
                 let w = create(HWND::default(), dpi, s, choices()).expect("batch window");
-                let client = RECT { left: 0, top: 0, right: px(WIDTH), bottom: px(HEIGHT) };
                 let check_w = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, dpi) };
                 let arrow_w = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
-                // with each format's own options showing in turn
-                for (index, choice) in w.choices.iter().enumerate() {
-                    let at = format!("{} at {dpi} DPI, {}", s.batch_title, choice.format);
+                // as designed and resized larger, with each format's own options showing in turn
+                let sizes = |c| [(c, (0, 0)), (c, (360, 240)), (c, (1, 999))];
+                for ((index, choice), extra) in w.choices.iter().enumerate().flat_map(sizes) {
+                    let client = RECT { left: 0, top: 0, right: px(WIDTH + extra.0), bottom: px(HEIGHT + extra.1) };
+                    arrange(&w, (client.right, client.bottom));
+                    let at = format!("{} at {dpi} DPI, {}, {extra:?} larger", s.batch_title, choice.format);
                     unsafe { SendMessageW(w.format, CB_SETCURSEL, Some(WPARAM(index)), None) };
                     show_options(&w);
                     let all: Vec<Placed> = placed(&w).into_iter().filter(|c| c.style & WS_VISIBLE.0 != 0).collect();
@@ -1824,6 +1992,8 @@ mod tests {
                         }
                     }
                 }
+                // the checks below are on the window as designed: its tightest
+                arrange(&w, (px(WIDTH), px(HEIGHT)));
                 let at = format!("{} at {dpi} DPI", s.batch_title);
                 // the columns: all three inside the list, leaving the vertical scroll bar its room
                 let columns: i32 = column_widths(LEFT_W).iter().map(|c| px(*c)).sum();

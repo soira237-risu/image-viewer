@@ -4,19 +4,21 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::Foundation::{COLORREF, E_NOTIMPL, HWND, S_OK};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+    FDE_OVERWRITE_RESPONSE, FDE_SHAREVIOLATION_RESPONSE, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
+    FileSaveDialog, IFileDialog, IFileDialogControlEvents, IFileDialogControlEvents_Impl, IFileDialogCustomize,
+    IFileDialogEvents, IFileDialogEvents_Impl, IFileOpenDialog, IFileSaveDialog, IShellItem,
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE,
     MessageBoxW,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, ComObject, Interface, PCWSTR, Ref, Result, implement};
 
 use super::wide;
 
@@ -76,6 +78,125 @@ pub fn pick_folder(owner: HWND, title: &str, start: Option<&Path>) -> Option<Pat
             }
         }
         dlg.Show(Some(owner)).ok()?;
+        item_path(&dlg.GetResult().ok()?)
+    }
+}
+
+/// The filters of an Open dialog for what the viewer opens: every image format and archive
+/// (named `images`), then all files (named `all`).
+pub fn viewer_filters(images: &str, all: &str) -> [Filter; 2] {
+    let mut patterns: Vec<String> =
+        iv_core::FormatId::ALL.iter().flat_map(|f| f.extensions().iter().map(|e| format!("*.{e}"))).collect();
+    patterns.extend(iv_pipeline::archive::extensions().map(|e| format!("*.{e}")));
+    [Filter { name: images.into(), patterns: patterns.join(";") }, Filter { name: all.into(), patterns: "*.*".into() }]
+}
+
+/// Id of the "Select this folder" button [`pick_folder_or_file`] adds to the dialog.
+const SELECT_FOLDER: u32 = 1;
+
+/// Listens to the dialog of [`pick_folder_or_file`]: its "Select this folder" button takes the
+/// folder the dialog shows and closes it. The dialog calls it only on the thread showing it.
+#[implement(IFileDialogEvents, IFileDialogControlEvents)]
+#[derive(Default)]
+struct FolderButton {
+    chosen: RefCell<Option<PathBuf>>,
+}
+
+impl IFileDialogEvents_Impl for FolderButton_Impl {
+    fn OnFileOk(&self, _: Ref<IFileDialog>) -> Result<()> {
+        Ok(())
+    }
+    fn OnFolderChanging(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn OnFolderChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+        Ok(())
+    }
+    fn OnSelectionChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+        Ok(())
+    }
+    // the dialog's own handling
+    fn OnShareViolation(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_SHAREVIOLATION_RESPONSE> {
+        Err(E_NOTIMPL.into())
+    }
+    fn OnTypeChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+        Ok(())
+    }
+    fn OnOverwrite(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_OVERWRITE_RESPONSE> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+impl IFileDialogControlEvents_Impl for FolderButton_Impl {
+    fn OnItemSelected(&self, _: Ref<IFileDialogCustomize>, _: u32, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn OnButtonClicked(&self, dialog: Ref<IFileDialogCustomize>, id: u32) -> Result<()> {
+        if id != SELECT_FOLDER {
+            return Ok(());
+        }
+        let dialog: IFileDialog = dialog.ok()?.cast()?;
+        // a place with no folder on disk (This PC, a library) cannot be converted: the dialog
+        // stays open
+        let Some(folder) = item_path(&unsafe { dialog.GetFolder() }?) else { return Ok(()) };
+        *self.chosen.borrow_mut() = Some(folder);
+        unsafe { dialog.Close(S_OK) }
+    }
+    fn OnCheckButtonToggled(&self, _: Ref<IFileDialogCustomize>, _: u32, _: BOOL) -> Result<()> {
+        Ok(())
+    }
+    fn OnControlActivating(&self, _: Ref<IFileDialogCustomize>, _: u32) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// An Open dialog that picks a folder or a file, titled `title` and starting at `start` (a
+/// folder, or a file selected in its folder). Unlike [`pick_folder`] it lists the files in
+/// each folder (those of `filters`), so the user can see the pictures in a folder before
+/// choosing it: Open picks the selected file, and the added button labelled `select_folder`
+/// the folder being shown. `None` when cancelled.
+pub fn pick_folder_or_file(
+    owner: HWND,
+    title: &str,
+    select_folder: &str,
+    filters: &[Filter],
+    start: Option<&Path>,
+) -> Option<PathBuf> {
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dlg.GetOptions().ok()?;
+        dlg.SetOptions(options | FOS_FORCEFILESYSTEM).ok()?;
+        let s = specs(filters);
+        dlg.SetFileTypes(&s.specs).ok()?;
+        let t = wide(title);
+        let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
+        let custom: IFileDialogCustomize = dlg.cast().ok()?;
+        let label = wide(select_folder);
+        custom.AddPushButton(SELECT_FOLDER, PCWSTR(label.as_ptr())).ok()?;
+        let (folder, file) = match start {
+            Some(p) if p.is_dir() => (Some(p), None),
+            Some(p) if p.is_file() => (p.parent(), p.file_name()),
+            _ => (None, None),
+        };
+        if let Some(dir) = folder {
+            let d = wide(&dir.to_string_lossy());
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(d.as_ptr()), None) {
+                let _ = dlg.SetFolder(&item);
+            }
+        }
+        if let Some(name) = file {
+            let n = wide(&name.to_string_lossy());
+            let _ = dlg.SetFileName(PCWSTR(n.as_ptr()));
+        }
+        let events = ComObject::new(FolderButton::default());
+        let listener: IFileDialogEvents = events.to_interface();
+        let cookie = dlg.Advise(&listener).ok()?;
+        let shown = dlg.Show(Some(owner));
+        let _ = dlg.Unadvise(cookie);
+        if let Some(folder) = events.chosen.take() {
+            return Some(folder);
+        }
+        shown.ok()?;
         item_path(&dlg.GetResult().ok()?)
     }
 }

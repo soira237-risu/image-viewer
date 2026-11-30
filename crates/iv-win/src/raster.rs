@@ -294,6 +294,50 @@ pub struct Label {
     pub coverage: Vec<u8>,
 }
 
+/// A piece of a line of text rasterised on its own: its glyphs drawn `pad` pixels in from the
+/// left of `ink`, which leaves that much room on both sides for glyphs that reach past their
+/// cells, and `advance`, how far the next piece starts after this one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub ink: Label,
+    pub pad: u32,
+    pub advance: u32,
+}
+
+impl Label {
+    /// `pieces` set one after another, each `advance` after the one before, as the line they
+    /// make looks rasterised at once (GDI places glyphs at whole-pixel advances, without
+    /// kerning): ink reaching into a neighbour's cell is laid over it as overlapping glyphs are,
+    /// each covering what the others leave uncovered, and what reaches past either end of the
+    /// line is cut off. Pieces in one font share a height; a shorter one is padded below.
+    pub fn joined(pieces: &[&Piece]) -> Label {
+        let width = pieces.iter().map(|p| p.advance).sum::<u32>();
+        let height = pieces.iter().map(|p| p.ink.height).max().unwrap_or(0);
+        let mut coverage = vec![0u8; width as usize * height as usize];
+        let mut origin = 0i64;
+        for p in pieces {
+            for (y, row) in p.ink.coverage.chunks_exact(p.ink.width.max(1) as usize).enumerate() {
+                for (i, &a) in row.iter().enumerate() {
+                    let x = origin + i as i64 - i64::from(p.pad);
+                    if a > 0 && (0..i64::from(width)).contains(&x) {
+                        let c = &mut coverage[y * width as usize + x as usize];
+                        *c = over(*c, a);
+                    }
+                }
+            }
+            origin += i64::from(p.advance);
+        }
+        Label { width, height, coverage }
+    }
+}
+
+/// Coverage `a` and `b` of one pixel by two glyphs laid over each other: `b` covers what `a`
+/// leaves uncovered.
+fn over(a: u8, b: u8) -> u8 {
+    let (a, b) = (u32::from(a), u32::from(b));
+    (a + b - (a * b + 127) / 255) as u8
+}
+
 /// Share of the light behind a label's plate that still shows through it, out of 256.
 const PLATE_SHOWS: u32 = 96;
 
@@ -617,6 +661,32 @@ mod tests {
         let mut tiny = Frame::new(5, 3);
         draw_label(&mut tiny, &label, 4, (2, 1));
         draw_label(&mut tiny, &Label { width: 0, height: 0, coverage: vec![] }, 0, (0, 0));
+    }
+
+    #[test]
+    fn pieces_join_at_their_advances_and_overhanging_ink_is_laid_over_the_neighbour() {
+        let piece = |width, pad, advance, coverage: Vec<u8>| Piece {
+            ink: Label { width, height: coverage.len() as u32 / width, coverage },
+            pad,
+            advance,
+        };
+        // 2 wide, no room around it
+        let a = piece(2, 0, 2, vec![1, 2, 3, 4]);
+        let blank = piece(1, 0, 1, vec![0, 0]);
+        let short = piece(1, 0, 1, vec![9]);
+        let joined = Label::joined(&[&a, &blank, &short]);
+        assert_eq!((joined.width, joined.height), (4, 2));
+        assert_eq!(joined.coverage, vec![1, 2, 0, 9, 3, 4, 0, 0]);
+        // a glyph reaching one pixel into the next cell and one before the line's start: the
+        // first is laid over the neighbour's ink, the second cut off
+        let reaching = piece(5, 1, 3, vec![255, 10, 20, 30, 128]);
+        let next = piece(3, 1, 1, vec![0, 128, 0]);
+        let joined = Label::joined(&[&reaching, &next]);
+        assert_eq!((joined.width, joined.height), (4, 1));
+        assert_eq!(joined.coverage, vec![10, 20, 30, over(128, 128)]);
+        assert_eq!(over(128, 128), 192);
+        assert_eq!((over(0, 77), over(77, 0), over(255, 3)), (77, 77, 255));
+        assert_eq!(Label::joined(&[]).coverage, Vec::<u8>::new());
     }
 
     #[test]

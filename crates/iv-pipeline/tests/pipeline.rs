@@ -194,6 +194,19 @@ fn wait_until_running(p: &Pipeline) {
     }
 }
 
+/// The path of the next image announced as decoded.
+fn next_ready(rx: &Receiver<PipelineEvent>) -> PathBuf {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left).expect("event before timeout") {
+            PipelineEvent::Ready { path, .. } => return path,
+            PipelineEvent::Failed { path, error, .. } => panic!("{}: {error}", path.display()),
+            _ => {}
+        }
+    }
+}
+
 fn readies(rx: &Receiver<PipelineEvent>) -> Vec<PathBuf> {
     rx.try_iter()
         .filter_map(|e| match e {
@@ -312,7 +325,7 @@ impl iv_codec::Decoder for Gate {
 }
 
 fn gated_pipeline(prefix: &'static str, budget: u64, workers: usize) -> (Pipeline, Receiver<PipelineEvent>, Gated) {
-    gated_pipeline_at(prefix, false, budget, workers)
+    gated_pipeline_at(prefix, false, budget, workers, |_| {})
 }
 
 /// [`gated_pipeline`] holding the header probe instead of the decode when `in_probe` is set.
@@ -321,6 +334,7 @@ fn gated_pipeline_at(
     in_probe: bool,
     budget: u64,
     workers: usize,
+    also: impl Fn(&PipelineEvent) + Send + Sync + 'static,
 ) -> (Pipeline, Receiver<PipelineEvent>, Gated) {
     let gated = Gated::default();
     let mut reg = iv_codec::default_registry();
@@ -332,7 +346,7 @@ fn gated_pipeline_at(
         held: gated.held.clone(),
         in_probe,
     }));
-    let (p, rx) = pipeline_with(reg, budget, workers, |_| {});
+    let (p, rx) = pipeline_with(reg, budget, workers, also);
     (p, rx, gated)
 }
 
@@ -416,8 +430,15 @@ fn a_held_key_keeps_every_image_it_passes_while_decoding_one_at_a_time() {
             p
         })
         .collect();
-    // free prefetch workers that could take the newer requests beside the slow decode
-    let (p, rx, gate) = gated_pipeline("quick", u64::MAX, 3);
+    // free prefetch workers that could take the newer requests beside the slow decode, and a slow
+    // announcement of the passed image (its worker preempted on a busy machine): the newest image
+    // must still wait for it, or it would be announced, and shown, before the one passed
+    let slow = passed[0].clone();
+    let (p, rx, gate) = gated_pipeline_at("quick", false, u64::MAX, 3, move |e| {
+        if matches!(e, PipelineEvent::Ready { path, .. } if *path == slow) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
 
     p.request_quick(&passed[0]);
     gate.wait_for(1);
@@ -431,8 +452,7 @@ fn a_held_key_keeps_every_image_it_passes_while_decoding_one_at_a_time() {
 
     gate.open();
     // the image decoding when the key moved on is still shown, then the newest one
-    ready_for(&rx, &passed[0]);
-    ready_for(&rx, &files[0]);
+    assert_eq!([next_ready(&rx), next_ready(&rx)], [passed[0].clone(), files[0].clone()]);
     settle(&p);
     assert!(p.cached(&passed[0]).is_some(), "the passed image was kept");
     let more = readies(&rx);
@@ -750,7 +770,7 @@ fn an_image_too_big_to_prefetch_loads_when_the_user_moves_onto_it_while_it_is_pr
     let big = dir.path().join("held-big.png");
     image::RgbaImage::new(SIDE * 2, SIDE * 2).save(&big).unwrap();
     // four images' worth: over half of this budget, so not kept as a neighbour
-    let (p, rx, gate) = gated_pipeline_at("held", true, IMAGE_BYTES * 6, 1);
+    let (p, rx, gate) = gated_pipeline_at("held", true, IMAGE_BYTES * 6, 1, |_| {});
 
     p.request(&files[0], std::slice::from_ref(&big));
     ready_for(&rx, &files[0]);

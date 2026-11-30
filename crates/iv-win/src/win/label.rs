@@ -1,6 +1,10 @@
-//! Text drawn over the image (the frame number of an animation): GDI rasterises the line once,
-//! in the system's message font at the window's DPI, into a coverage mask that the renderer
-//! blends into the frame ([`crate::raster::draw_label`]).
+//! Text drawn over the image (the frame number of an animation): GDI rasterises it in the
+//! system's message font at the window's DPI into a coverage mask that the renderer blends into
+//! the frame ([`crate::raster::draw_label`]). A counter changes on every frame of a playing
+//! animation, so [`LabelCache`] rasterises each digit and each run of other text once and joins
+//! the pieces.
+
+use std::collections::HashMap;
 
 use std::ffi::c_void;
 
@@ -13,12 +17,78 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
 use windows::Win32::UI::WindowsAndMessaging::{NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS};
 
-use crate::raster::Label;
+use crate::raster::{Label, Piece};
+
+/// Pieces kept per [`LabelCache`] before it starts over (digits and a few words of a counter in
+/// one or two languages need far fewer).
+const MAX_PIECES: usize = 64;
+
+/// Rasterised pieces of text at one DPI: text that keeps changing in a few characters costs GDI
+/// work only for the pieces not seen before.
+#[derive(Default)]
+pub struct LabelCache {
+    dpi: u32,
+    pieces: HashMap<String, Piece>,
+}
+
+impl LabelCache {
+    /// `text` rasterised at `dpi` like [`rasterise`], from cached pieces. `None` when GDI cannot
+    /// rasterise a piece or `text` is empty.
+    pub fn label(&mut self, text: &str, dpi: u32) -> Option<Label> {
+        if dpi != self.dpi || self.pieces.len() > MAX_PIECES {
+            self.pieces.clear();
+            self.dpi = dpi;
+        }
+        let parts = pieces(text);
+        if parts.is_empty() {
+            return None;
+        }
+        for &p in &parts {
+            if !self.pieces.contains_key(p) {
+                self.pieces.insert(p.to_owned(), rasterise_piece(p, dpi)?);
+            }
+        }
+        let pieces: Vec<&Piece> = parts.iter().map(|&p| &self.pieces[p]).collect();
+        Some(Label::joined(&pieces))
+    }
+}
+
+/// `text` cut into the pieces [`LabelCache`] rasterises: every ASCII digit on its own, and each
+/// run of other characters whole.
+fn pieces(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if c.is_ascii_digit() {
+            if start < i {
+                out.push(&text[start..i]);
+            }
+            out.push(&text[i..i + 1]);
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
 
 /// `text` in white on black, as how much each pixel is covered. Grey anti-aliasing, not
 /// ClearType: the mask is one value per pixel, and the colour fringes would show on the plate.
 /// `None` when GDI cannot do it (the label is then left out).
 pub fn rasterise(text: &str, dpi: u32) -> Option<Label> {
+    render(text, dpi, |_| 0).map(|p| p.ink)
+}
+
+/// `text` as a [`Piece`] of a line: drawn with room on both sides for glyphs that reach past
+/// their cells (half the line's height each side, more than any font's overhang).
+fn rasterise_piece(text: &str, dpi: u32) -> Option<Piece> {
+    render(text, dpi, |height| height / 2)
+}
+
+/// `text` drawn `pad(height)` pixels in from the left of a bitmap that much wider on each side
+/// than its advance width.
+fn render(text: &str, dpi: u32, pad: impl Fn(u32) -> u32) -> Option<Piece> {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     if utf16.is_empty() {
         return None;
@@ -46,26 +116,27 @@ pub fn rasterise(text: &str, dpi: u32) -> Option<Label> {
         }
         let old_font = SelectObject(dc, font.into());
         let mut size = SIZE::default();
-        let label = if GetTextExtentPoint32W(dc, &utf16, &mut size).as_bool() && size.cx > 0 && size.cy > 0 {
-            draw(dc, &utf16, size)
+        let piece = if GetTextExtentPoint32W(dc, &utf16, &mut size).as_bool() && size.cx > 0 && size.cy > 0 {
+            let pad = pad(size.cy as u32);
+            draw(dc, &utf16, size, pad).map(|ink| Piece { ink, pad, advance: size.cx as u32 })
         } else {
             None
         };
         SelectObject(dc, old_font);
         let _ = DeleteDC(dc);
         let _ = DeleteObject(font.into());
-        label
+        piece
     }
 }
 
-/// Draws `text` (of extent `size`) on a black bitmap selected into `dc` and reads the coverage
-/// back from its green channel.
-unsafe fn draw(dc: windows::Win32::Graphics::Gdi::HDC, text: &[u16], size: SIZE) -> Option<Label> {
-    let (w, h) = (size.cx as u32, size.cy as u32);
+/// Draws `text` (of extent `size`) `pad` pixels in on a black bitmap `2 * pad` pixels wider,
+/// selected into `dc`, and reads the coverage back from its green channel.
+unsafe fn draw(dc: windows::Win32::Graphics::Gdi::HDC, text: &[u16], size: SIZE, pad: u32) -> Option<Label> {
+    let (w, h) = (size.cx as u32 + 2 * pad, size.cy as u32);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size.cx,
+            biWidth: w as i32,
             biHeight: -size.cy, // top-down rows
             biPlanes: 1,
             biBitCount: 32,
@@ -84,7 +155,7 @@ unsafe fn draw(dc: windows::Win32::Graphics::Gdi::HDC, text: &[u16], size: SIZE)
         let old = SelectObject(dc, bitmap.into());
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, COLORREF(0x00ff_ffff));
-        let drawn = TextOutW(dc, 0, 0, text).as_bool();
+        let drawn = TextOutW(dc, pad as i32, 0, text).as_bool();
         let _ = GdiFlush();
         let pixels = std::slice::from_raw_parts(bits as *const u32, w as usize * h as usize);
         let coverage = pixels.iter().map(|p| (p >> 8) as u8).collect();
@@ -107,5 +178,43 @@ mod tests {
         let large = rasterise("Frame 12 / 48", 192).expect("label at 192 DPI");
         assert!(large.height > small.height * 3 / 2 && large.width > small.width * 3 / 2);
         assert!(rasterise("", 96).is_none());
+    }
+
+    #[test]
+    fn a_counter_is_cut_into_digits_and_the_words_between_them() {
+        assert_eq!(pieces("Frame 12 / 48"), ["Frame ", "1", "2", " / ", "4", "8"]);
+        assert_eq!(pieces("7"), ["7"]);
+        assert_eq!(pieces("프레임 3 / 9 · 일시정지"), ["프레임 ", "3", " / ", "9", " · 일시정지"]);
+        assert!(pieces("").is_empty());
+    }
+
+    #[test]
+    fn a_label_from_cached_pieces_matches_the_line_rasterised_at_once() {
+        let mut cache = LabelCache::default();
+        for (text, dpi) in [
+            ("Frame 12 / 48", 96),
+            ("Frame 13 / 48", 96),
+            ("Frame 130 / 480 · paused", 144),
+            ("프레임 7 / 120 · 일시정지", 120),
+        ] {
+            let (joined, whole) = (cache.label(text, dpi).unwrap(), rasterise(text, dpi).unwrap());
+            assert_eq!((joined.width, joined.height), (whole.width, whole.height), "{text} at {dpi} DPI");
+            // ink reaching into a neighbour's cell is blended as GDI blends overlapping glyphs, up
+            // to its rounding
+            let off = joined.coverage.iter().zip(&whole.coverage).enumerate().max_by_key(|(_, (a, b))| a.abs_diff(**b));
+            if let Some((i, (a, b))) = off {
+                let (x, y) = (i as u32 % whole.width, i as u32 / whole.width);
+                assert!(a.abs_diff(*b) <= 2, "{text} at {dpi} DPI: ({x}, {y}) is {a}, drawn at once {b}");
+            }
+        }
+        // the next frames of a counter reuse what was rasterised: no new pieces
+        let mut cache = LabelCache::default();
+        cache.label("Frame 1 / 30", 96).unwrap();
+        cache.label("Frame 3 / 10", 96).unwrap();
+        let seen = cache.pieces.len();
+        cache.label("Frame 13 / 31", 96).unwrap();
+        cache.label("Frame 31 / 13", 96).unwrap();
+        assert_eq!(cache.pieces.len(), seen);
+        assert!(cache.label("", 96).is_none());
     }
 }
