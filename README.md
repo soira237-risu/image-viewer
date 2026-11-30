@@ -33,7 +33,7 @@ GitHub 릴리스에서 `image-viewer-<버전>-x86_64-windows.zip`을 받아 원�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1                  # 푼 zip 폴더 안에서: 그 파일들을, 그 밖에서: GitHub의 최신 릴리스를
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.3.0  # 특정 릴리스
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.4.0  # 특정 릴리스
 powershell -ExecutionPolicy Bypass -File install.ps1 -Zip <받은 zip>  # 받아 둔 zip (옆에 .sha256이 있으면 확인)
 ```
 
