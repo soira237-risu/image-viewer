@@ -32,8 +32,8 @@ Runs on Windows PowerShell 5.1 and PowerShell 7.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File install.ps1                 # in an unzipped release: that one; elsewhere: the latest
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.4.1
-powershell -ExecutionPolicy Bypass -File install.ps1 -Zip image-viewer-0.4.1-x86_64-windows.zip
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.5.0
+powershell -ExecutionPolicy Bypass -File install.ps1 -Zip image-viewer-0.5.0-x86_64-windows.zip
 powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 #>
 [CmdletBinding()]

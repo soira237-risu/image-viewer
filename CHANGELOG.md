@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+## [0.5.0]
+
+실생활 HDR과 광색역 지원 완성(10/12비트 PQ·HLG AVIF, PNG `cICP`, Ultra HDR JPEG 게인맵, Windows 모니터 ICC 프로필 광색역 색 관리), 그리고 시스템/다크/라이트 테마 선택과 편집·도움말 창 Win11 네이티브 닫기 단추 및 여백 정돈.
+
 ### 추가
 
 - 실생활 HDR 사진 보기: 10/12비트 PQ·HLG AVIF(`colr`/`nclx`)와 `cICP` 청크가 있는 PNG를 HDR로 디코드해 SDR 화면에서는 톤매핑, Windows HDR 모드 모니터에서는 하이라이트를 밝게 보여 줌. 광색역 SDR 코드 포인트(P3·BT.2020 …)는 색 관리로 sRGB에 맞춤

@@ -7,7 +7,7 @@ GPU 드라이버나 무거운 UI 툴킷 없이 순수 Win32 창으로 동작합�
 
 - **빠른 반응성**: 저해상도 미리보기 우선 표시, 방향 고려 나선형 미리 읽기, GC 없는 일정한 프레임
 - **폭넓은 형식**: JPEG, PNG/APNG, WebP, GIF, AVIF, HEIC, JPEG XL, TIFF, BMP, ICO, QOI, TGA, PNM, DDS, EXR, HDR, SVG, 카메라 RAW, 압축파일(ZIP/CBZ · 7z/CB7), ICC 색 관리
-- **HDR 지원**: 부동소수점 이미지(EXR · Radiance HDR · float JPEG XL)의 톤매핑 및 Windows HDR 모니터 하이라이트 출력(설정에서 켜고 끄기 가능)
+- **HDR · 광색역 지원**: 10/12비트 PQ·HLG AVIF, PNG `cICP`, Ultra HDR JPEG(게인맵), 부동소수점 이미지(EXR · Radiance HDR · float JPEG XL)의 톤매핑 및 Windows HDR 모니터 하이라이트 출력, Windows 모니터 ICC 프로필 기반 Display P3·Adobe RGB 광색역 색 관리
 - **편집 및 변환**: 회전, 뒤집기, 자르기, 크기 변경, 밝기·대비·채도·감마 보정, 실행 취소/다시 실행, 확장자 바로잡기(`Ctrl+E`), 폴더 [일괄 변환](#일괄-변환)(`Ctrl+B` / `iv convert`)
 - **Windows 통합**: 무설치 포터블 실행, 연결 프로그램·탐색기 썸네일 원클릭 등록(관리자 권한 불필요), 한국어/English 지원
 
@@ -25,7 +25,7 @@ zip 안에 포함된 [`install.ps1`](scripts/install.ps1)을 실행하면 관리
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1                  # 푼 zip 설치 또는 최신 버전 업그레이드
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.4.1  # 특정 버전 설치
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.5.0  # 특정 버전 설치
 powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall       # 제거
 ```
 
