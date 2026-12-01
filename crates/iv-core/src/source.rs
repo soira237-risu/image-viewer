@@ -3,7 +3,13 @@ use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::Result;
+use crate::{Error, Result};
+
+/// Largest encoded source [`Source::read_all`] will load into memory at once (1 GiB).
+///
+/// Matches the archive entry and thumbnail size caps so a misnamed or hostile multi-gigabyte
+/// file fails cleanly instead of exhausting memory during probing or decoding.
+pub const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Where image bytes come from. Codecs never touch the filesystem directly, so archive entries,
 /// clipboard data and dropped buffers can later go through the same decoders.
@@ -75,12 +81,46 @@ impl Source {
         }
     }
 
-    /// The whole encoded content. File sources are read on every call (the OS page cache makes
-    /// repeats cheap); nothing is retained here, so memory accounting stays with the caller.
+    /// The whole encoded content, capped at [`MAX_SOURCE_BYTES`]. File sources are read on every
+    /// call (the OS page cache makes repeats cheap); nothing is retained here, so memory
+    /// accounting stays with the caller.
     pub fn read_all(&self) -> Result<Arc<[u8]>> {
+        self.read_all_limited(MAX_SOURCE_BYTES)
+    }
+
+    /// Reads the whole encoded content if it does not exceed `max_bytes`.
+    pub fn read_all_limited(&self, max_bytes: u64) -> Result<Arc<[u8]>> {
         match &self.kind {
-            SourceKind::File(p) => Ok(std::fs::read(p)?.into()),
-            SourceKind::Memory { bytes, .. } => Ok(bytes.clone()),
+            SourceKind::File(p) => {
+                let file = File::open(p)?;
+                let len = file.metadata()?.len();
+                if len > max_bytes {
+                    return Err(Error::decode(
+                        "source",
+                        format!("file is {len} bytes, over the {max_bytes}-byte limit"),
+                    ));
+                }
+                let mut bytes = Vec::new();
+                if let Ok(cap) = usize::try_from(len) {
+                    bytes
+                        .try_reserve_exact(cap)
+                        .map_err(|_| Error::decode("source", format!("cannot allocate {len} bytes for file")))?;
+                }
+                file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > max_bytes {
+                    return Err(Error::decode("source", format!("file exceeds the {max_bytes}-byte limit")));
+                }
+                Ok(bytes.into())
+            }
+            SourceKind::Memory { bytes, .. } => {
+                if bytes.len() as u64 > max_bytes {
+                    return Err(Error::decode(
+                        "source",
+                        format!("input is {} bytes, over the {max_bytes}-byte limit", bytes.len()),
+                    ));
+                }
+                Ok(bytes.clone())
+            }
         }
     }
 
@@ -175,5 +215,26 @@ mod tests {
         assert_eq!(s.display_name(), "a.PNG");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_all_limited_enforces_cap_for_memory_and_files() {
+        let mem = Source::from_bytes("a.bin", vec![7u8; 16]);
+        assert_eq!(mem.read_all_limited(16).unwrap().len(), 16);
+        assert!(matches!(mem.read_all_limited(15), Err(Error::Decode { codec: "source", .. })));
+
+        struct TempFile(PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("iv-core-source-limit-{}.bin", std::process::id()));
+        std::fs::write(&path, vec![9u8; 32]).unwrap();
+        let _guard = TempFile(path.clone());
+
+        let file_src = Source::from_path(&path);
+        assert_eq!(file_src.read_all_limited(32).unwrap().as_ref(), &[9u8; 32]);
+        assert!(matches!(file_src.read_all_limited(31), Err(Error::Decode { codec: "source", .. })));
     }
 }

@@ -17,3 +17,7 @@ iv-core.workspace = true
 iv-codec.workspace = true
 iv-ops.workspace = true
 iv-pipeline.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+tempfile.workspace = true

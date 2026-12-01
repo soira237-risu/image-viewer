@@ -99,6 +99,7 @@ cargo build --release --workspace
 ## 문서
 
 - [상세 가이드 (docs/GUIDE.md)](docs/GUIDE.md) — 전체 단축키, `settings.toml` 키, CLI 옵션, JPEG XL 세부 동작, 릴리스 절차
+- [로드맵 (docs/ROADMAP.md)](docs/ROADMAP.md) — 단계별 개선 계획
 - [변경 기록 (CHANGELOG.md)](CHANGELOG.md) — 버전별 변경 사항
 - [아키텍처 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) — 구조와 설계
 - [개발 규칙 (AGENTS.md)](AGENTS.md) — 빌드·테스트·캐시 관리 규칙
