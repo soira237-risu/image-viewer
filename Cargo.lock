@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "iv-cli"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "image",
  "iv-codec",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "iv-codec"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "avif-decode",
  "avif-parse",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "iv-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytemuck",
  "thiserror",
@@ -815,14 +815,14 @@ dependencies = [
 
 [[package]]
 name = "iv-libjxl"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "cmake",
 ]
 
 [[package]]
 name = "iv-ops"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytemuck",
  "fast_image_resize",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "iv-pipeline"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytemuck",
  "image",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "iv-thumb"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "image",
  "iv-codec",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "iv-win"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytemuck",
  "fast_image_resize",
