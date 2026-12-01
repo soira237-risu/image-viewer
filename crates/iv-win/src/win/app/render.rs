@@ -214,6 +214,7 @@ impl App {
                 self.run_command(if fitted { Command::ViewActualSize } else { Command::ViewFit }, false);
             }
             HudAction::ToggleEditPanel => self.run_command(Command::ViewToggleEditPanel, false),
+            HudAction::ToggleMetadata => self.run_command(Command::ViewToggleMetadata, false),
             HudAction::Settings => self.run_command(Command::AppSettings, false),
         }
     }
@@ -390,6 +391,7 @@ impl App {
             panel_open: self.panel.open,
             settings_open: self.settings_open,
             batch_open: self.batch_open,
+            meta_open: self.meta_open,
             menu_bar: self.menu_bar_shown,
             hud: self.hud_visible,
             has_image: self.display.is_some(),

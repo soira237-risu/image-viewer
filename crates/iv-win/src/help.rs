@@ -7,7 +7,7 @@ use crate::keymap::{Chord, Keymap};
 use crate::wheel::{WheelUse, wheel_use};
 
 /// Commands in the order the help lists them: files, browsing, view, editing, windows.
-const ORDER: [Command; 41] = [
+const ORDER: [Command; 42] = [
     Command::FileOpen,
     Command::FileSave,
     Command::FileSaveAs,
@@ -33,6 +33,7 @@ const ORDER: [Command; 41] = [
     Command::ViewToggleDirection,
     Command::ViewToggleMenuBar,
     Command::ViewToggleHud,
+    Command::ViewToggleMetadata,
     Command::AnimPlayPause,
     Command::AnimNextFrame,
     Command::AnimPrevFrame,

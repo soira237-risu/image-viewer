@@ -6,6 +6,7 @@
 
 - [지원 형식과 렌더링 세부](#지원-형식과-렌더링-세부)
 - [전체 단축키와 키맵](#전체-단축키와-키맵)
+- [이미지 정보 창 (`I`)](#이미지-정보-창-i)
 - [설정 (`settings.toml`)](#설정-settingstoml)
 - [일괄 변환 세부 옵션](#일괄-변환-세부-옵션)
 - [JPEG XL 저장](#jpeg-xl-저장)
@@ -67,6 +68,7 @@
 | `.` / `,` | 다음 / 이전 프레임 (일시정지 후 프레임 단위 이동) |
 | `Ctrl+M` | 메뉴 표시줄 보이기 / 숨기기 (`Alt`·`F10`으로도 접근) |
 | `Tab` | 플로팅 도구 모음(하단 캡슐 바·좌우 화살표) 보이기 / 숨기기 |
+| `I` | 이미지 정보 창 (도구 모음의 `ⓘ` 단추와 같음; 아래 [이미지 정보 창](#이미지-정보-창-i)) |
 | 우클릭 | 전체 명령 메뉴 |
 | `F2` | 설정 |
 | `F1` | 단축키 도움말 |
@@ -92,6 +94,25 @@
 ```
 
 ---
+
+## 이미지 정보 창 (`I`)
+
+`I`, 플로팅 도구 모음의 `ⓘ` 단추, 또는 우클릭·보기 메뉴의 **이미지 정보**로 엽니다. 창을 연 채 사진을 넘기면 새 사진의 정보로 바로 바뀝니다. 정보는 창이 열려 있을 때만 읽으므로 평소 넘기기 속도에는 영향이 없습니다.
+
+| 탭 | 내용 |
+|---|---|
+| AI 생성 정보 | 왼쪽: 생성기·모델·시드·스텝·CFG·CFG 리스케일·샘플러·노이즈 스케줄·해상도·Variety+·SMEA/DYN·UC 프리셋·품질 태그·캐릭터 위치·바이브·정보 출처, **시드 복사**·**파라미터 복사**. 오른쪽: 프롬프트(NAIS3 파트가 있으면 `[고정]`·`[가변]`·`[디테일]`·`[전체 프롬프트]`), 네거티브 프롬프트(UC), 캐릭터 프롬프트(`#1 (0.30, 0.50)` 위치와 캐릭터별 UC). 각 칸의 **복사** 단추 |
+| 파일 · EXIF | 이름·경로·파일 크기·형식·디코더, 크기·색 깊이·투명도·프레임 수·방향·색 프로필 이름·다이내믹 레인지(SDR, HDR PQ/HLG, Ultra HDR 게인 맵, 부동소수점), 카메라 EXIF(제조사·모델·렌즈·촬영 날짜·노출·조리개·ISO·초점 거리·소프트웨어·만든 사람·저작권·GPS·고도) |
+| 원본 | 파일의 모든 텍스트 메타데이터(PNG `tEXt`·`zTXt`·`iTXt`, JPEG 주석, EXIF 텍스트 필드, 스텔스 원문)와 XMP. JSON은 들여쓰기해 보여 주고 **전체 복사**로 한 번에 복사 |
+
+AI 정보는 다음 순서로 찾습니다.
+
+1. NovelAI PNG 텍스트 청크(`Comment` JSON + `Description`·`Software`·`Source`)와 NAIS3의 `nais3-params`/`nais2-params`(JSON 또는 base64 JSON의 `promptParts`)
+2. WebP·JPEG의 EXIF `UserComment`·`ImageDescription`·`XPComment` 또는 XMP에 든 NovelAI JSON
+3. Stable Diffusion WebUI(A1111·Forge) `parameters`(PNG 청크 또는 EXIF `UserComment`), ComfyUI `prompt`·`workflow`
+4. 스텔스 정보: PNG와 무손실 WebP 픽셀의 최하위 비트. 열 단위(x 바깥, y 안쪽)로 읽은 비트를 MSB부터 묶어 `stealth_pngcomp`(gzip)·`stealth_pnginfo`(평문) 알파판, `stealth_rgbcomp`·`stealth_rgbinfo` RGB판을 찾고, 32비트 길이 뒤의 JSON(또는 WebUI `parameters`)을 읽음. 뷰어는 이미 디코드한 픽셀을 넘겨 파일을 다시 디코드하지 않음. 손실 WebP·JPEG는 최하위 비트가 남지 않아 찾지 않음
+
+손상된 압축 데이터나 잘못된 JSON은 오류 없이 건너뛰고 원본 탭에 원문을 남깁니다.
 
 ## 설정 (`settings.toml`)
 

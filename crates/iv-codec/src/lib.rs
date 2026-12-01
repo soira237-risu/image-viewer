@@ -12,13 +12,17 @@ mod builtin {
     #[cfg(windows)]
     pub mod wic;
 }
+pub mod ai_meta;
 mod avif_encode;
 pub mod cicp;
 pub mod color;
 mod decoder;
 pub mod encode;
 pub mod exif_edit;
+pub mod inflate;
+pub mod json;
 mod jxl_encode;
+pub mod metadata;
 mod registry;
 pub mod sniff;
 pub(crate) mod ultrahdr;
@@ -35,6 +39,7 @@ pub use builtin::svg::SvgDecoder;
 pub use builtin::wic::WicDecoder;
 pub use color::DisplayProfile;
 pub use decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo};
+pub use metadata::Metadata;
 pub use registry::{Identified, Registry};
 
 /// A registry with every built-in decoder registered.

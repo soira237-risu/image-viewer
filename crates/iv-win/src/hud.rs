@@ -19,6 +19,8 @@ pub enum HudAction {
     RotateCw,
     ToggleFit,
     ToggleEditPanel,
+    /// The image info window (AI generation data, EXIF).
+    ToggleMetadata,
     Settings,
 }
 
@@ -194,7 +196,13 @@ pub fn layout(input: &HudInput<'_>) -> HudLayout {
     let gap = s(8);
     let btn_size = s(28);
     let btn_gap = s(4);
-    let actions = [HudAction::RotateCw, HudAction::ToggleFit, HudAction::ToggleEditPanel, HudAction::Settings];
+    let actions = [
+        HudAction::RotateCw,
+        HudAction::ToggleFit,
+        HudAction::ToggleEditPanel,
+        HudAction::ToggleMetadata,
+        HudAction::Settings,
+    ];
     let buttons_w = actions.len() as i32 * btn_size + (actions.len() as i32 - 1) * btn_gap;
     let badge_w = if input.hdr_active { s(34) } else { 0 };
     let badge_h = s(18);
@@ -317,6 +325,7 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
             HudAction::RotateCw => draw_rotate_icon(frame, rect, icon_col, dpi),
             HudAction::ToggleFit => draw_fit_icon(frame, rect, input.is_fitted, icon_col, dpi),
             HudAction::ToggleEditPanel => draw_sliders_icon(frame, rect, icon_col, dpi),
+            HudAction::ToggleMetadata => draw_info_icon(frame, rect, icon_col, dpi),
             HudAction::Settings => draw_gear_icon(frame, rect, icon_col, dpi),
             HudAction::Prev | HudAction::Next => {}
         }
@@ -830,6 +839,18 @@ fn draw_sliders_icon(frame: &mut Frame, rect: HudRect, col: [u8; 3], dpi: u32) {
     }
 }
 
+/// An "i" in a circle: the ring at the gear's outer radius and stroke, a dot and a stem.
+fn draw_info_icon(frame: &mut Frame, rect: HudRect, col: [u8; 3], dpi: u32) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let r = px(7, dpi) as f32;
+    let hw = (px(1, dpi) as f32 * 0.8).max(0.75);
+    draw_ring(frame, (cx, cy), r, hw, col, None);
+    let u = r / 7.0;
+    draw_disc(frame, (cx, cy - u * 3.4), hw * 1.35, col);
+    draw_segment(frame, (cx, cy - u * 0.9), (cx, cy + u * 3.6), hw, col);
+}
+
 fn draw_gear_icon(frame: &mut Frame, rect: HudRect, col: [u8; 3], dpi: u32) {
     let cx = rect.x as f32 + rect.w as f32 * 0.5;
     let cy = rect.y as f32 + rect.h as f32 * 0.5;
@@ -873,7 +894,19 @@ mod tests {
         assert!(!lay.capsule.is_empty());
         assert!(lay.hdr_badge.is_some());
         assert!(lay.prev_arrow.is_some() && lay.next_arrow.is_some());
-        assert_eq!(lay.buttons.len(), 4);
+        assert_eq!(lay.buttons.len(), 5);
+        // the info button sits between the edit panel's and the settings'
+        let order: Vec<HudAction> = lay.buttons.iter().map(|(a, _)| *a).collect();
+        assert_eq!(
+            order,
+            [
+                HudAction::RotateCw,
+                HudAction::ToggleFit,
+                HudAction::ToggleEditPanel,
+                HudAction::ToggleMetadata,
+                HudAction::Settings
+            ]
+        );
 
         let prev = lay.prev_arrow.unwrap();
         assert_eq!(lay.hit_test(f64::from(prev.x + 5), f64::from(prev.y + 5)), Some(HudAction::Prev));
@@ -957,6 +990,27 @@ mod tests {
         let lay = layout(&input);
         draw(&mut frame, &lay, &input);
         (frame, lay)
+    }
+
+    /// The info button's "i": a ring, a dot above the centre and a stem below it, in the icon
+    /// colour of each look, with the same stroke as the gear beside it.
+    #[test]
+    fn the_info_button_draws_a_circled_i_in_both_looks() {
+        for (dark, back) in [(true, 0x0080_8080), (false, 0x0040_4040)] {
+            let (frame, lay) = drawn_over(back, dark);
+            let (_, r) = *lay.buttons.iter().find(|(a, _)| *a == HudAction::ToggleMetadata).unwrap();
+            let (cx, cy) = ((r.x + r.w / 2) as u32, (r.y + r.h / 2) as u32);
+            let glass = frame.rgb(r.x as u32 + 2, r.y as u32 + 2);
+            let ink = |x: u32, y: u32| luma(frame.rgb(x, y)).abs_diff(luma(glass)) > 40;
+            assert!(ink(cx, cy - 3), "dot (dark {dark})");
+            assert!(ink(cx, cy + 2), "stem (dark {dark})");
+            assert!(!ink(cx, cy - 6), "gap between the dot and the ring top (dark {dark})");
+            assert!(ink(cx + 7, cy) && ink(cx - 7, cy) && ink(cx, cy - 7) && ink(cx, cy + 7), "ring (dark {dark})");
+            assert!(!ink(cx + 4, cy), "the ring is hollow (dark {dark})");
+            // light ink on the dark glass, dark ink on the light glass
+            let stem = luma(frame.rgb(cx, cy + 2));
+            assert_eq!(stem > luma(glass), dark, "ink contrast (dark {dark})");
+        }
     }
 
     fn luma(p: [u8; 3]) -> u32 {

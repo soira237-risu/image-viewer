@@ -10,6 +10,7 @@ pub mod help;
 pub mod keys;
 pub mod label;
 pub mod menu;
+pub mod meta_window;
 pub mod monitor_icc;
 pub mod panel;
 pub mod session;
@@ -60,6 +61,8 @@ pub enum UiEvent {
     SettingsSave,
     SettingsClosed,
     HelpClosed,
+    /// The image info window was closed (its close button or Esc).
+    MetaClosed,
     /// List the viewer in "Open with" (`true`) or remove it from there (`false`).
     Register(bool),
     /// Draw Explorer thumbnails of the formats that have none (`true`), or stop (`false`).
