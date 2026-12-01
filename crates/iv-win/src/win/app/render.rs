@@ -317,6 +317,7 @@ impl App {
                 is_fitted: self.display.as_ref().is_some_and(|d| d.view.is_fitted()),
                 hovered: self.hud_hover,
                 pressed: self.hud_pressed,
+                dark: theme::is_dark(),
             };
             let lay = hud::layout(&input);
             self.hud_hover = lay.hit_test(self.cursor.0, self.cursor.1);
@@ -663,6 +664,13 @@ impl App {
                     self.open(PathBuf::from(String::from_utf16_lossy(&buf[..n])));
                 }
                 Some(LRESULT(0))
+            }
+            // Windows' app mode changed; Windows also has its own work to do with the message
+            WM_SETTINGCHANGE => {
+                if theme::is_colour_set_change(lp) {
+                    self.system_theme_changed();
+                }
+                None
             }
             WM_TIMER if wp.0 == ANIMATION_TIMER => {
                 self.tick_animation();

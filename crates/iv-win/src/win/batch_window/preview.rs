@@ -60,12 +60,13 @@ pub(super) fn register_class(instance: HINSTANCE) {
     }
 }
 
-/// The pane's background, frame and text colours (`0x00BBGGRR`): the dark look's, or the
+/// The pane's background, frame and text colours (`0x00BBGGRR`): the palette's in use, or the
 /// system's. The text is the full-strength one in both, so a message saying why there is no
 /// preview reads as well as the lines under the pane.
 fn colours() -> (u32, u32, u32) {
     if themed() {
-        (theme::colour::SURFACE, theme::colour::BORDER, theme::colour::TEXT)
+        let p = theme::palette();
+        (p.surface, p.border, p.text)
     } else {
         let text = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
         (unsafe { GetSysColor(COLOR_WINDOW) }, text, text)

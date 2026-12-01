@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Controls::{LVM_REDRAWITEMS, LVM_SETITEMCOUNT, PBM_SETPOS, PBM_SETRANGE32};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_GETCURSEL, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SendMessageW, SetTimer, ShowWindow,
+    CB_GETCURSEL, IsWindowVisible, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SendMessageW, SetTimer, ShowWindow,
 };
 
 use iv_codec::encode::{OptionKind, OptionSpec};
@@ -167,7 +167,7 @@ struct Window {
 
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
-    /// Whether the window has the dark look (see [`crate::win::theme::enabled`]).
+    /// Whether the window has the viewer's look (see [`crate::win::theme::enabled`]).
     static THEMED: Cell<bool> = const { Cell::new(false) };
     /// A conversion is running: the form is off and Stop is on.
     static RUNNING: Cell<bool> = const { Cell::new(false) };
@@ -271,6 +271,19 @@ fn opened(start: &Start) {
     sync_enabled();
     if !running {
         request_list();
+    }
+}
+
+/// Brings the window (if it exists) into the theme's palette in use; a preview on screen is
+/// made again, as its transparent parts show the pane's colour.
+pub fn apply_theme() {
+    let Some(h) = hwnd() else { return };
+    if !themed() {
+        return;
+    }
+    crate::win::theme::refresh_window(h, crate::win::theme::Backdrop::Mica);
+    if unsafe { IsWindowVisible(h) }.as_bool() {
+        request_preview();
     }
 }
 

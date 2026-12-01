@@ -23,10 +23,13 @@ pub struct Decoded {
     pub image: ImageBuf,
     /// Every frame of an animated image (the first is `image` again, sharing its pixels).
     pub animation: Option<Animation>,
-    /// Pixels were converted from the embedded ICC profile to sRGB.
+    /// Pixels were colour-managed: converted from the embedded ICC profile to sRGB, or (decoded
+    /// for a monitor with its own profile) from that profile, or sRGB, to the monitor's.
     pub color_managed: bool,
-    /// For float pixels that the viewer's pipeline reduced to 8 bits for an SDR screen: how much
-    /// each pixel was darkened, so an HDR screen can show the highlights. Decoders leave it out.
+    /// How much brighter than the 8-bit pixels each pixel's light is, so an HDR screen can show
+    /// the highlights (over the stored pixels, like `image`). Set by the viewer's pipeline for
+    /// float pixels it reduced to 8 bits for an SDR screen, and by decoders of SDR pictures that
+    /// carry their HDR rendition as a gain map (Ultra HDR JPEG); others leave it out.
     pub hdr: Option<HdrGain>,
 }
 

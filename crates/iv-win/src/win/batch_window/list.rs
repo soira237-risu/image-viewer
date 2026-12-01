@@ -98,12 +98,13 @@ fn cell_text(row: usize, column: i32) -> String {
 }
 
 /// The text colour of row `index` (`0x00BBGGRR`), when it is not the list's own: a failed file
-/// stands out, and in the dark look a skipped one steps back.
+/// stands out (in a red that reads on the palette in use), and in the viewer's look a skipped
+/// one steps back.
 fn row_colour(index: usize) -> Option<u32> {
     let themed = themed();
     ROWS.with(|r| match r.borrow().get(index).map(|row| &row.state) {
-        Some(RowState::Failed(_)) => Some(if themed { FAILED_DARK } else { FAILED_LIGHT }),
-        Some(RowState::Skipped) if themed => Some(theme::colour::TEXT_DIM),
+        Some(RowState::Failed(_)) => Some(if themed && theme::is_dark() { FAILED_DARK } else { FAILED_LIGHT }),
+        Some(RowState::Skipped) if themed => Some(theme::palette().text_dim),
         _ => None,
     })
 }

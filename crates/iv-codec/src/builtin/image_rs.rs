@@ -1,6 +1,12 @@
 //! The `image` crate's pure-Rust decoders: PNG, GIF, WebP, BMP, ICO, TIFF, TGA, PNM, QOI, DDS,
 //! OpenEXR, Radiance HDR — and JPEG as a fallback behind zune-jpeg.
+//!
+//! A still PNG's `cICP` chunk (PNG 3rd edition) describes its colour by code points and takes
+//! precedence over an `iCCP` profile: with an HDR transfer (PQ, HLG) the pixels become linear
+//! float light, 1.0 = SDR white ([`crate::cicp::to_scrgb`]); with wide-gamut SDR primaries they
+//! get a profile made from the code points ([`Cicp::sdr_icc`]).
 
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +18,38 @@ use iv_core::{
     CancelToken, Error, FormatId, ImageBuf, ImageInfo, MAX_BUFFER_BYTES, Orientation, PixelFormat, Result, Source,
 };
 
+use crate::cicp::{self, Cicp};
 use crate::decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo};
+
+/// The `cICP` chunk of the PNG `src`, read by walking the chunk headers up to the image data
+/// (where the chunk must come before). `None` when there is none, it is malformed, or it names
+/// a YCbCr matrix (PNG pixels are RGB: such a chunk is in error and ignored).
+pub(crate) fn png_cicp(src: &Source) -> Option<Cicp> {
+    let mut r = src.reader().ok()?;
+    let mut signature = [0u8; 8];
+    r.read_exact(&mut signature).ok()?;
+    if &signature != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    // ancillary chunks before the data are few; a file of thousands is not worth walking
+    for _ in 0..4096 {
+        let mut head = [0u8; 8];
+        r.read_exact(&mut head).ok()?;
+        let (len, kind) = head.split_at(4);
+        let len = u32::from_be_bytes(len.try_into().ok()?);
+        match kind {
+            b"cICP" if len == 4 => {
+                let mut body = [0u8; 4];
+                r.read_exact(&mut body).ok()?;
+                return Some(Cicp::from_png_chunk(body)).filter(|c| c.matrix == cicp::MATRIX_IDENTITY);
+            }
+            b"IDAT" | b"IEND" | b"fdAT" => return None,
+            // the chunk and its CRC
+            _ => r.seek(SeekFrom::Current(i64::from(len) + 4)).ok()?,
+        };
+    }
+    None
+}
 
 const ID: &str = "image-rs";
 
@@ -102,10 +139,12 @@ fn frame_count(src: &Source, format: FormatId) -> Result<Option<u32>> {
     })
 }
 
-fn info_from(dec: &mut impl ImageDecoder, src: &Source, format: FormatId) -> Result<ImageInfo> {
+/// The info, and the code points of a still PNG whose pixels are HDR (they are to go through
+/// [`cicp::to_scrgb`]).
+fn info_from(dec: &mut impl ImageDecoder, src: &Source, format: FormatId) -> Result<(ImageInfo, Option<Cicp>)> {
     let (width, height) = dec.dimensions();
     let (bits_per_channel, has_alpha) = color_traits(dec.color_type());
-    Ok(ImageInfo {
+    let mut info = ImageInfo {
         format,
         codec: ID,
         width,
@@ -117,7 +156,24 @@ fn info_from(dec: &mut impl ImageDecoder, src: &Source, format: FormatId) -> Res
         orientation: dec.orientation().map(orientation).unwrap_or_default(),
         icc_profile: dec.icc_profile().ok().flatten().map(Arc::from),
         exif: dec.exif_metadata().ok().flatten().map(Arc::from),
-    })
+    };
+    // animations are composited to 8-bit canvases: their code points are not applied
+    let cicp = (format == FormatId::Png && info.frame_count == Some(1)).then(|| png_cicp(src)).flatten();
+    let Some(c) = cicp else { return Ok((info, None)) };
+    if c.is_hdr() {
+        // float light: no profile describes it, and no encoder keeps it (saving in place would
+        // flatten the highlights)
+        info.bits_per_channel = 32;
+        info.icc_profile = None;
+        return Ok((info, Some(c)));
+    }
+    // SDR code points the viewer understands replace a profile (PNG 3rd edition, 4.3)
+    if matches!(c.primaries, cicp::PRIMARIES_BT709 | cicp::UNSPECIFIED) {
+        info.icc_profile = None;
+    } else if let Some(icc) = c.sdr_icc() {
+        info.icc_profile = Some(icc);
+    }
+    Ok((info, None))
 }
 
 fn open(src: &Source, format: FormatId) -> Result<impl ImageDecoder> {
@@ -286,13 +342,13 @@ impl Decoder for ImageRsDecoder {
 
     fn probe(&self, src: &Source, format: FormatId) -> Result<ImageInfo> {
         let mut dec = open(src, format)?;
-        info_from(&mut dec, src, format)
+        Ok(info_from(&mut dec, src, format)?.0)
     }
 
     fn decode(&self, src: &Source, format: FormatId, cancel: &CancelToken) -> Result<Decoded> {
         cancel.check()?;
         let mut dec = open(src, format)?;
-        let mut info = info_from(&mut dec, src, format)?;
+        let (mut info, hdr) = info_from(&mut dec, src, format)?;
 
         if let Some(mut frames) = decode_frames(src, format, cancel)? {
             info.frame_count = Some(frames.len() as u32);
@@ -312,8 +368,12 @@ impl Decoder for ImageRsDecoder {
             _ => PixelFormat::Rgba8,
         };
         ImageBuf::byte_len(info.width, info.height, out_format)?;
-        let image = decode_rgba(dec, info.width, info.height)?;
+        let mut image = decode_rgba(dec, info.width, info.height)?;
         cancel.check()?;
+        if let Some(c) = hdr {
+            image = cicp::to_scrgb(&image, c)?;
+            cancel.check()?;
+        }
         Ok(Decoded::still(info, image))
     }
 }

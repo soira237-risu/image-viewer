@@ -1,6 +1,14 @@
 //! Colour management: pixels decoded with an embedded RGB ICC profile (Display P3, Adobe RGB,
 //! ProPhoto …) are converted to sRGB, so a wide-gamut photo does not look washed out on an sRGB
 //! display. Done once after decoding, so the cache holds display-ready pixels.
+//!
+//! The viewer can instead target the monitor's own profile ([`DisplayProfile`], [`to_display`]):
+//! pixels then go from the file's profile (sRGB when it has none) straight to the monitor's
+//! colour space, so a Display P3 photo keeps its full gamut on a Display P3 monitor and an sRGB
+//! photo is not oversaturated on a wide-gamut one. That is for the screen only: saving and
+//! converting never see a monitor profile ([`to_srgb`], [`image_to_srgb`]).
+
+use std::fmt;
 
 use iv_core::{ImageBuf, PixelFormat};
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
@@ -80,6 +88,94 @@ fn conversion(icc: &[u8], format: PixelFormat) -> Result<Option<(ColorProfile, C
     Ok((!is_identity(&src, &dst)).then_some((src, dst)))
 }
 
+/// The colour space of a monitor, from its ICC profile: what [`to_display`] converts pixels to.
+#[derive(Clone)]
+pub struct DisplayProfile {
+    icc: Vec<u8>,
+    profile: ColorProfile,
+    srgb: bool,
+}
+
+impl DisplayProfile {
+    /// Reads a monitor's ICC profile. `None` when it cannot be read, does not describe RGB, or
+    /// cannot be converted to (pixels then stay sRGB).
+    pub fn from_icc(icc: &[u8]) -> Option<Self> {
+        let profile = ColorProfile::new_from_slice(icc).ok()?;
+        if profile.color_space != DataColorSpace::Rgb {
+            return None;
+        }
+        let srgb = ColorProfile::new_srgb();
+        // a profile moxcms cannot convert into (no usable curves or LUTs) is no target at all
+        srgb.create_transform_8bit(Layout::Rgba, &profile, Layout::Rgba, TransformOptions::default()).ok()?;
+        let is_srgb = is_identity(&srgb, &profile);
+        Some(Self { icc: icc.to_vec(), profile, srgb: is_srgb })
+    }
+
+    /// The profile as read, to tell one monitor's profile from another's.
+    pub fn icc(&self) -> &[u8] {
+        &self.icc
+    }
+
+    /// Whether the monitor shows sRGB as it is (within ±1 of every probe colour): then pixels
+    /// need no conversion for it, and it is no different from having no profile.
+    pub fn is_srgb(&self) -> bool {
+        self.srgb
+    }
+}
+
+impl fmt::Debug for DisplayProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DisplayProfile").field("icc_bytes", &self.icc.len()).field("srgb", &self.srgb).finish()
+    }
+}
+
+impl PartialEq for DisplayProfile {
+    fn eq(&self, other: &Self) -> bool {
+        self.icc == other.icc
+    }
+}
+
+/// The RGB profile `icc` describes, or sRGB when there is none or it cannot be used: what
+/// pixels are assumed to be in when converting them for a monitor.
+fn source_profile(icc: Option<&[u8]>) -> ColorProfile {
+    icc.and_then(|icc| ColorProfile::new_from_slice(icc).ok())
+        .filter(|p| p.color_space == DataColorSpace::Rgb)
+        .unwrap_or_else(ColorProfile::new_srgb)
+}
+
+/// Converts `decoded` (all frames) from its embedded ICC profile to the monitor's colour space
+/// `target`, in place. Pixels with no usable RGB profile are taken as sRGB. One step from the
+/// file's profile to the monitor's, so nothing is clipped to sRGB on the way; no pass at all when
+/// the two are the same (a Display P3 photo on a Display P3 monitor). With no target, or an sRGB
+/// one, exactly [`to_srgb`].
+pub fn to_display(decoded: &mut Decoded, target: Option<&DisplayProfile>) -> Result<(), Skipped> {
+    let Some(target) = target.filter(|t| !t.is_srgb()) else { return to_srgb(decoded) };
+    if decoded.image.format() == PixelFormat::RgbaF32 {
+        return Err(Skipped::FloatPixels);
+    }
+    let src = source_profile(decoded.info.icc_profile.as_deref());
+    if is_identity(&src, &target.profile) {
+        return Ok(());
+    }
+    convert_all(decoded, &src, &target.profile)
+}
+
+/// `img` (8 or 16-bit) in the profile `icc` (sRGB when `None` or unusable) converted to the
+/// monitor's colour space `target`; returned as it is with no target, an sRGB one, float pixels,
+/// or when nothing would change. For pixels that bypass [`to_display`]: quick previews and the
+/// sRGB result of tone-mapping float pixels.
+pub fn image_to_display(img: ImageBuf, icc: Option<&[u8]>, target: Option<&DisplayProfile>) -> ImageBuf {
+    let Some(target) = target.filter(|t| !t.is_srgb()) else { return img };
+    if img.format() == PixelFormat::RgbaF32 {
+        return img;
+    }
+    let src = source_profile(icc);
+    if is_identity(&src, &target.profile) {
+        return img;
+    }
+    convert(&img, &src, &target.profile).unwrap_or(img)
+}
+
 /// `img`, described by the ICC profile `icc`, converted to sRGB; `None` when it is sRGB already.
 /// For saving to a format that cannot hold the profile.
 pub fn image_to_srgb(img: &ImageBuf, icc: &[u8]) -> Result<Option<ImageBuf>, Skipped> {
@@ -92,14 +188,19 @@ pub fn to_srgb(decoded: &mut Decoded) -> Result<(), Skipped> {
     let Some(icc) = decoded.info.icc_profile.clone() else { return Err(Skipped::NoProfile) };
     // already sRGB: the pixels are display-ready as decoded
     let Some((src, dst)) = conversion(&icc, decoded.image.format())? else { return Ok(()) };
-    decoded.image = convert(&decoded.image, &src, &dst).map_err(Skipped::Unreadable)?;
+    convert_all(decoded, &src, &dst)
+}
+
+/// Converts the still image and every animation frame of `decoded` from `src` to `dst`.
+fn convert_all(decoded: &mut Decoded, src: &ColorProfile, dst: &ColorProfile) -> Result<(), Skipped> {
+    decoded.image = convert(&decoded.image, src, dst).map_err(Skipped::Unreadable)?;
     if let Some(anim) = decoded.animation.as_mut() {
         for (i, frame) in anim.frames.iter_mut().enumerate() {
             // the first frame is the still image; keep them sharing pixels
             frame.image = if i == 0 {
                 decoded.image.clone()
             } else {
-                convert(&frame.image, &src, &dst).map_err(Skipped::Unreadable)?
+                convert(&frame.image, src, dst).map_err(Skipped::Unreadable)?
             };
         }
     }

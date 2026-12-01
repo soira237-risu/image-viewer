@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 mod actions;
 mod aux_windows;
+mod colour;
 mod editing;
 mod render;
 
@@ -24,7 +25,7 @@ use iv_pipeline::{
     siblings, step_or_cross,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ScreenToClient};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -50,7 +51,7 @@ use crate::i18n::{Strings, fill};
 use crate::keymap::{Chord, Keymap};
 use crate::panel::{PanelAction, PanelContext, PanelState, typed_resize};
 use crate::raster::{self, Frame, HdrTarget, Page, Picture, Style};
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemeMode};
 use crate::trace::Trace;
 use crate::update::{self, Failure, Outcome};
 use crate::view::{Fit, ScreenRect, ViewState, ZoomMode};
@@ -181,6 +182,8 @@ struct Second {
     size: (u32, u32),
     /// Share of the combined width taken by the main page.
     fraction: f64,
+    /// Converted for another monitor's colour space: replaced once the page is decoded again.
+    stale: bool,
 }
 
 /// An animation being played.
@@ -376,6 +379,8 @@ pub struct App {
     hud_label: Option<(String, u32, raster::Label)>,
     hud_label_pieces: super::label::LabelCache,
     mouse_tracked: bool,
+    /// The monitor the window is on and its colour profile.
+    monitor_colour: super::monitor_icc::Tracker,
 }
 
 fn file_name(p: &Path) -> String {
@@ -482,6 +487,7 @@ impl App {
             hud_label: None,
             hud_label_pieces: Default::default(),
             mouse_tracked: false,
+            monitor_colour: Default::default(),
         }
     }
 
@@ -984,7 +990,7 @@ impl App {
                     self.invalidate();
                 }
             }
-            Some(partner) if d.second.as_ref().map(|s| &s.path) != Some(&partner) => {
+            Some(partner) if d.second.as_ref().is_none_or(|s| s.path != partner || s.stale) => {
                 let Some(page) = self.pipeline.cached(&partner) else { return };
                 let size = page.info.display_size();
                 let (total, fraction) = spread_layout(main_size, size);
@@ -995,6 +1001,7 @@ impl App {
                     orientation: page.info.orientation,
                     size,
                     fraction,
+                    stale: false,
                 });
                 d.view.set_image_size(total);
                 self.invalidate();

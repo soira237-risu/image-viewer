@@ -1,76 +1,188 @@
-//! The dark look of the viewer's own windows (the settings window), matching the viewer: a dark
-//! title bar, dark backgrounds, and buttons, check boxes and tab titles drawn by the program
-//! (the standard ones only come light). Plain GDI and documented messages: `WM_CTLCOLOR*` for
-//! labels and fields, `NM_CUSTOMDRAW` for buttons and check boxes (common controls 6, which the
-//! program's manifest asks for), a subclass painting the tab strip. Combo boxes and edit fields
-//! take Windows' own dark theme (`DarkMode_CFD`, what the file dialogs use); a Windows without it
-//! draws them as before.
+//! The look of the viewer's own windows (settings, edit panel, help, batch conversion), matching
+//! the viewer: a WinUI 3 Fluent palette in dark or light ([`ThemeMode`]), title bars to match,
+//! and buttons, check boxes, sliders and tab titles drawn by the program (the standard ones do
+//! not follow a dark palette). Plain GDI and documented messages: `WM_CTLCOLOR*` for labels and
+//! fields, `NM_CUSTOMDRAW` for buttons, check boxes and sliders (common controls 6, which the
+//! program's manifest asks for), a subclass painting the tab strip. Combo boxes, edit fields and
+//! list views take Windows' own dark theme (`DarkMode_CFD` / `DarkMode_Explorer`, what the file
+//! dialogs and Explorer use) in the dark palette and the standard one in the light palette; a
+//! Windows without the dark theme draws them as before.
+//!
+//! The palette in use is kept per thread (every window lives on the UI thread) and can change
+//! while windows are open: [`set_mode`] or [`refresh_system`] picks it, then each window calls
+//! [`refresh_window`] to take it on.
 //!
 //! In high contrast mode none of this applies: the system colours the user chose are used.
 
 use std::cell::Cell;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
     DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject, HBRUSH, HDC, HGDIOBJ, NULL_BRUSH,
-    PAINTSTRUCT, PS_SOLID, Polyline, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    PAINTSTRUCT, PS_SOLID, Polyline, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, RoundRect,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::{
     BST_CHECKED, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT,
     CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, COMBOBOXINFO, GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, SetWindowTheme, TBCD_CHANNEL, TBCD_THUMB,
-    TBCD_TICS, TBM_GETRANGEMAX, TBM_GETRANGEMIN, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT,
-    TCM_GETITEMW,
+    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, PBM_SETBARCOLOR, PBM_SETBKCOLOR,
+    SetWindowTheme, TBCD_CHANNEL, TBCD_THUMB, TBCD_TICS, TBM_GETRANGEMAX, TBM_GETRANGEMIN, TCIF_TEXT, TCITEMW,
+    TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, GWL_STYLE, GetClassNameW,
-    GetClientRect, GetWindowLongW, GetWindowTextW, SM_CXMENUCHECK, SPI_GETHIGHCONTRAST,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SystemParametersInfoW, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETFONT, WM_NOTIFY, WM_PAINT,
+    BM_GETCHECK, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, EnumChildWindows,
+    GCLP_HBRBACKGROUND, GWL_STYLE, GetClassNameW, GetClientRect, GetWindowLongW, GetWindowTextW, SM_CXMENUCHECK,
+    SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetClassLongPtrW, SystemParametersInfoW,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETFONT, WM_NOTIFY,
+    WM_PAINT,
 };
-use windows::core::{PCSTR, PWSTR, w};
+use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR, w};
 
 use super::controls;
+use crate::settings::ThemeMode;
 
-/// The colours, as `0x00BBGGRR` like `COLORREF`. The window is a little lighter than the
-/// viewer's default background (26, 26, 28), so the two stay apart when the settings window sits
-/// on top of it.
-pub mod colour {
-    const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-        r as u32 | (g as u32) << 8 | (b as u32) << 16
-    }
-    pub const WINDOW: u32 = rgb(32, 32, 35);
-    /// Buttons, fields and the chosen tab.
-    pub const SURFACE: u32 = rgb(48, 48, 52);
-    pub const SURFACE_HOT: u32 = rgb(60, 60, 66);
-    pub const SURFACE_PRESSED: u32 = rgb(72, 72, 79);
-    pub const BORDER: u32 = rgb(82, 82, 89);
-    pub const TEXT: u32 = rgb(232, 232, 232);
-    /// Text of controls that are turned off, and of the tabs not chosen.
-    pub const TEXT_DIM: u32 = rgb(138, 138, 144);
-    /// The chosen tab's underline, a ticked box, and the frame of the focused control.
-    pub const ACCENT: u32 = rgb(42, 120, 214);
-    /// Lighter accent for hovered/active slider thumbs.
-    pub const ACCENT_LIGHT: u32 = rgb(96, 165, 250);
-    /// Unfilled slider rail.
-    pub const TRACK: u32 = rgb(70, 70, 78);
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
+
+/// The colours of one look, as `0x00BBGGRR` like `COLORREF`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    /// The window's background (and its title bar).
+    pub window: u32,
+    /// Buttons, fields, lists and the chosen tab.
+    pub surface: u32,
+    pub surface_hot: u32,
+    pub surface_pressed: u32,
+    /// Outlines of buttons and boxes, the line under the tab strip, the window's frame.
+    pub border: u32,
+    pub text: u32,
+    /// Text of controls that are turned off, and of the tabs not chosen.
+    pub text_dim: u32,
+    /// The chosen tab's underline, a ticked box, slider fills, the frame of the focused control.
+    pub accent: u32,
+    /// The hovered or dragged slider thumb: lighter than the accent in the dark look, deeper in
+    /// the light one, so it stands out from the window either way.
+    pub accent_light: u32,
+    /// Unfilled slider rail.
+    pub track: u32,
+    /// What is drawn on the accent: the tick of a ticked box, the ring of a slider thumb.
+    pub on_accent: u32,
+}
+
+/// WinUI 3 dark. The window is a little lighter than the viewer's default background
+/// (26, 26, 28), so the two stay apart when a window sits on top of it.
+pub const DARK: Palette = Palette {
+    window: rgb(32, 32, 35),
+    surface: rgb(48, 48, 52),
+    surface_hot: rgb(60, 60, 66),
+    surface_pressed: rgb(72, 72, 79),
+    border: rgb(82, 82, 89),
+    text: rgb(232, 232, 232),
+    text_dim: rgb(138, 138, 144),
+    accent: rgb(42, 120, 214),
+    accent_light: rgb(96, 165, 250),
+    track: rgb(70, 70, 78),
+    on_accent: rgb(232, 232, 232),
+};
+
+/// WinUI 3 light: the Mica light base for windows, near-white controls with a hairline frame,
+/// near-black text and the deep Fluent blue.
+pub const LIGHT: Palette = Palette {
+    window: rgb(243, 243, 243),
+    surface: rgb(251, 251, 251),
+    surface_hot: rgb(238, 238, 240),
+    surface_pressed: rgb(226, 226, 230),
+    border: rgb(190, 190, 196),
+    text: rgb(27, 27, 27),
+    text_dim: rgb(108, 108, 114),
+    accent: rgb(0, 95, 184),
+    accent_light: rgb(0, 74, 152),
+    track: rgb(160, 160, 166),
+    on_accent: rgb(255, 255, 255),
+};
 
 thread_local! {
-    static WINDOW_BRUSH: Cell<isize> = const { Cell::new(0) };
-    static SURFACE_BRUSH: Cell<isize> = const { Cell::new(0) };
+    /// The theme setting in effect.
+    static MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::System) };
+    /// Whether the dark palette is the one in use (what [`MODE`] comes to).
+    static DARK_ACTIVE: Cell<bool> = const { Cell::new(true) };
+    static WINDOW_BRUSH_DARK: Cell<isize> = const { Cell::new(0) };
+    static WINDOW_BRUSH_LIGHT: Cell<isize> = const { Cell::new(0) };
+    static SURFACE_BRUSH_DARK: Cell<isize> = const { Cell::new(0) };
+    static SURFACE_BRUSH_LIGHT: Cell<isize> = const { Cell::new(0) };
 }
 
-/// A brush of `c`, made once per thread and kept for the life of the program.
+/// Whether Windows' apps are set to dark (Settings > Personalisation > Colours > "Choose your
+/// app mode"): `AppsUseLightTheme` 0 under `HKCU\...\Themes\Personalize`. Dark when it cannot be
+/// read (older Windows, a policy hiding it), as the viewer always was.
+pub fn system_prefers_dark() -> bool {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let e = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    !(e == ERROR_SUCCESS && value != 0)
+}
+
+/// Whether `mode` comes to the dark palette, `system_dark` being Windows' app mode.
+pub fn resolve(mode: ThemeMode, system_dark: bool) -> bool {
+    match mode {
+        ThemeMode::System => system_dark,
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+    }
+}
+
+fn set_dark(dark: bool) -> bool {
+    DARK_ACTIVE.with(|d| d.replace(dark)) != dark
+}
+
+/// Uses the theme setting `mode` from now on; `true` when that changes the palette (open windows
+/// then need [`refresh_window`]).
+pub fn set_mode(mode: ThemeMode) -> bool {
+    MODE.with(|m| m.set(mode));
+    let system = mode == ThemeMode::System && system_prefers_dark();
+    set_dark(resolve(mode, system))
+}
+
+/// Reads Windows' app mode again (it broadcasts `WM_SETTINGCHANGE` "ImmersiveColorSet" when it
+/// changes); `true` when the theme follows it and the palette changed.
+pub fn refresh_system() -> bool {
+    MODE.with(Cell::get) == ThemeMode::System && set_dark(system_prefers_dark())
+}
+
+/// Whether the dark palette is in use.
+pub fn is_dark() -> bool {
+    DARK_ACTIVE.with(Cell::get)
+}
+
+/// The palette in use.
+pub fn palette() -> Palette {
+    if is_dark() { DARK } else { LIGHT }
+}
+
+/// A brush of `c`, made once per thread and kept for the life of the program (one per palette
+/// colour, so switching back and forth never makes more).
 fn brush(cell: &'static std::thread::LocalKey<Cell<isize>>, c: u32) -> HBRUSH {
     cell.with(|b| {
         if b.get() == 0 {
@@ -80,13 +192,14 @@ fn brush(cell: &'static std::thread::LocalKey<Cell<isize>>, c: u32) -> HBRUSH {
     })
 }
 
-/// The settings window's background brush.
+/// The windows' background brush in the palette in use.
 pub fn window_brush() -> HBRUSH {
-    brush(&WINDOW_BRUSH, colour::WINDOW)
+    if is_dark() { brush(&WINDOW_BRUSH_DARK, DARK.window) } else { brush(&WINDOW_BRUSH_LIGHT, LIGHT.window) }
 }
 
-fn surface_brush() -> HBRUSH {
-    brush(&SURFACE_BRUSH, colour::SURFACE)
+/// The fields' background brush in the palette in use.
+pub fn surface_brush() -> HBRUSH {
+    if is_dark() { brush(&SURFACE_BRUSH_DARK, DARK.surface) } else { brush(&SURFACE_BRUSH_LIGHT, LIGHT.surface) }
 }
 
 /// `HIGHCONTRASTW` (declared here: the `Win32_UI_Accessibility` feature would bring in far more).
@@ -97,7 +210,7 @@ struct HighContrast {
     scheme: PWSTR,
 }
 
-/// Whether the dark look applies: not in high contrast mode, whose colours the user chose.
+/// Whether the viewer's look applies: not in high contrast mode, whose colours the user chose.
 pub fn enabled() -> bool {
     let mut hc = HighContrast { size: size_of::<HighContrast>() as u32, flags: 0, scheme: PWSTR::null() };
     let ok = unsafe {
@@ -112,63 +225,104 @@ pub fn enabled() -> bool {
     !(ok.is_ok() && hc.flags & 1 != 0)
 }
 
-/// Windows 11 DWM backdrop requested for a window's frame and title bar. Ignored silently on
-/// Windows 10, which falls back to the plain dark title bar.
+/// Windows 11 DWM backdrop requested for a window's frame. Ignored silently on Windows 10.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backdrop {
-    /// Main image window: dark chrome, rounded corners, caption tinted by [`set_caption_colour`].
+    /// Main image window: rounded corners, caption tinted by [`set_caption_colour`].
     Main,
-    /// Persistent auxiliary windows (settings, batch conversion): Mica title/frame backdrop.
+    /// Persistent auxiliary windows (settings, batch conversion): Mica frame backdrop.
     Mica,
-    /// Transient floating tool windows (edit panel, shortcut help): Acrylic title/frame backdrop.
+    /// Transient floating windows (edit panel, shortcut help): Acrylic frame backdrop.
     Acrylic,
 }
 
-/// Applies the viewer's dark Windows 11 chrome (dark mode, rounded corners, subtle border and
-/// optional Mica/Acrylic backdrop) to `hwnd`. Safe on Windows 10: unsupported DWM attributes
-/// return an error that is ignored.
-pub fn style_window(hwnd: HWND, backdrop: Backdrop) {
-    let dark: i32 = 1;
-    let round = DWMWCP_ROUND.0;
-    let border = colour::BORDER;
+fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: &T) {
     unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast(), 4);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&round as *const i32).cast(), 4);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&border as *const u32).cast(), 4);
-        let kind = match backdrop {
-            Backdrop::Main => None,
-            Backdrop::Mica => Some(DWMSBT_MAINWINDOW.0),
-            Backdrop::Acrylic => Some(DWMSBT_TRANSIENTWINDOW.0),
-        };
-        if let Some(kind) = kind {
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&kind as *const i32).cast(), 4);
+        let _ = DwmSetWindowAttribute(hwnd, attribute, (value as *const T).cast(), size_of::<T>() as u32);
+    }
+}
+
+/// Applies the palette's Windows 11 chrome to `hwnd`: dark or light title bar (its text and
+/// caption buttons), rounded corners, a frame in the border colour and the Mica/Acrylic
+/// backdrop. The auxiliary windows' title bars take the window colour, so title bar and client
+/// area are one surface without a seam, and their class background follows the palette. The
+/// main window's title bar is [`set_caption_colour`]'s. Safe on Windows 10: unsupported
+/// attributes return an error that is ignored.
+pub fn style_window(hwnd: HWND, backdrop: Backdrop) {
+    let p = palette();
+    set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(is_dark()));
+    set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND.0);
+    set_attribute(hwnd, DWMWA_BORDER_COLOR, &p.border);
+    let kind = match backdrop {
+        Backdrop::Main => None,
+        Backdrop::Mica => Some(DWMSBT_MAINWINDOW.0),
+        Backdrop::Acrylic => Some(DWMSBT_TRANSIENTWINDOW.0),
+    };
+    if let Some(kind) = kind {
+        set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind);
+        set_attribute(hwnd, DWMWA_CAPTION_COLOR, &p.window);
+        unsafe {
+            SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, window_brush().0 as isize);
         }
     }
 }
 
-/// Tints `hwnd`'s title bar to match an sRGB `[r, g, b]` colour (Windows 11; ignored on Windows 10).
-pub fn set_caption_colour(hwnd: HWND, rgb: [u8; 3]) {
-    let c: u32 = u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16);
-    unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&c as *const u32).cast(), 4);
-    }
+/// Relative luminance (WCAG) of an sRGB colour.
+pub fn luminance(rgb: [u8; 3]) -> f64 {
+    let lin = |v: u8| {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.039_28 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
 }
 
-/// Opts the process into dark Win32 context menus on Windows 10 1903+ / Windows 11 using
-/// uxtheme's `SetPreferredAppMode(AllowDark)` + `FlushMenuThemes`. Loaded from System32 only
-/// and silently ignored on older builds or in high contrast mode.
-pub fn enable_dark_menus() {
+/// Whether white text reads better than black on `rgb` (the higher WCAG contrast).
+pub fn wants_light_text(rgb: [u8; 3]) -> bool {
+    let l = luminance(rgb) + 0.05;
+    // white: 1.05 / l, black: l / 0.05
+    1.05 * 0.05 >= l * l
+}
+
+/// Tints `hwnd`'s title bar to an sRGB `[r, g, b]` colour (the main window's, to match the
+/// canvas), and makes its text and caption buttons white or black, whichever reads on it, so
+/// they stay readable on any background the user picks (Windows 11; ignored on Windows 10).
+pub fn set_caption_colour(hwnd: HWND, rgb: [u8; 3]) {
+    let c: u32 = u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16);
+    set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(wants_light_text(rgb)));
+    set_attribute(hwnd, DWMWA_CAPTION_COLOR, &c);
+}
+
+/// Whether a `WM_SETTINGCHANGE`'s `lp` says Windows' colours changed ("ImmersiveColorSet",
+/// sent when the app mode switches between dark and light).
+pub fn is_colour_set_change(lp: LPARAM) -> bool {
+    if lp.0 == 0 {
+        return false;
+    }
+    // SAFETY: WM_SETTINGCHANGE's lp is NULL or a NUL-terminated string
+    let area = PCWSTR(lp.0 as *const u16);
+    String::from_utf16_lossy(unsafe { area.as_wide() }) == "ImmersiveColorSet"
+}
+
+/// Sets the process's Win32 menus (context menus, the menu bar's drop-downs) to `mode` with
+/// uxtheme's `SetPreferredAppMode` (1 AllowDark: as Windows' app mode, 2 ForceDark,
+/// 3 ForceLight) and `FlushMenuThemes`, on Windows 10 1903+ / Windows 11. Loaded from System32
+/// only and silently ignored on older builds or in high contrast mode.
+pub fn apply_menu_theme(mode: ThemeMode) {
     if !enabled() {
         return;
     }
+    let app_mode = match mode {
+        ThemeMode::System => 1,
+        ThemeMode::Dark => 2,
+        ThemeMode::Light => 3,
+    };
     unsafe {
         let Ok(module) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
             return;
         };
         if let Some(p) = GetProcAddress(module, PCSTR(135usize as *const u8)) {
             let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(p);
-            // 1 = AllowDark
-            let _ = set_mode(1);
+            let _ = set_mode(app_mode);
         }
         if let Some(p) = GetProcAddress(module, PCSTR(136usize as *const u8)) {
             let flush: unsafe extern "system" fn() = std::mem::transmute(p);
@@ -177,31 +331,76 @@ pub fn enable_dark_menus() {
     }
 }
 
-/// Gives a combo box (and its drop-down list) or an edit field Windows' dark theme.
-pub fn dark_control(hwnd: HWND) {
+/// Gives a combo box (and its drop-down list) or an edit field the palette's theme: Windows'
+/// dark one in the dark palette, the standard one in the light palette.
+pub fn theme_control(hwnd: HWND) {
+    let dark = is_dark();
     unsafe {
-        let _ = SetWindowTheme(hwnd, w!("DarkMode_CFD"), None);
+        let _ = SetWindowTheme(hwnd, if dark { w!("DarkMode_CFD") } else { PCWSTR::null() }, PCWSTR::null());
         let mut info = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
         if GetComboBoxInfo(hwnd, &mut info).is_ok() && !info.hwndList.is_invalid() {
-            let _ = SetWindowTheme(info.hwndList, w!("DarkMode_Explorer"), None);
+            let list = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+            let _ = SetWindowTheme(info.hwndList, list, PCWSTR::null());
         }
     }
 }
 
-/// Gives a report list view the dark look: dark rows and scroll bars, and a dark header whose
-/// titles are drawn light (the header's own dark theme leaves them black).
-pub fn dark_list_view(list: HWND) {
+/// Gives a report list view the palette: its rows, scroll bars and header (whose titles are
+/// drawn in the palette's text colour: the header's own dark theme leaves them black).
+pub fn theme_list_view(list: HWND) {
+    let p = palette();
+    let dark = is_dark();
     unsafe {
-        let _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
-        SendMessageW(list, LVM_SETBKCOLOR, None, Some(LPARAM(colour::SURFACE as isize)));
-        SendMessageW(list, LVM_SETTEXTBKCOLOR, None, Some(LPARAM(colour::SURFACE as isize)));
-        SendMessageW(list, LVM_SETTEXTCOLOR, None, Some(LPARAM(colour::TEXT as isize)));
+        let _ = SetWindowTheme(list, if dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, PCWSTR::null());
+        SendMessageW(list, LVM_SETBKCOLOR, None, Some(LPARAM(p.surface as isize)));
+        SendMessageW(list, LVM_SETTEXTBKCOLOR, None, Some(LPARAM(p.surface as isize)));
+        SendMessageW(list, LVM_SETTEXTCOLOR, None, Some(LPARAM(p.text as isize)));
         let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut _);
         if !header.is_invalid() {
-            let _ = SetWindowTheme(header, w!("DarkMode_ItemsView"), None);
+            let theme = if dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") };
+            let _ = SetWindowTheme(header, theme, PCWSTR::null());
         }
         // the header reports its drawing to the list, not to the window
         let _ = SetWindowSubclass(list, Some(list_view_proc), 2, 0);
+    }
+}
+
+/// Gives a classic (unthemed) progress bar the palette's accent on its surface colour.
+pub fn theme_progress(bar: HWND) {
+    let p = palette();
+    unsafe {
+        SendMessageW(bar, PBM_SETBARCOLOR, None, Some(LPARAM(p.accent as isize)));
+        SendMessageW(bar, PBM_SETBKCOLOR, None, Some(LPARAM(p.surface as isize)));
+    }
+}
+
+fn class_of(hwnd: HWND) -> String {
+    let mut class = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..n])
+}
+
+unsafe extern "system" fn retheme_child(child: HWND, _: LPARAM) -> BOOL {
+    match class_of(child).to_ascii_lowercase().as_str() {
+        "edit" | "combobox" => theme_control(child),
+        "syslistview32" => theme_list_view(child),
+        "msctls_progress32" => theme_progress(child),
+        _ => {}
+    }
+    BOOL(1)
+}
+
+/// Brings an open window of the viewer's look into the palette in use (after [`set_mode`] or
+/// [`refresh_system`] changed it): its chrome and background, the themes of its fields, lists
+/// and progress bars, and a repaint of all of it, frame included.
+pub fn refresh_window(hwnd: HWND, backdrop: Backdrop) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    style_window(hwnd, backdrop);
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd), Some(retheme_child), LPARAM(0));
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
 }
 
@@ -224,7 +423,7 @@ unsafe extern "system" fn list_view_proc(
                 return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
             }
             if cd.dwDrawStage == CDDS_ITEMPREPAINT {
-                unsafe { SetTextColor(cd.hdc, COLORREF(colour::TEXT)) };
+                unsafe { SetTextColor(cd.hdc, COLORREF(palette().text)) };
                 return LRESULT(CDRF_DODEFAULT as isize);
             }
         }
@@ -253,10 +452,11 @@ pub fn ctl_color(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let hdc = HDC(wp.0 as *mut _);
     let child = HWND(lp.0 as *mut _);
     let enabled = unsafe { IsWindowEnabled(child) }.as_bool();
-    let text = if enabled { colour::TEXT } else { colour::TEXT_DIM };
+    let p = palette();
+    let text = if enabled { p.text } else { p.text_dim };
     let (back, brush) = match msg {
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => (colour::WINDOW, window_brush()),
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => (colour::SURFACE, surface_brush()),
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => (p.window, window_brush()),
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => (p.surface, surface_brush()),
         _ => return None,
     };
     unsafe {
@@ -307,7 +507,7 @@ fn rounded(hdc: HDC, r: &RECT, fill: Option<u32>, line: u32, radius: i32, width:
     }
 }
 
-/// Draws a push button or a check box in the dark look, answering its `NM_CUSTOMDRAW`; other
+/// Draws a push button or a check box in the palette in use, answering its `NM_CUSTOMDRAW`; other
 /// buttons and other drawing stages are left to Windows (`None`).
 ///
 /// # Safety
@@ -330,18 +530,19 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
     let px = |v: i32| controls::scale(v, dpi);
     let hdc = cd.hdc;
     let rc = cd.rc;
+    let p = palette();
     unsafe { FillRect(hdc, &rc, window_brush()) };
     let mut text = text_of(hwnd);
-    let colour = if disabled { colour::TEXT_DIM } else { colour::TEXT };
+    let colour = if disabled { p.text_dim } else { p.text };
     match kind {
         k if k == BS_PUSHBUTTON || k == BS_DEFPUSHBUTTON => {
             let fill = match () {
-                _ if disabled => colour::WINDOW,
-                _ if pressed => colour::SURFACE_PRESSED,
-                _ if hot => colour::SURFACE_HOT,
-                _ => colour::SURFACE,
+                _ if disabled => p.window,
+                _ if pressed => p.surface_pressed,
+                _ if hot => p.surface_hot,
+                _ => p.surface,
             };
-            let line = if focused { colour::ACCENT } else { colour::BORDER };
+            let line = if focused { p.accent } else { p.border };
             let inner = RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 };
             rounded(hdc, &inner, Some(fill), line, px(6), if focused { px(2) } else { 1 });
             let mut r = inner;
@@ -354,10 +555,11 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
             let top = rc.top + (rc.bottom - rc.top - side) / 2;
             let bx = RECT { left: rc.left + 1, top, right: rc.left + 1 + side - 2, bottom: top + side - 2 };
             let (fill, line) = match () {
-                _ if disabled => (None, colour::TEXT_DIM),
-                _ if checked => (Some(colour::ACCENT), colour::ACCENT),
-                _ if hot || pressed => (Some(colour::SURFACE_HOT), colour::TEXT_DIM),
-                _ => (Some(colour::SURFACE), colour::BORDER),
+                _ if disabled => (None, p.text_dim),
+                _ if checked => (Some(p.accent), p.accent),
+                _ if hot || pressed => (Some(p.surface_hot), p.text_dim),
+                // the light look needs a firmer outline for an empty box to read as one
+                _ => (Some(p.surface), if is_dark() { p.border } else { p.text_dim }),
             };
             rounded(hdc, &bx, fill, line, px(4), 1);
             if checked {
@@ -368,7 +570,7 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
                     POINT { x: bx.left + w * 78 / 100, y: bx.top + h * 30 / 100 },
                 ];
                 unsafe {
-                    let pen = CreatePen(PS_SOLID, px(2), COLORREF(colour::TEXT));
+                    let pen = CreatePen(PS_SOLID, px(2), COLORREF(p.on_accent));
                     let old = SelectObject(hdc, HGDIOBJ(pen.0));
                     let _ = Polyline(hdc, &tick);
                     SelectObject(hdc, old);
@@ -380,7 +582,7 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
             if focused {
                 // a thin accent line under the label marks the focus
                 let line = RECT { left: r.left, top: rc.bottom - px(2), right: rc.right, bottom: rc.bottom - px(1) };
-                let b = unsafe { CreateSolidBrush(COLORREF(colour::ACCENT)) };
+                let b = unsafe { CreateSolidBrush(COLORREF(p.accent)) };
                 unsafe {
                     FillRect(hdc, &line, b);
                     let _ = DeleteObject(HGDIOBJ(b.0));
@@ -392,7 +594,7 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
     Some(LRESULT(CDRF_SKIPDEFAULT as isize))
 }
 
-/// Draws a trackbar (slider) in the dark WinUI-inspired look: a thin rounded rail with an accent
+/// Draws a trackbar (slider) in the WinUI-inspired look of the palette in use: a thin rounded rail with an accent
 /// fill (from zero on signed ranges like -100..100, or from the left end on positive ranges) and
 /// a circular thumb.
 ///
@@ -409,6 +611,7 @@ pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
         }
         CDDS_ITEMPREPAINT => {
             let enabled = unsafe { IsWindowEnabled(hwnd) }.as_bool();
+            let p = palette();
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
             let px = |v: i32| controls::scale(v, dpi);
             match cd.dwItemSpec as u32 {
@@ -418,7 +621,7 @@ pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
                     let cy = (rc.top + rc.bottom) / 2;
                     let half = px(2).max(2);
                     let rail = RECT { left: rc.left, top: cy - half, right: rc.right, bottom: cy + half };
-                    rounded(hdc, &rail, Some(colour::TRACK), colour::TRACK, half * 2, 1);
+                    rounded(hdc, &rail, Some(p.track), p.track, half * 2, 1);
 
                     let min = unsafe { SendMessageW(hwnd, TBM_GETRANGEMIN, None, None) }.0 as i32;
                     let max = unsafe { SendMessageW(hwnd, TBM_GETRANGEMAX, None, None) }.0 as i32;
@@ -432,7 +635,7 @@ pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
                         let cur = x_of(pos);
                         let (l, r) = (anchor.min(cur), anchor.max(cur));
                         if r > l {
-                            let fill = if enabled { colour::ACCENT } else { colour::TEXT_DIM };
+                            let fill = if enabled { p.accent } else { p.text_dim };
                             let active = RECT { left: l, top: rail.top, right: r, bottom: rail.bottom };
                             rounded(hdc, &active, Some(fill), fill, half * 2, 1);
                         }
@@ -447,11 +650,11 @@ pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
                     let state = cd.uItemState;
                     let active = state.contains(CDIS_HOT) || state.contains(CDIS_SELECTED);
                     let fill = match () {
-                        _ if !enabled => colour::SURFACE,
-                        _ if active => colour::ACCENT_LIGHT,
-                        _ => colour::ACCENT,
+                        _ if !enabled => p.surface,
+                        _ if active => p.accent_light,
+                        _ => p.accent,
                     };
-                    let ring = if enabled { colour::TEXT } else { colour::TEXT_DIM };
+                    let ring = if enabled { p.on_accent } else { p.text_dim };
                     unsafe {
                         let pen = CreatePen(PS_SOLID, px(2).max(1), COLORREF(ring));
                         let brush = CreateSolidBrush(COLORREF(fill));
@@ -472,9 +675,9 @@ pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
     }
 }
 
-/// Paints a tab control's strip in the dark look from then on: every title on the window's
+/// Paints a tab control's strip in the palette in use from then on: every title on the window's
 /// background, the chosen one on the field colour with an accent line under it.
-pub fn dark_tabs(tabs: HWND) {
+pub fn tab_strip(tabs: HWND) {
     unsafe {
         let _ = SetWindowSubclass(tabs, Some(tabs_proc), 1, 0);
     }
@@ -499,6 +702,7 @@ unsafe extern "system" fn tabs_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 fn paint_tabs(tabs: HWND, hdc: HDC) {
     let dpi = unsafe { GetDpiForWindow(tabs) }.max(96);
     let px = |v: i32| controls::scale(v, dpi);
+    let p = palette();
     let mut client = RECT::default();
     unsafe {
         let _ = GetClientRect(tabs, &mut client);
@@ -513,7 +717,7 @@ fn paint_tabs(tabs: HWND, hdc: HDC) {
         let _ = DeleteObject(HGDIOBJ(b.0));
     };
     // the line under the strip
-    solid(&RECT { top: client.bottom - 1, ..client }, colour::BORDER);
+    solid(&RECT { top: client.bottom - 1, ..client }, p.border);
     for i in 0..count {
         let mut r = RECT::default();
         let mut buf = vec![0u16; 128];
@@ -532,49 +736,116 @@ fn paint_tabs(tabs: HWND, hdc: HDC) {
         // every title takes the full height of the strip, down to the line
         let mut cell = RECT { top: client.top, bottom: client.bottom - 1, ..r };
         if chosen {
-            solid(&cell, colour::SURFACE);
+            solid(&cell, p.surface);
             let under = px(if focused { 3 } else { 2 });
-            solid(&RECT { top: cell.bottom - under, ..cell }, colour::ACCENT);
+            solid(&RECT { top: cell.bottom - under, ..cell }, p.accent);
         }
-        let colour = if chosen { colour::TEXT } else { colour::TEXT_DIM };
+        let colour = if chosen { p.text } else { p.text_dim };
         draw_text(hdc, tabs, &mut buf[..len], &mut cell, colour, true);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::colour;
+    use super::*;
 
     /// Relative luminance (WCAG) of a `0x00BBGGRR` colour.
-    fn luminance(c: u32) -> f64 {
-        let lin = |v: u32| {
-            let s = v as f64 / 255.0;
-            if s <= 0.039_28 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * lin(c & 0xff) + 0.7152 * lin((c >> 8) & 0xff) + 0.0722 * lin((c >> 16) & 0xff)
+    fn lum(c: u32) -> f64 {
+        luminance([c as u8, (c >> 8) as u8, (c >> 16) as u8])
     }
 
     fn contrast(a: u32, b: u32) -> f64 {
-        let (l1, l2) = (luminance(a), luminance(b));
+        let (l1, l2) = (lum(a), lum(b));
         (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
     }
 
-    /// Text is readable on everything it is drawn on (WCAG AA: 4.5:1 for normal text, 3:1 for
-    /// the dimmed text of controls that are off and the boxes' outlines).
+    /// Text is readable on everything it is drawn on, in both palettes (WCAG AA: 4.5:1 for
+    /// normal text, 3:1 for the dimmed text of controls that are off, the accent marks and the
+    /// boxes' outlines).
     #[test]
     fn colours_keep_readable_contrast() {
-        for back in [colour::WINDOW, colour::SURFACE, colour::SURFACE_HOT, colour::SURFACE_PRESSED] {
-            assert!(contrast(colour::TEXT, back) >= 4.5, "text on {back:06x}: {:.2}", contrast(colour::TEXT, back));
+        for (name, p) in [("dark", DARK), ("light", LIGHT)] {
+            for back in [p.window, p.surface, p.surface_hot, p.surface_pressed] {
+                let c = contrast(p.text, back);
+                assert!(c >= 4.5, "{name}: text on {back:06x}: {c:.2}");
+            }
+            for back in [p.window, p.surface] {
+                let c = contrast(p.text_dim, back);
+                assert!(c >= 3.0, "{name}: dim text on {back:06x}: {c:.2}");
+            }
+            assert!(contrast(p.on_accent, p.accent) >= 3.0, "{name}: the tick on a ticked box");
+            assert!(contrast(p.accent, p.window) >= 3.0, "{name}: the accent line on the window");
+            assert!(contrast(p.accent_light, p.window) >= 4.5, "{name}: the hovered slider thumb");
+            assert!(contrast(p.track, p.window) >= 1.3, "{name}: the slider rail stands out from the window");
+            assert!(contrast(p.border, p.window) >= 1.3, "{name}: button outlines show");
+            assert!(contrast(p.surface, p.window) >= 1.02, "{name}: fields stand apart from the window");
         }
-        for back in [colour::WINDOW, colour::SURFACE] {
-            assert!(contrast(colour::TEXT_DIM, back) >= 3.0, "dim text on {back:06x}");
+        // the dark window stays apart from the viewer's default background behind it
+        let viewer = rgb(26, 26, 28);
+        assert!(lum(DARK.window) > lum(viewer));
+        // the two looks really are dark and light
+        assert!(lum(DARK.window) < 0.05 && lum(LIGHT.window) > 0.8);
+        assert!(lum(DARK.track) > lum(DARK.window) && lum(LIGHT.track) < lum(LIGHT.window));
+    }
+
+    #[test]
+    fn only_a_colour_set_change_counts() {
+        let area = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let colours = area("ImmersiveColorSet");
+        let other = area("intl");
+        assert!(is_colour_set_change(LPARAM(colours.as_ptr() as isize)));
+        assert!(!is_colour_set_change(LPARAM(other.as_ptr() as isize)));
+        assert!(!is_colour_set_change(LPARAM(0)));
+    }
+
+    #[test]
+    fn the_mode_picks_the_palette() {
+        assert!(resolve(ThemeMode::Dark, false) && resolve(ThemeMode::Dark, true));
+        assert!(!resolve(ThemeMode::Light, false) && !resolve(ThemeMode::Light, true));
+        assert!(resolve(ThemeMode::System, true) && !resolve(ThemeMode::System, false));
+
+        // per thread: this test's switching does not reach other tests
+        assert!(!set_mode(ThemeMode::Dark) || is_dark());
+        assert!(is_dark() && palette() == DARK);
+        assert!(set_mode(ThemeMode::Light), "dark to light is a change");
+        assert!(!is_dark() && palette() == LIGHT);
+        assert!(!set_mode(ThemeMode::Light), "the same palette again is no change");
+        assert!(!refresh_system(), "a chosen theme does not follow Windows");
+        let system = system_prefers_dark();
+        assert_eq!(set_mode(ThemeMode::System), system, "light to the system's");
+        assert_eq!(is_dark(), system);
+        assert!(!refresh_system(), "Windows has not changed since");
+
+        // one brush per palette colour, kept: switching back and forth makes no new ones
+        set_mode(ThemeMode::Dark);
+        let (dark_window, dark_surface) = (window_brush(), surface_brush());
+        set_mode(ThemeMode::Light);
+        let (light_window, light_surface) = (window_brush(), surface_brush());
+        assert_ne!(dark_window, light_window);
+        assert_ne!(dark_surface, light_surface);
+        set_mode(ThemeMode::Dark);
+        assert_eq!((window_brush(), surface_brush()), (dark_window, dark_surface));
+        set_mode(ThemeMode::Light);
+        assert_eq!((window_brush(), surface_brush()), (light_window, light_surface));
+        set_mode(ThemeMode::Dark);
+    }
+
+    /// The main window's title bar text and buttons are white on dark canvases and black on
+    /// light ones, whichever has more contrast.
+    #[test]
+    fn caption_text_follows_the_background() {
+        for dark in [[0, 0, 0], [26, 26, 28], [60, 60, 60], [0, 0, 255], [120, 40, 40]] {
+            assert!(wants_light_text(dark), "{dark:?}");
         }
-        assert!(contrast(colour::TEXT, colour::ACCENT) >= 3.0, "the tick on a ticked box");
-        assert!(contrast(colour::ACCENT, colour::WINDOW) >= 3.0, "the accent line on the window");
-        assert!(contrast(colour::ACCENT_LIGHT, colour::WINDOW) >= 4.5, "the hovered slider thumb");
-        assert!(luminance(colour::TRACK) > luminance(colour::WINDOW), "slider rail stands out from the window");
-        // the window stays apart from the viewer's default background behind it
-        let viewer = 26 | 26 << 8 | 28 << 16;
-        assert!(luminance(colour::WINDOW) > luminance(viewer));
+        for light in [[255, 255, 255], [243, 243, 243], [200, 200, 200], [255, 255, 0], [0, 255, 0]] {
+            assert!(!wants_light_text(light), "{light:?}");
+        }
+        // at the turning point both choices read about as well
+        for v in 0..=255u8 {
+            let c = [v, v, v];
+            let l = luminance(c) + 0.05;
+            let (white, black) = (1.05 / l, l / 0.05);
+            assert_eq!(wants_light_text(c), white >= black, "{v}");
+        }
     }
 }

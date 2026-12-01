@@ -424,7 +424,7 @@ fn the_preview_follows_the_chosen_row_and_the_result_box() {
         let p = p.borrow();
         assert_eq!((p.size, p.pixels.len()), ((2, 1), 8));
         assert!(p.message.is_empty());
-        let back = if THEMED.with(Cell::get) { theme::colour::SURFACE } else { unsafe { GetSysColor(COLOR_WINDOW) } };
+        let back = if THEMED.with(Cell::get) { theme::palette().surface } else { unsafe { GetSysColor(COLOR_WINDOW) } };
         assert_eq!(p.pixels[..4], [(back >> 16) as u8, (back >> 8) as u8, back as u8, 255]);
         assert_eq!(p.pixels[4..], [255, 0, 0, 255], "blue first: the rows are BGRA");
     });

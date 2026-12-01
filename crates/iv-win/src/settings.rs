@@ -24,6 +24,18 @@ pub enum StartupWindow {
     Fullscreen,
 }
 
+/// The colours of the viewer's own windows (settings, edit panel, help, batch conversion), their
+/// title bars, menus and the floating toolbar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeMode {
+    /// Dark or light as Windows' "app mode" is set (Personalisation > Colours), following it
+    /// when it changes.
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
 /// How the main window is first shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartState {
@@ -114,6 +126,17 @@ impl Choice for StartupWindow {
     }
 }
 
+impl Choice for ThemeMode {
+    const ALL: &'static [Self] = &[ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
+    fn code(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        }
+    }
+}
+
 /// `#[serde(with = "choice")]` for a [`Choice`] field.
 mod choice {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -181,6 +204,10 @@ pub struct Settings {
     pub hdr_output: bool,
     /// Show the translucent floating toolbar and side navigation arrows when moving the mouse.
     pub floating_hud: bool,
+    /// The look of the viewer's windows, menus and floating toolbar: `"system"` (as Windows' app
+    /// mode), `"dark"` or `"light"`.
+    #[serde(with = "choice")]
+    pub theme: ThemeMode,
 }
 
 /// The main window's restored (not maximised, not full-screen) rectangle in workspace
@@ -255,6 +282,7 @@ impl Default for Settings {
             frame_counter: true,
             hdr_output: true,
             floating_hud: true,
+            theme: ThemeMode::System,
         }
     }
 }
@@ -567,6 +595,26 @@ mod tests {
         }
         assert_eq!(AtEnd::from_code(" Next_Folder "), Some(AtEnd::NextFolder));
         assert_eq!(StartupWindow::Fullscreen.index(), 2);
+    }
+
+    #[test]
+    fn theme_mode_round_trips_and_unknown_codes_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        for theme in ThemeMode::ALL {
+            let s = Settings { theme: *theme, ..Default::default() };
+            s.save(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("theme = \"{}\"", theme.code())), "{text}");
+            assert_eq!(Settings::load(&path), (s, None));
+        }
+        assert_eq!(Settings::parse("theme = \"DARK\"").unwrap().theme, ThemeMode::Dark);
+        assert_eq!(Settings::parse("theme = \"sepia\"").unwrap().theme, ThemeMode::System);
+        assert_eq!(Settings::parse("").unwrap().theme, ThemeMode::System);
+        assert!(Settings::parse("theme = 1").is_err());
+        let codes: Vec<_> = ThemeMode::ALL.iter().map(|t| t.code()).collect();
+        assert_eq!(codes, ["system", "dark", "light"]);
+        assert_eq!(ThemeMode::Light.index(), 2);
     }
 
     #[test]

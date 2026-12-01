@@ -1,5 +1,6 @@
 //! HEIF item properties of an AVIF's primary image that `avif-parse` does not expose: rotation
-//! (`irot`), mirroring (`imir`) and an ICC profile (`colr`), read straight from the `meta` box.
+//! (`irot`), mirroring (`imir`), an ICC profile and colour code points (`colr`), read straight
+//! from the `meta` box.
 //!
 //! Every read is bounds-checked and nothing here fails: a property box that cannot be read is
 //! skipped, like a broken EXIF orientation tag (`avif-parse` has already accepted the file).
@@ -8,20 +9,22 @@ use std::sync::Arc;
 
 use iv_core::Orientation;
 
+use crate::cicp::Cicp;
+
 /// What the container says about how to show the primary image.
 ///
 /// Read: `irot` and `imir`, composed in their `ipma` order, as HEIF (ISO/IEC 23008-12) applies
-/// transformative properties (MIAF fixes that order to clean aperture, rotation, mirror); and
-/// the first `colr` that holds an ICC profile (`prof`, or the restricted `rICC`).
+/// transformative properties (MIAF fixes that order to clean aperture, rotation, mirror); the
+/// first `colr` that holds an ICC profile (`prof`, or the restricted `rICC`); and the first
+/// `nclx` `colr`: colour primaries, transfer, YCbCr matrix and range as code points, which take
+/// precedence over the AV1 sequence header's (MIAF 7.3.6.4).
 ///
-/// Not read: the clean aperture (`clap`) crop, so the whole coded image is shown. An `nclx`
-/// `colr` carries no profile; `avif-decode` takes the YUV matrix and range from the AV1 sequence
-/// header instead (BT.601 when unspecified there), and its primaries and transfer are not
-/// colour-managed: such an image is shown as if it were sRGB.
+/// Not read: the clean aperture (`clap`) crop, so the whole coded image is shown.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ItemProperties {
     pub orientation: Orientation,
     pub icc: Option<Arc<[u8]>>,
+    pub nclx: Option<Cicp>,
 }
 
 impl ItemProperties {
@@ -60,7 +63,14 @@ impl ItemProperties {
             match (kind, payload.first()) {
                 (b"irot", Some(&angle)) => props.orientation = props.orientation.then(rotation(angle)),
                 (b"imir", Some(&axis)) => props.orientation = props.orientation.then(mirror(axis)),
-                (b"colr", _) if props.icc.is_none() => props.icc = icc(payload),
+                (b"colr", _) => {
+                    if props.icc.is_none() {
+                        props.icc = icc(payload);
+                    }
+                    if props.nclx.is_none() {
+                        props.nclx = nclx(payload);
+                    }
+                }
                 _ => {}
             }
         }
@@ -89,6 +99,25 @@ fn mirror(axis: u8) -> Orientation {
 fn icc(colr: &[u8]) -> Option<Arc<[u8]>> {
     let (kind, profile) = colr.split_first_chunk::<4>()?;
     (matches!(kind, b"prof" | b"rICC") && !profile.is_empty()).then(|| Arc::from(profile))
+}
+
+/// The code points of a `colr` box of type `nclx`: 16-bit primaries, transfer and matrix, then
+/// the full-range flag in the top bit of a byte.
+fn nclx(colr: &[u8]) -> Option<Cicp> {
+    let (kind, body) = colr.split_first_chunk::<4>()?;
+    if kind != b"nclx" {
+        return None;
+    }
+    let mut r = Reader(body);
+    let (primaries, transfer, matrix, flags) = (r.u16()?, r.u16()?, r.u16()?, r.u8()?);
+    // H.273 code points are 8-bit; larger ones are reserved
+    let code = |v: u16| u8::try_from(v).unwrap_or(u8::MAX);
+    Some(Cicp {
+        primaries: code(primaries),
+        transfer: code(transfer),
+        matrix: code(matrix),
+        full_range: flags & 0x80 != 0,
+    })
 }
 
 /// Appends the property indices `ipma` associates with `item`, in order.
@@ -311,6 +340,25 @@ mod tests {
         assert_eq!(ItemProperties::of_primary_item(&file(1, &[nclx], ipma(&[(1, &[1])]))).icc, None);
         let empty = bx(b"colr", b"prof");
         assert_eq!(ItemProperties::of_primary_item(&file(1, &[empty], ipma(&[(1, &[1])]))).icc, None);
+    }
+
+    #[test]
+    fn nclx_code_points_are_read_beside_a_profile() {
+        let pq = bx(b"colr", &[b"nclx".as_slice(), &[0, 9, 0, 16, 0, 9, 0x80]].concat());
+        let prof = bx(b"colr", &[b"prof".as_slice(), b"PROFILE"].concat());
+        let props = ItemProperties::of_primary_item(&file(1, &[prof, pq.clone()], ipma(&[(1, &[1, 2])])));
+        assert_eq!(props.icc.as_deref(), Some(b"PROFILE".as_slice()));
+        assert_eq!(props.nclx, Some(Cicp { primaries: 9, transfer: 16, matrix: 9, full_range: true }));
+        // the first one counts; a narrow-range flag is the top bit clear
+        let hlg = bx(b"colr", &[b"nclx".as_slice(), &[0, 1, 0, 18, 0, 1, 0x7f]].concat());
+        let props = ItemProperties::of_primary_item(&file(1, &[hlg, pq], ipma(&[(1, &[1, 2])])));
+        assert_eq!(props.nclx, Some(Cicp { primaries: 1, transfer: 18, matrix: 1, full_range: false }));
+        // a truncated one is skipped; out-of-range code points are reserved ones
+        let short = bx(b"colr", &[b"nclx".as_slice(), &[0, 9, 0, 16]].concat());
+        assert_eq!(ItemProperties::of_primary_item(&file(1, &[short], ipma(&[(1, &[1])]))).nclx, None);
+        let wide = bx(b"colr", &[b"nclx".as_slice(), &[1, 0, 0, 16, 0, 0, 0]].concat());
+        let props = ItemProperties::of_primary_item(&file(1, &[wide], ipma(&[(1, &[1])])));
+        assert_eq!(props.nclx.map(|c| (c.primaries, c.transfer)), Some((255, 16)));
     }
 
     /// Every prefix of a file, and every single-byte corruption of its `meta`, reads without a

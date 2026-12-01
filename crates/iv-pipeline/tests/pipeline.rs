@@ -107,6 +107,79 @@ fn float_images_are_kept_tone_mapped_with_their_hdr_gain() {
     }
 }
 
+#[path = "../../iv-codec/tests/support/gain_map.rs"]
+mod gain_map;
+
+/// An Ultra HDR JPEG is already the 8-bit SDR picture: the pipeline keeps it as decoded (no tone
+/// mapping) and passes the decoder's gain map on for an HDR screen.
+#[test]
+fn an_ultra_hdr_jpeg_keeps_its_pixels_and_its_gain_map() {
+    let (w, h) = (32u32, 16u32);
+    let base: Vec<u8> = (0..h).flat_map(|_| (0..w).flat_map(|x| [if x < w / 2 { 90 } else { 235 }; 3])).collect();
+    let map: Vec<u8> = (0..h / 2).flat_map(|_| (0..w / 2).map(|x| if x < w / 4 { 0 } else { 255 })).collect();
+    let base = gain_map::jpeg(&base, w, h, false);
+    let map = gain_map::jpeg(&map, w / 2, h / 2, true);
+    let map = gain_map::with_segments(&map, &[gain_map::gain_map_xmp(0.0, 2.0, 0.0, false)]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ultrahdr.jpg");
+    std::fs::write(&path, gain_map::ultra_hdr(&base, &map, true)).unwrap();
+
+    let (p, rx) = pipeline(u64::MAX, 1);
+    assert!(p.request(&path, &[]).is_none());
+    let d = ready_for(&rx, &path);
+    assert_eq!(d.image.format(), iv_core::PixelFormat::Rgba8);
+    let plain =
+        iv_codec::default_registry().decode(&Source::from_bytes("sdr.jpg", base), &CancelToken::never()).unwrap();
+    assert_eq!(d.image.data(), plain.image.data(), "the SDR picture as the camera made it");
+    let gain = d.hdr.as_ref().expect("the gain map reaches the viewer");
+    assert_eq!((gain.width(), gain.height()), (w, h));
+    let at = |x: u32, y: u32| iv_core::HdrGain::decode(gain.data()[(y * w + x) as usize]);
+    assert!((at(2, 3) - 1.0).abs() < 0.01, "{}", at(2, 3));
+    assert!((at(30, 12) / 4.0 - 1.0).abs() < 0.03, "{}", at(30, 12));
+    assert!(gain.peak() > 3.0, "{}", gain.peak());
+    assert_eq!(d.memory_size(), (w * h * 4 + w * h * 2) as usize);
+}
+
+/// A 16-bit PQ PNG (`cICP`) is a float image to the pipeline: tone-mapped to 8 bits with its
+/// highlights' gains kept.
+#[test]
+fn a_pq_png_is_tone_mapped_with_its_hdr_gain() {
+    let pq = |light: f64| (iv_codec::cicp::pq_inverse_eotf(light) * 65535.0).round() as u16;
+    let (white, bright) = (pq(1.0), pq(8.0));
+    let px: Vec<u16> = (0..16).flat_map(|i| if i < 8 { [white, white, white, 65535] } else { [bright; 4] }).collect();
+    let mut png = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(&mut png),
+        &px.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+        4,
+        4,
+        image::ExtendedColorType::Rgba16,
+    )
+    .unwrap();
+    // cICP (BT.2020, PQ, RGB, full range) right after IHDR
+    let mut chunk = 4u32.to_be_bytes().to_vec();
+    chunk.extend_from_slice(b"cICP\x09\x10\x00\x01");
+    chunk.extend_from_slice(&crc32(&chunk[4..]).to_be_bytes());
+    png.splice(33..33, chunk);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pq.png");
+    std::fs::write(&path, png).unwrap();
+
+    let (p, rx) = pipeline(u64::MAX, 1);
+    assert!(p.request(&path, &[]).is_none());
+    let d = ready_for(&rx, &path);
+    assert_eq!(d.image.format(), iv_core::PixelFormat::Rgba8);
+    assert_eq!(d.info.bits_per_channel, 32);
+    let gain = d.hdr.as_ref().expect("highlights above SDR white leave a gain");
+    assert!(gain.peak() >= 8.0 && gain.peak() < 9.0, "{}", gain.peak());
+    let lin = |v: u8| iv_core::srgb_decode(v as f32 / 255.0);
+    // the 8-bit pixel's light times its gain is the light the file holds
+    for (i, want) in [(0, 1.0), (12, 8.0)] {
+        let back = lin(d.image.data()[i * 4]) * iv_core::HdrGain::decode(gain.data()[i]);
+        assert!((back / want - 1.0).abs() < 0.03, "pixel {i}: {back}");
+    }
+}
+
 #[test]
 fn neighbours_are_prefetched_and_then_served_instantly() {
     let dir = tempfile::tempdir().unwrap();
@@ -910,4 +983,96 @@ fn an_image_too_large_to_open_says_so() {
             _ => {}
         }
     }
+}
+
+/// A 64×64 PNG of one colour, tagged with `icc` when given.
+fn write_tagged_png(path: &Path, px: [u8; 3], icc: Option<Vec<u8>>) {
+    use image::ImageEncoder;
+    let data: Vec<u8> = std::iter::repeat_n(px, (SIDE * SIDE) as usize).flatten().collect();
+    let mut out = Vec::new();
+    let mut enc = image::codecs::png::PngEncoder::new(&mut out);
+    if let Some(icc) = icc {
+        enc.set_icc_profile(icc).unwrap();
+    }
+    enc.write_image(&data, SIDE, SIDE, image::ExtendedColorType::Rgb8).unwrap();
+    std::fs::write(path, out).unwrap();
+}
+
+fn display(profile: moxcms::ColorProfile) -> Option<Arc<iv_codec::DisplayProfile>> {
+    Some(Arc::new(iv_codec::DisplayProfile::from_icc(&profile.encode().unwrap()).unwrap()))
+}
+
+fn near(a: &[u8], b: [u8; 4], tol: i32) -> bool {
+    a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= tol)
+}
+
+#[test]
+fn a_new_monitor_profile_converts_the_pixels_and_drops_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let untagged = dir.path().join("untagged.png");
+    let p3_file = dir.path().join("p3.png");
+    write_tagged_png(&untagged, [255, 0, 0], None);
+    write_tagged_png(&p3_file, [255, 0, 0], Some(moxcms::ColorProfile::new_display_p3().encode().unwrap()));
+    let (p, rx) = pipeline(u64::MAX, 1);
+
+    // an sRGB monitor (no profile): sRGB red as it is, P3 red clipped to sRGB red
+    assert!(p.display_profile().is_none());
+    p.request(&untagged, &[]);
+    assert_eq!(&ready_for(&rx, &untagged).image.data()[..4], &[255, 0, 0, 255]);
+    p.request(&p3_file, &[]);
+    assert!(near(&ready_for(&rx, &p3_file).image.data()[..4], [255, 0, 0, 255], 1));
+    settle(&p);
+    assert_eq!(p.stats().cached, 2);
+
+    // the window moved onto a Display P3 monitor
+    assert!(p.set_display_profile(display(moxcms::ColorProfile::new_display_p3())));
+    assert_eq!(p.stats().cached, 0, "pixels converted for the old monitor are dropped");
+    assert_eq!(p.stats().used_bytes, 0);
+    assert!(p.cached(&untagged).is_none());
+    // the same profile again (read anew, same bytes) is no change
+    assert!(!p.set_display_profile(display(moxcms::ColorProfile::new_display_p3())));
+
+    assert!(p.request(&untagged, &[]).is_none(), "decoded again for the new monitor");
+    let shown = ready_for(&rx, &untagged);
+    assert!(near(&shown.image.data()[..4], [234, 51, 35, 255], 3), "sRGB red on P3: {:?}", &shown.image.data()[..4]);
+    assert!(shown.color_managed);
+    p.request(&p3_file, &[]);
+    assert_eq!(&ready_for(&rx, &p3_file).image.data()[..4], &[255, 0, 0, 255], "P3 red keeps its full gamut");
+
+    // back onto an sRGB monitor: its profile counts as none
+    assert!(p.set_display_profile(display(moxcms::ColorProfile::new_srgb())));
+    assert!(p.display_profile().is_none());
+    assert!(!p.set_display_profile(None));
+    p.request(&untagged, &[]);
+    assert_eq!(&ready_for(&rx, &untagged).image.data()[..4], &[255, 0, 0, 255]);
+}
+
+/// A decode running for the old monitor when the profile changes is dropped: the image is
+/// decoded again for the new one, and the old pixels are never announced or cached.
+#[test]
+fn a_decode_for_the_old_monitor_is_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("held-red.png");
+    write_tagged_png(&file, [255, 0, 0], None);
+    let (p, rx, gate) = gated_pipeline("held", u64::MAX, 1);
+
+    p.request(&file, &[]);
+    gate.wait_for(1);
+    assert!(p.set_display_profile(display(moxcms::ColorProfile::new_display_p3())));
+    // the viewer asks for the image on screen again: a decode for the new monitor starts
+    assert!(p.request(&file, &[]).is_none());
+    gate.wait_for(2);
+    gate.open();
+    let shown = ready_for(&rx, &file);
+    assert!(near(&shown.image.data()[..4], [234, 51, 35, 255], 3), "{:?}", &shown.image.data()[..4]);
+    settle(&p);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while p.stats().reserved_bytes != 0 {
+        assert!(Instant::now() < deadline, "{:?}", p.stats());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(readies(&rx).is_empty(), "the decode for the old monitor is not announced");
+    let cached = p.cached(&file).expect("the new decode is cached");
+    assert!(near(&cached.image.data()[..4], [234, 51, 35, 255], 3), "the cache holds the new monitor's pixels");
 }
