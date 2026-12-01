@@ -175,6 +175,7 @@ const DEFAULTS: &[(&str, Command)] = &[
     ("D", Command::ViewToggleSpread),
     ("Shift+D", Command::ViewToggleDirection),
     ("Ctrl+M", Command::ViewToggleMenuBar),
+    ("Tab", Command::ViewToggleHud),
     ("P", Command::AnimPlayPause),
     (".", Command::AnimNextFrame),
     (",", Command::AnimPrevFrame),
@@ -295,6 +296,8 @@ mod tests {
             assert!(map.bindings.values().any(|c| *c == cmd), "{} has no default key", cmd.id());
         }
         assert_eq!(map.lookup(&Chord::parse("Ctrl+O").unwrap()), Some(Command::FileOpen));
+        assert_eq!(map.lookup(&Chord::parse("Tab").unwrap()), Some(Command::ViewToggleHud));
+        assert_eq!(map.chords_for(Command::ViewToggleHud).len(), 1, "Tab is the floating toolbar's only key");
     }
 
     #[test]

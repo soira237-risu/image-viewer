@@ -202,7 +202,8 @@ pub struct Settings {
     pub frame_counter: bool,
     /// Show highlights of floating-point images above SDR white on monitors in HDR mode.
     pub hdr_output: bool,
-    /// Show the translucent floating toolbar and side navigation arrows when moving the mouse.
+    /// Show the translucent floating toolbar and side navigation arrows when the viewer starts
+    /// (Tab shows or hides them at any time).
     pub floating_hud: bool,
     /// The look of the viewer's windows, menus and floating toolbar: `"system"` (as Windows' app
     /// mode), `"dark"` or `"light"`.
@@ -281,7 +282,7 @@ impl Default for Settings {
             confirm_delete: true,
             frame_counter: true,
             hdr_output: true,
-            floating_hud: true,
+            floating_hud: false,
             theme: ThemeMode::System,
         }
     }
@@ -424,9 +425,9 @@ mod tests {
         assert!(partial.hdr_output, "HDR highlights show unless turned off");
         std::fs::write(&path, "hdr_output = false\n").unwrap();
         assert!(!Settings::load(&path).0.hdr_output);
-        assert!(partial.floating_hud, "the floating toolbar shows unless turned off");
-        std::fs::write(&path, "floating_hud = false\n").unwrap();
-        assert!(!Settings::load(&path).0.floating_hud);
+        assert!(!partial.floating_hud, "images open without the floating toolbar unless asked for");
+        std::fs::write(&path, "floating_hud = true\n").unwrap();
+        assert!(Settings::load(&path).0.floating_hud);
 
         std::fs::write(&path, "cache_mib = 1\nsave_quality = 0\nnearest_above_zoom = 1000.0\n").unwrap();
         let (clamped, _) = Settings::load(&path);

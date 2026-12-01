@@ -7,7 +7,7 @@ use crate::keymap::{Chord, Keymap};
 use crate::wheel::{WheelUse, wheel_use};
 
 /// Commands in the order the help lists them: files, browsing, view, editing, windows.
-const ORDER: [Command; 40] = [
+const ORDER: [Command; 41] = [
     Command::FileOpen,
     Command::FileSave,
     Command::FileSaveAs,
@@ -32,6 +32,7 @@ const ORDER: [Command; 40] = [
     Command::ViewToggleSpread,
     Command::ViewToggleDirection,
     Command::ViewToggleMenuBar,
+    Command::ViewToggleHud,
     Command::AnimPlayPause,
     Command::AnimNextFrame,
     Command::AnimPrevFrame,
@@ -120,6 +121,7 @@ mod tests {
         let rows = rows(&Keymap::defaults(), &EN, false);
         assert_eq!(keys_of(&rows, EN.next), "Right, Space, Mouse5, PageDown");
         assert_eq!(keys_of(&rows, EN.help), "F1");
+        assert_eq!(keys_of(&rows, EN.floating_toolbar), "Tab");
         assert_eq!(keys_of(&rows, EN.zoom_at_cursor), EN.mouse_wheel);
     }
 

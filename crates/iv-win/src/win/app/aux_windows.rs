@@ -463,6 +463,7 @@ impl App {
                 let zoom_changed = s.zoom_on_open != self.settings.zoom_on_open;
                 let theme_changed = s.theme != self.settings.theme;
                 let sort_changed = s.sort_order() != self.settings.sort_order();
+                let hud_changed = s.floating_hud != self.settings.floating_hud;
                 self.settings = s.clamped();
                 if zoom_changed {
                     // the image on screen shows the new way at once
@@ -491,6 +492,10 @@ impl App {
                 if theme_changed {
                     // chosen in the settings window, or put back by its Cancel
                     self.apply_theme_setting();
+                }
+                if hud_changed {
+                    // the startup setting shows its effect at once (Tab still toggles it)
+                    self.set_hud_visible(self.settings.floating_hud);
                 }
                 self.settings_changed();
             }
@@ -612,9 +617,6 @@ impl App {
             && theme::enabled()
         {
             theme::set_caption_colour(hwnd, self.settings.background);
-        }
-        if !self.settings.floating_hud {
-            self.hide_hud();
         }
         self.sync_panel();
         self.invalidate();

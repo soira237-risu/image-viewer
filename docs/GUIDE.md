@@ -66,6 +66,7 @@
 | `P` | 애니메이션(GIF·WebP·APNG·JPEG XL) 재생 / 일시정지 |
 | `.` / `,` | 다음 / 이전 프레임 (일시정지 후 프레임 단위 이동) |
 | `Ctrl+M` | 메뉴 표시줄 보이기 / 숨기기 (`Alt`·`F10`으로도 접근) |
+| `Tab` | 플로팅 도구 모음(하단 캡슐 바·좌우 화살표) 보이기 / 숨기기 |
 | 우클릭 | 전체 명령 메뉴 |
 | `F2` | 설정 |
 | `F1` | 단축키 도움말 |
@@ -109,7 +110,7 @@
 | 보기 | 두 쪽 보기를 오른쪽에서 왼쪽으로 | `spread_right_to_left = true` |
 | 보기 | 움직이는 이미지의 프레임 번호 표시 | `frame_counter = true` |
 | 보기 | HDR 모니터에서 HDR 이미지 하이라이트 표시 | `hdr_output = true` |
-| 보기 | 마우스를 움직이면 하단에 플로팅 도구 모음 표시 | `floating_hud = true` |
+| 보기 | 시작할 때 플로팅 도구 모음 표시 (`Tab`으로 언제든 켜고 끔) | `floating_hud = false` |
 | 보기 | 테마 (설정·편집·도움말·일괄 변환 창, 메뉴, 플로팅 도구 모음) | `theme = "system"` / `"dark"` / `"light"` |
 | 탐색 | 정렬 기준 / 거꾸로 정렬 | `sort = "name"` / `"modified"` / `"size"`, `sort_descending = false` |
 | 탐색 | 폴더 끝에서 | `at_end = "wrap"` / `"stop"` / `"next_folder"` |
