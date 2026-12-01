@@ -41,15 +41,15 @@ impl Geometry {
             adjusts: Vec::new(),
         };
         for op in ops {
-            match *op {
+            match op {
                 Op::Orient(t) => {
-                    g.orientation = g.orientation.then(t);
+                    g.orientation = g.orientation.then(*t);
                     if t.swaps_dimensions() {
                         g.size = (g.size.1, g.size.0);
                     }
                 }
                 Op::Crop(r) => {
-                    let r = clamp_rect(r, g.size);
+                    let r = clamp_rect(*r, g.size);
                     let (w, h) = (g.size.0 as f64, g.size.1 as f64);
                     let m = g.orientation.display_to_stored_uv();
                     let map =
@@ -62,12 +62,20 @@ impl Geometry {
                     g.crop = [cx + s0 * cw, cy + t0 * ch, (s1 - s0) * cw, (t1 - t0) * ch];
                     g.size = (r.width, r.height);
                 }
-                Op::Resize { width, height } => g.size = (width.max(1), height.max(1)),
+                Op::Resize { width, height } => g.size = ((*width).max(1), (*height).max(1)),
                 Op::Adjust(a) => {
                     if !a.is_identity() {
-                        g.adjusts.push(a)
+                        g.adjusts.push(*a)
                     }
                 }
+                // Pixel-level ops are handled by `apply::apply_ops`, not pure `Geometry` reduction.
+                Op::RotateFree { .. }
+                | Op::TrimAlpha { .. }
+                | Op::Sharpen { .. }
+                | Op::Blur { .. }
+                | Op::RemoveBgBorder { .. }
+                | Op::MagicWandErase { .. }
+                | Op::Brush(_) => {}
             }
         }
         g

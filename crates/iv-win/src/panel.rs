@@ -1,12 +1,83 @@
 //! The edit panel's state and the actions it reports; the window itself lives in `win::panel`.
 //! The panel only reports what the user did; the app applies it.
 
-use iv_ops::{Adjust, Op};
+use iv_ops::{Adjust, BrushKind, Op};
+
+use crate::edit::AspectPreset;
+
+/// Active interactive mouse tool on the main image canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasTool {
+    /// Normal pan/zoom viewing (Shift+drag still starts a quick crop selection).
+    #[default]
+    Pan,
+    /// Interactive crop box with 8 handles, move, rule-of-thirds grid, and aspect-ratio lock.
+    Crop,
+    /// Click any pixel to erase its connected (or global) colour region with feathered edges.
+    MagicWand,
+    /// Drag on the canvas to apply mosaic, blur, transparent erase, or restore strokes.
+    Brush,
+}
+
+/// Which brush effect is selected in the Brush tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrushTool {
+    #[default]
+    Mosaic,
+    Blur,
+    Erase,
+    Restore,
+}
+
+impl BrushTool {
+    pub const ALL: [BrushTool; 4] = [BrushTool::Mosaic, BrushTool::Blur, BrushTool::Erase, BrushTool::Restore];
+
+    /// Converts the UI brush tool + strength slider (`2..=48`) into an [`iv_ops::BrushKind`] and
+    /// edge hardness (`0.0..=1.0`).
+    pub fn to_op(self, strength: u32) -> (BrushKind, f32) {
+        match self {
+            BrushTool::Mosaic => (BrushKind::Mosaic { block: strength.clamp(4, 48) }, 0.95),
+            BrushTool::Blur => (BrushKind::Blur { radius: (strength as f32 * 0.45).clamp(1.5, 22.0) }, 0.35),
+            BrushTool::Erase => (BrushKind::Erase, (strength as f32 / 48.0).clamp(0.15, 0.95)),
+            BrushTool::Restore => (BrushKind::Restore, (strength as f32 / 48.0).clamp(0.15, 0.95)),
+        }
+    }
+}
 
 pub struct PanelState {
     pub open: bool,
+    /// Active tab index (`0` Basic·Crop, `1` Tone·Filter, `2` Cutout, `3` Brush).
+    pub tab: usize,
+    /// Active canvas mouse tool.
+    pub tool: CanvasTool,
+    /// Aspect ratio lock used by Crop mode.
+    pub aspect: AspectPreset,
+    /// Arbitrary-angle straighten slider (`-45.0..=45.0` degrees).
+    pub straighten_deg: f32,
+    /// Crop out transparent corners after arbitrary-angle rotation.
+    pub straighten_auto_crop: bool,
     /// Slider values; mirrors the newest adjustment edit.
     pub adjust: Adjust,
+    /// Unsharp mask strength (`0.0..=2.0`).
+    pub sharpen_amount: f32,
+    /// Gaussian blur radius (`0.5..=25.0` px).
+    pub blur_radius: f32,
+    /// Cutout perceptual colour tolerance (`1..=100`).
+    pub cutout_tolerance: u8,
+    /// Cutout anti-aliased edge feathering (`0..=10` px).
+    pub cutout_feather: u8,
+    /// Magic wand flood-fill contiguous region only (`false` = global colour match).
+    pub cutout_contiguous: bool,
+    /// Remove background colour halo on semi-transparent cutout edges.
+    pub cutout_decontaminate: bool,
+    /// Selected canvas brush tool.
+    pub brush_tool: BrushTool,
+    /// Brush radius in image pixels (`4..=120`).
+    pub brush_radius: u32,
+    /// Mosaic block size / blur strength / eraser hardness (`4..=48`).
+    pub brush_strength: u32,
+    /// When true, the main viewport previews the unedited original image for before/after comparison.
+    pub compare_original: bool,
     /// Resize fields; (0, 0) until an image size is known.
     pub resize: (u32, u32),
     pub keep_aspect: bool,
@@ -16,14 +87,69 @@ pub struct PanelState {
 
 impl Default for PanelState {
     fn default() -> Self {
-        Self { open: false, adjust: Adjust::default(), resize: (0, 0), keep_aspect: true, quality: 90 }
+        Self {
+            open: false,
+            tab: 0,
+            tool: CanvasTool::Pan,
+            aspect: AspectPreset::Free,
+            straighten_deg: 0.0,
+            straighten_auto_crop: true,
+            adjust: Adjust::default(),
+            sharpen_amount: 0.6,
+            blur_radius: 3.0,
+            cutout_tolerance: 18,
+            cutout_feather: 2,
+            cutout_contiguous: true,
+            cutout_decontaminate: true,
+            brush_tool: BrushTool::Mosaic,
+            brush_radius: 28,
+            brush_strength: 16,
+            compare_original: false,
+            resize: (0, 0),
+            keep_aspect: true,
+            quality: 90,
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelAction {
+    /// Active tab changed (`0..4`).
+    SetTab(usize),
+    /// Toggle or switch the active canvas mouse tool.
+    SetTool(CanvasTool),
+    /// Crop aspect-ratio preset changed.
+    SetAspect(AspectPreset),
+    /// Apply the active crop selection.
+    CropApply,
+    /// Cancel crop mode and clear the selection.
+    CropCancel,
+    /// Trim transparent margins around the image.
+    TrimAlpha,
+    /// Straighten angle slider changed (`-45.0..=45.0`).
+    StraightenChanged(f32),
+    StraightenAutoCrop(bool),
+    StraightenApply,
+    StraightenReset,
     /// The sliders moved: replace the adjustment being dragged.
     Adjust(Adjust),
+    /// Compute and apply automatic tone balance from the image histogram.
+    AutoEnhance,
+    SharpenChanged(f32),
+    SharpenApply,
+    BlurChanged(f32),
+    BlurApply,
+    /// One-click border-seeded background removal.
+    RemoveBgBorder,
+    CutoutTolerance(u8),
+    CutoutFeather(u8),
+    CutoutContiguous(bool),
+    CutoutDecontaminate(bool),
+    BrushTool(BrushTool),
+    BrushRadius(u32),
+    BrushStrength(u32),
+    /// Toggle before/after original image comparison.
+    CompareOriginal(bool),
     Edit(Op),
     Undo,
     Redo,
@@ -48,6 +174,7 @@ pub enum PanelAction {
 pub struct PanelContext {
     /// Size of the edited image, if one is shown.
     pub size: Option<(u32, u32)>,
+    pub has_selection: bool,
     pub can_undo: bool,
     pub can_redo: bool,
     pub edited: bool,

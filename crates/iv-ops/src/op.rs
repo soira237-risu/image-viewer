@@ -1,5 +1,7 @@
 //! Edit operations and the undoable stack holding them.
 
+use std::sync::Arc;
+
 use iv_core::Orientation;
 
 /// A rectangle in pixels.
@@ -12,8 +14,8 @@ pub struct Rect {
 }
 
 /// Tone adjustments, applied to sRGB-encoded values in 0..1, in this order:
-/// brightness (added), contrast (around mid-grey), gamma, saturation (around Rec.709 luma).
-/// All zero (gamma one) is the identity.
+/// brightness (added), contrast (around mid-grey), gamma, colour temperature (warm/cool shift),
+/// saturation (around Rec.709 luma). All zero (gamma one) is the identity.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Adjust {
     /// −1..1, added to every channel.
@@ -24,11 +26,13 @@ pub struct Adjust {
     pub gamma: f32,
     /// −1..1; −1 is greyscale, 1 doubles colourfulness.
     pub saturation: f32,
+    /// −1..1; negative cools (blue), positive warms (amber).
+    pub temperature: f32,
 }
 
 impl Default for Adjust {
     fn default() -> Self {
-        Self { brightness: 0.0, contrast: 0.0, gamma: 1.0, saturation: 0.0 }
+        Self { brightness: 0.0, contrast: 0.0, gamma: 1.0, saturation: 0.0, temperature: 0.0 }
     }
 }
 
@@ -51,9 +55,15 @@ impl Adjust {
         if gamma == 1.0 { c } else { c.powf(1.0 / gamma) }
     }
 
-    /// Saturation around Rec.709 luma: the part of [`Self::apply`] that mixes the channels of
-    /// toned values (all within 0..1). At zero saturation it leaves them as they are.
-    fn mix(&self, [r, g, b]: [f32; 3]) -> [f32; 3] {
+    /// Colour temperature and saturation around Rec.709 luma: the part of [`Self::apply`] that
+    /// mixes channels (all within 0..1). When both are zero it leaves the channels untouched.
+    fn mix(&self, [mut r, mut g, mut b]: [f32; 3]) -> [f32; 3] {
+        if self.temperature != 0.0 {
+            let t = self.temperature.clamp(-1.0, 1.0);
+            r = (r + t * 0.14).clamp(0.0, 1.0);
+            g = (g + t * 0.02).clamp(0.0, 1.0);
+            b = (b - t * 0.14).clamp(0.0, 1.0);
+        }
         if self.saturation == 0.0 {
             return [r, g, b];
         }
@@ -66,7 +76,7 @@ impl Adjust {
 /// A chain of [`Adjust`]s prepared for integer channels of `N` levels (256 for 8-bit, 65536 for
 /// 16-bit): exactly what folding [`Adjust::apply`] over `c / (N - 1)` gives, with the first
 /// adjustment's tone curve looked up instead of computed per pixel. When no adjustment in the
-/// chain changes saturation, the channels never mix and the whole chain is one table.
+/// chain changes saturation or temperature, the channels never mix and the whole chain is one table.
 ///
 /// The screen preview and saving both map pixels through this, so what is shown is what is
 /// saved.
@@ -86,7 +96,7 @@ impl ToneTable {
         let (&first, rest) = adjusts.split_first()?;
         let max = (levels - 1) as f32;
         let first_tone: Vec<f32> = (0..levels).map(|i| first.tone(i as f32 / max)).collect();
-        let direct = adjusts.iter().all(|a| a.saturation == 0.0).then(|| {
+        let direct = adjusts.iter().all(|a| a.saturation == 0.0 && a.temperature == 0.0).then(|| {
             first_tone.iter().map(|&c| (rest.iter().fold(c, |c, a| a.tone(c)) * max).round() as u16).collect()
         });
         Some(Self { first, first_tone, rest: rest.to_vec(), direct, max })
@@ -110,9 +120,34 @@ impl ToneTable {
     }
 }
 
+/// Which pixel effect a canvas brush stroke applies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BrushKind {
+    /// Pixelates covered pixels onto an image-aligned `block × block` grid.
+    Mosaic { block: u32 },
+    /// Softly blurs covered pixels (for hiding text or faces).
+    Blur { radius: f32 },
+    /// Erases alpha to transparent (touching up cutouts).
+    Erase,
+    /// Restores pixels and alpha from before background removal / erasing.
+    Restore,
+}
+
+/// One continuous brush drag in the coordinates of the image as shown at that point in the stack.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrushStroke {
+    pub kind: BrushKind,
+    /// Brush radius in image pixels.
+    pub radius: f32,
+    /// Edge hardness in `0.0..=1.0` (1.0 = sharp edge, 0.0 = soft radial falloff).
+    pub hardness: f32,
+    /// Polyline waypoints in image pixels (at least one point).
+    pub points: Vec<(f32, f32)>,
+}
+
 /// One edit. Geometry is in the coordinates of the image as it looks *at that point* in the
 /// stack (after the edits before it).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     /// A rotation or flip, expressed as the orientation transform it applies.
     Orient(Orientation),
@@ -122,6 +157,44 @@ pub enum Op {
         height: u32,
     },
     Adjust(Adjust),
+    /// Arbitrary-angle straighten / rotation in degrees (positive = clockwise).
+    RotateFree {
+        degrees: f32,
+        /// When true, crops to the largest inscribed rectangle with no transparent corners.
+        auto_crop: bool,
+    },
+    /// Trims transparent borders where `alpha <= threshold`.
+    TrimAlpha {
+        threshold: u8,
+    },
+    /// Unsharp mask sharpening (`amount` in `0.0..=2.0`).
+    Sharpen {
+        amount: f32,
+    },
+    /// Separable Gaussian blur (`radius` in `0.5..=25.0` px).
+    Blur {
+        radius: f32,
+    },
+    /// Pure-Rust border-seeded background removal ("cutout") with anti-aliased edge feathering.
+    RemoveBgBorder {
+        /// Perceptual colour tolerance `1..=100`.
+        tolerance: u8,
+        /// Edge feathering width in pixels `0..=10`.
+        feather: u8,
+        /// Remove background colour halo on semi-transparent boundary pixels.
+        decontaminate: bool,
+    },
+    /// Pure-Rust magic-wand background/colour removal seeded at `(x, y)` in image pixels.
+    MagicWandErase {
+        x: u32,
+        y: u32,
+        tolerance: u8,
+        contiguous: bool,
+        feather: u8,
+        decontaminate: bool,
+    },
+    /// A freehand brush stroke (mosaic, blur, transparent erase, or restore).
+    Brush(Arc<BrushStroke>),
 }
 
 impl Op {
@@ -143,6 +216,17 @@ impl Op {
     pub fn is_orientation(&self) -> bool {
         matches!(self, Op::Orient(_))
     }
+
+    /// Whether this operation requires materializing pixels rather than reducing to a pure
+    /// [`crate::Geometry`] UV transform + tone table.
+    pub fn needs_pixels(&self) -> bool {
+        !matches!(self, Op::Orient(_) | Op::Crop(_) | Op::Resize { .. } | Op::Adjust(_))
+    }
+}
+
+/// Whether any op in `ops` requires materialized pixel processing.
+pub fn has_pixel_ops(ops: &[Op]) -> bool {
+    ops.iter().any(Op::needs_pixels)
 }
 
 /// The edits made to one image, with undo/redo.
@@ -282,7 +366,7 @@ mod tests {
     #[test]
     fn tone_tables_give_exactly_the_per_pixel_result() {
         let chains: Vec<Vec<Adjust>> = vec![
-            vec![Adjust { brightness: 0.1, contrast: 0.2, gamma: 1.3, saturation: 0.2 }],
+            vec![Adjust { brightness: 0.1, contrast: 0.2, gamma: 1.3, saturation: 0.2, temperature: 0.15 }],
             vec![Adjust { brightness: -0.2, contrast: 0.5, gamma: 0.6, ..Default::default() }],
             vec![Adjust { gamma: 2.2, ..Default::default() }, Adjust { contrast: -0.3, ..Default::default() }],
             vec![

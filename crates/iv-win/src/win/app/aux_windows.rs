@@ -754,7 +754,8 @@ impl App {
     pub(super) fn panel_context(&self) -> PanelContext {
         let shown = self.current.as_ref().is_some_and(|c| self.display.as_ref().is_some_and(|d| d.path == c.path));
         PanelContext {
-            size: if shown { self.geometry().map(|g| g.size) } else { None },
+            size: if shown { self.edited_size() } else { None },
+            has_selection: shown && self.selection.is_some(),
             can_undo: self.edits.can_undo(),
             can_redo: self.edits.can_redo(),
             // Save is greyed out while the edits are being saved
@@ -779,6 +780,42 @@ impl App {
         let size = self.panel_context().size;
         self.clear_notice();
         match action {
+            PanelAction::SetTab(tab) => {
+                self.panel.tab = tab.min(3);
+                // Switching to the Brush tab arms the brush tool automatically; leaving it
+                // returns to Pan unless Crop/MagicWand was picked in that tab.
+                if self.panel.tab == 3 {
+                    self.set_canvas_tool(CanvasTool::Brush);
+                } else if self.panel.tool == CanvasTool::Brush
+                    || (self.panel.tab != 2 && self.panel.tool == CanvasTool::MagicWand)
+                {
+                    self.set_canvas_tool(CanvasTool::Pan);
+                }
+            }
+            PanelAction::SetTool(tool) => {
+                let next = if self.panel.tool == tool { CanvasTool::Pan } else { tool };
+                self.set_canvas_tool(next);
+            }
+            PanelAction::SetAspect(aspect) => {
+                self.panel.aspect = aspect;
+                self.apply_crop_aspect();
+            }
+            PanelAction::CropApply => self.crop_to_selection(),
+            PanelAction::CropCancel => self.set_canvas_tool(CanvasTool::Pan),
+            PanelAction::TrimAlpha => self.edit(Op::TrimAlpha { threshold: 8 }),
+            PanelAction::StraightenChanged(deg) => self.panel.straighten_deg = deg.clamp(-45.0, 45.0),
+            PanelAction::StraightenAutoCrop(on) => self.panel.straighten_auto_crop = on,
+            PanelAction::StraightenApply => {
+                if self.panel.straighten_deg.abs() >= 0.05 {
+                    let op = Op::RotateFree {
+                        degrees: self.panel.straighten_deg,
+                        auto_crop: self.panel.straighten_auto_crop,
+                    };
+                    self.panel.straighten_deg = 0.0;
+                    self.edit(op);
+                }
+            }
+            PanelAction::StraightenReset => self.panel.straighten_deg = 0.0,
             // the slider springs back (sync_panel below) to the adjustment being saved
             PanelAction::Adjust(_) if self.busy_saving() => {}
             PanelAction::Adjust(a) => {
@@ -789,6 +826,46 @@ impl App {
                     self.edits.push_or_replace(Op::Adjust(a), |o| matches!(o, Op::Adjust(_)));
                     self.after_edit_change();
                 }
+            }
+            PanelAction::AutoEnhance => self.auto_enhance(),
+            PanelAction::SharpenChanged(v) => self.panel.sharpen_amount = v.clamp(0.0, 2.0),
+            PanelAction::SharpenApply => {
+                if self.panel.sharpen_amount > 0.01 {
+                    self.edit(Op::Sharpen { amount: self.panel.sharpen_amount });
+                }
+            }
+            PanelAction::BlurChanged(v) => self.panel.blur_radius = v.clamp(0.5, 25.0),
+            PanelAction::BlurApply => {
+                if self.panel.blur_radius >= 0.5 {
+                    self.edit(Op::Blur { radius: self.panel.blur_radius });
+                }
+            }
+            PanelAction::RemoveBgBorder => {
+                let op = Op::RemoveBgBorder {
+                    tolerance: self.panel.cutout_tolerance,
+                    feather: self.panel.cutout_feather,
+                    decontaminate: self.panel.cutout_decontaminate,
+                };
+                self.edit(op);
+            }
+            PanelAction::CutoutTolerance(v) => self.panel.cutout_tolerance = v.clamp(1, 100),
+            PanelAction::CutoutFeather(v) => self.panel.cutout_feather = v.min(10),
+            PanelAction::CutoutContiguous(on) => self.panel.cutout_contiguous = on,
+            PanelAction::CutoutDecontaminate(on) => self.panel.cutout_decontaminate = on,
+            PanelAction::BrushTool(kind) => {
+                self.panel.brush_tool = kind;
+                if self.panel.tool != CanvasTool::Brush {
+                    self.set_canvas_tool(CanvasTool::Brush);
+                }
+            }
+            PanelAction::BrushRadius(r) => {
+                self.panel.brush_radius = r.clamp(4, 120);
+                self.invalidate();
+            }
+            PanelAction::BrushStrength(s) => self.panel.brush_strength = s.clamp(4, 48),
+            PanelAction::CompareOriginal(on) => {
+                self.panel.compare_original = on;
+                self.invalidate();
             }
             PanelAction::Edit(op) => self.edit(op),
             PanelAction::Undo => self.run_command(Command::EditUndo, false),
@@ -821,7 +898,14 @@ impl App {
             PanelAction::KeepAspect(on) => self.panel.keep_aspect = on,
             PanelAction::Closed => {
                 self.panel.open = false;
+                self.panel.tool = CanvasTool::Pan;
+                self.panel.compare_original = false;
+                self.selection = None;
+                self.crop_drag = None;
+                self.crop_hover = None;
+                self.brush_live = None;
                 panel::hide();
+                self.invalidate();
             }
         }
         self.sync_panel();
@@ -832,6 +916,14 @@ impl App {
     pub(super) fn after_image_change(&mut self) {
         self.panel.adjust = Default::default();
         self.panel.resize = (0, 0);
+        self.panel.straighten_deg = 0.0;
+        self.panel.compare_original = false;
+        self.panel.tool = CanvasTool::Pan;
+        self.selection = None;
+        self.crop_drag = None;
+        self.crop_hover = None;
+        self.brush_live = None;
+        self.edited_cache = None;
         self.sync_panel();
         self.invalidate();
     }

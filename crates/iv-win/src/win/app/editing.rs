@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Splits `ops` into `(prefix, trailing_adjusts)` when any pixel-level op is present so the
+/// materialized pixel cache stays warm while dragging tone sliders.
+pub(super) fn split_pixel_prefix(ops: &[Op]) -> (&[Op], &[Op]) {
+    if !iv_ops::has_pixel_ops(ops) {
+        return (&[], ops);
+    }
+    let split = ops.iter().rposition(|o| !matches!(o, Op::Adjust(_))).map_or(0, |i| i + 1);
+    (&ops[..split], &ops[split..])
+}
+
 /// Editing and saving.
 impl App {
     /// Geometry of the current image with its edits, once its size is known.
@@ -10,9 +20,60 @@ impl App {
         Some(Geometry::new((info.width, info.height), info.orientation, self.edits.active()))
     }
 
+    /// Size of the current image as shown (accounts for pixel ops like free rotation or alpha trim).
+    pub(super) fn edited_size(&self) -> Option<(u32, u32)> {
+        if let (Some(cur), Some(cache)) = (&self.current, &self.edited_cache)
+            && cache.path == cur.path
+        {
+            return Some((cache.image.width(), cache.image.height()));
+        }
+        self.geometry().map(|g| g.size)
+    }
+
+    /// Recomputes `edited_cache` whenever the active edit stack contains pixel ops.
+    pub(super) fn refresh_edited_cache(&mut self) {
+        let Some(cur) = &self.current else {
+            self.edited_cache = None;
+            return;
+        };
+        let (prefix, _) = split_pixel_prefix(self.edits.active());
+        if prefix.is_empty() {
+            self.edited_cache = None;
+            return;
+        }
+        if let Some(cache) = &self.edited_cache
+            && cache.path == cur.path
+            && cache.ops.as_slice() == prefix
+        {
+            return;
+        }
+        let Some(full) = cur.full.as_ref() else {
+            self.edited_cache = None;
+            return;
+        };
+        let frame = self
+            .display
+            .as_ref()
+            .filter(|d| d.path == cur.path)
+            .and_then(|d| d.playback.as_ref())
+            .and_then(|p| Some(&full.animation.as_ref()?.frames.get(p.frame)?.image));
+        let base = frame.unwrap_or(&full.image);
+        match iv_ops::apply::apply_ops_with_restore(base, full.info.orientation, prefix) {
+            Ok((image, restore_base)) => {
+                let picture = Picture::new(&image, !image.is_opaque());
+                self.edited_cache =
+                    Some(EditedCache { path: cur.path.clone(), ops: prefix.to_vec(), image, picture, restore_base });
+            }
+            Err(e) => {
+                self.trace.mark(&format!("pixel edit preview failed: {e}"));
+                self.edited_cache = None;
+            }
+        }
+    }
+
     /// The view follows the edited size (in two-page view, the pages' shared layout does).
     pub(super) fn apply_edits_to_view(&mut self) {
-        let Some(g) = self.geometry() else { return };
+        let Some(size) = self.edited_size() else { return };
         let (Some(d), Some(cur)) = (self.display.as_mut(), self.current.as_ref()) else { return };
         if d.path != cur.path {
             return;
@@ -21,10 +82,10 @@ impl App {
             self.relayout_second();
             return;
         }
-        if d.view.image_size() != (g.size.0 as f64, g.size.1 as f64) {
-            self.panel.resize = g.size;
+        if d.view.image_size() != (size.0 as f64, size.1 as f64) {
+            self.panel.resize = size;
         }
-        d.view.set_image_size(g.size);
+        d.view.set_image_size(size);
         self.invalidate();
     }
 
@@ -38,6 +99,13 @@ impl App {
             .find_map(|o| if let Op::Adjust(a) = o { Some(*a) } else { None })
             .unwrap_or_default();
         self.selection = None;
+        self.crop_drag = None;
+        self.crop_hover = None;
+        self.brush_live = None;
+        if self.panel.tool == CanvasTool::Crop {
+            self.panel.tool = CanvasTool::Pan;
+        }
+        self.refresh_edited_cache();
         if self.edits.is_empty() {
             // back to the plain image: the view returns to its unedited size
             if let (Some(d), Some(info)) = (self.display.as_mut(), self.current.as_ref().and_then(|c| c.info.as_ref()))
@@ -45,7 +113,8 @@ impl App {
             {
                 d.view.set_image_size(info.display_size());
             }
-            self.panel.resize = self.geometry().map_or((0, 0), |g| g.size);
+            self.panel.resize = self.edited_size().unwrap_or((0, 0));
+            self.panel.compare_original = false;
         }
         self.apply_edits_to_view();
         self.sync_panel();
@@ -62,8 +131,9 @@ impl App {
             return;
         }
         if self.current.as_ref().is_some_and(|c| c.info.is_some()) {
+            let desc = format!("edit: {op:?}");
             self.edits.push(op);
-            self.trace.mark(&format!("edit: {op:?}"));
+            self.trace.mark(&desc);
             self.after_edit_change();
         }
     }
@@ -73,6 +143,210 @@ impl App {
         if let Some(r) = self.selection.filter(|_| self.current_shown()) {
             self.edit(Op::Crop(r));
         }
+    }
+
+    /// Switches the active canvas mouse tool (Pan, Crop, MagicWand, Brush).
+    pub(super) fn set_canvas_tool(&mut self, tool: CanvasTool) {
+        if self.busy_saving() {
+            return;
+        }
+        if tool != CanvasTool::Pan && self.spread.is_some() {
+            self.set_notice(self.t().edit_single_page.into());
+            return;
+        }
+        self.crop_drag = None;
+        self.crop_hover = None;
+        self.brush_live = None;
+        self.panel.tool = tool;
+        match tool {
+            CanvasTool::Crop => {
+                if self.selection.is_none()
+                    && let Some(size) = self.edited_size().filter(|_| self.current_shown())
+                {
+                    let full = Rect { x: 0, y: 0, width: size.0, height: size.1 };
+                    self.selection = Some(match self.panel.aspect.ratio(size) {
+                        Some(r) => fit_aspect_rect(full, size, r),
+                        None => full,
+                    });
+                }
+            }
+            CanvasTool::Pan | CanvasTool::MagicWand | CanvasTool::Brush => {
+                self.selection = None;
+            }
+        }
+        self.sync_panel();
+        self.invalidate();
+    }
+
+    /// Applies the active aspect ratio preset to the current crop box if one is shown.
+    pub(super) fn apply_crop_aspect(&mut self) {
+        if let (Some(sel), Some(size)) = (self.selection, self.edited_size())
+            && let Some(r) = self.panel.aspect.ratio(size)
+        {
+            self.selection = Some(fit_aspect_rect(sel, size, r));
+            self.invalidate();
+        }
+    }
+
+    /// Runs pure-Rust magic-wand removal at image pixel `img_pt`.
+    pub(super) fn magic_wand_at(&mut self, img_pt: (f64, f64)) {
+        if !self.current_shown() {
+            return;
+        }
+        let Some((w, h)) = self.edited_size() else { return };
+        if img_pt.0 < 0.0 || img_pt.1 < 0.0 || img_pt.0 >= w as f64 || img_pt.1 >= h as f64 {
+            return;
+        }
+        let op = Op::MagicWandErase {
+            x: (img_pt.0.floor() as u32).min(w - 1),
+            y: (img_pt.1.floor() as u32).min(h - 1),
+            tolerance: self.panel.cutout_tolerance,
+            contiguous: self.panel.cutout_contiguous,
+            feather: self.panel.cutout_feather,
+            decontaminate: self.panel.cutout_decontaminate,
+        };
+        self.edit(op);
+    }
+
+    /// Computes automatic tone enhancement from the current shown image and applies it as `Op::Adjust`.
+    pub(super) fn auto_enhance(&mut self) {
+        if self.busy_saving() || !self.current_shown() {
+            return;
+        }
+        if self.spread.is_some() {
+            self.set_notice(self.t().edit_single_page.into());
+            return;
+        }
+        let img = if let Some(cache) = &self.edited_cache {
+            Some(cache.image.clone())
+        } else {
+            self.current.as_ref().and_then(|c| c.full.as_ref()).map(|f| f.image.clone())
+        };
+        let Some(img) = img else {
+            self.set_notice(self.t().save_not_loaded.into());
+            return;
+        };
+        let a = iv_ops::filters::auto_enhance(&img);
+        self.panel.adjust = a;
+        self.edits.push_or_replace(Op::Adjust(a), |o| matches!(o, Op::Adjust(_)));
+        self.after_edit_change();
+    }
+
+    /// Starts an interactive brush stroke at `img_pt`.
+    pub(super) fn begin_brush(&mut self, img_pt: (f64, f64)) {
+        if self.busy_saving() || !self.current_shown() {
+            return;
+        }
+        if self.spread.is_some() {
+            self.set_notice(self.t().edit_single_page.into());
+            return;
+        }
+        let Some(cur) = &self.current else { return };
+        let Some(full) = cur.full.as_ref() else {
+            self.set_notice(self.t().save_not_loaded.into());
+            return;
+        };
+        let (edited, mut restore_base) = if let Some(cache) = &self.edited_cache
+            && cache.path == cur.path
+            && cache.ops.as_slice() == self.edits.active()
+        {
+            (cache.image.clone(), cache.restore_base.clone())
+        } else {
+            let frame = self
+                .display
+                .as_ref()
+                .filter(|d| d.path == cur.path)
+                .and_then(|d| d.playback.as_ref())
+                .and_then(|p| Some(&full.animation.as_ref()?.frames.get(p.frame)?.image));
+            let base = frame.unwrap_or(&full.image);
+            let Ok(res) = iv_ops::apply::apply_ops_with_restore(base, full.info.orientation, self.edits.active())
+            else {
+                return;
+            };
+            res
+        };
+        let Ok(rgba) = iv_ops::filters::to_rgba8(&edited) else { return };
+        let (kind, hardness) = self.panel.brush_tool.to_op(self.panel.brush_strength);
+        if kind == iv_ops::BrushKind::Erase && restore_base.is_none() {
+            restore_base = Some(rgba.clone());
+        }
+        let restore_rgba = restore_base.as_ref().and_then(|r| iv_ops::filters::to_rgba8(r).ok());
+        let (w, h) = (rgba.width(), rgba.height());
+        let mut working = rgba.data().to_vec();
+        let radius = self.panel.brush_radius as f32;
+        let pt = (img_pt.0 as f32, img_pt.1 as f32);
+        iv_ops::brush::paint_points(
+            &mut working,
+            (w as usize, h as usize),
+            kind,
+            radius,
+            hardness,
+            &[pt],
+            restore_rgba.as_ref().map(|r| r.data()),
+        );
+        let Ok(buf) = ImageBuf::new(w, h, iv_core::PixelFormat::Rgba8, working.clone()) else { return };
+        let picture = Picture::new(&buf, !buf.is_opaque());
+        self.brush_live = Some(LiveBrush {
+            kind,
+            radius,
+            hardness,
+            points: vec![pt],
+            working,
+            size: (w, h),
+            restore_base: restore_rgba,
+            picture,
+        });
+        self.invalidate();
+    }
+
+    /// Extends the active brush stroke to `img_pt`.
+    pub(super) fn move_brush(&mut self, img_pt: (f64, f64)) {
+        let Some(live) = self.brush_live.as_mut() else { return };
+        let pt = (img_pt.0 as f32, img_pt.1 as f32);
+        let prev = *live.points.last().unwrap_or(&pt);
+        if (pt.0 - prev.0).hypot(pt.1 - prev.1) < (live.radius * 0.15).clamp(1.0, 6.0) {
+            return;
+        }
+        live.points.push(pt);
+        iv_ops::brush::paint_points(
+            &mut live.working,
+            (live.size.0 as usize, live.size.1 as usize),
+            live.kind,
+            live.radius,
+            live.hardness,
+            &[prev, pt],
+            live.restore_base.as_ref().map(|r| r.data()),
+        );
+        if let Ok(buf) = ImageBuf::new(live.size.0, live.size.1, iv_core::PixelFormat::Rgba8, live.working.clone()) {
+            live.picture = Picture::new(&buf, !buf.is_opaque());
+        }
+        self.invalidate();
+    }
+
+    /// Commits the finished live brush drag as a single undoable `Op::Brush`.
+    pub(super) fn finish_brush(&mut self) {
+        let Some(live) = self.brush_live.take() else { return };
+        let stroke =
+            iv_ops::BrushStroke { kind: live.kind, radius: live.radius, hardness: live.hardness, points: live.points };
+        let op = Op::Brush(Arc::new(stroke));
+        self.edits.push(op);
+        if let Some(cur) = &self.current
+            && let Ok(image) = ImageBuf::new(live.size.0, live.size.1, iv_core::PixelFormat::Rgba8, live.working)
+        {
+            let picture = Picture::new(&image, !image.is_opaque());
+            self.edited_cache = Some(EditedCache {
+                path: cur.path.clone(),
+                ops: self.edits.active().to_vec(),
+                image,
+                picture,
+                restore_base: live.restore_base,
+            });
+        } else {
+            self.refresh_edited_cache();
+        }
+        self.sync_panel();
+        self.update_title();
+        self.invalidate();
     }
 
     /// A save is running: says so and returns `true`, so the caller leaves alone what the save

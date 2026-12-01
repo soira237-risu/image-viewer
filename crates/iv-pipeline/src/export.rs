@@ -182,9 +182,10 @@ pub fn encode(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
         .ok_or_else(|| Error::NoDecoder { format: req.format, reason: "no encoder for this format".into() })?;
     let g = Geometry::new((info.width, info.height), info.orientation, &req.ops);
 
+    let pixel_ops = iv_ops::has_pixel_ops(&req.ops);
     // the formats that can take a JPEG without decoding it: JPEG itself and JPEG XL
     let lossless_target = matches!(req.format, FormatId::Jpeg | FormatId::Jxl);
-    if identified.format == FormatId::Jpeg && lossless_target && g.is_orientation_only() {
+    if identified.format == FormatId::Jpeg && lossless_target && !pixel_ops && g.is_orientation_only() {
         let bytes = src.read_all()?;
         // a file that cannot be taken apart is re-encoded below, which writes no metadata
         // unless asked either
@@ -199,7 +200,7 @@ pub fn encode(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
         }
     }
 
-    if identified.format == FormatId::Jxl && lossless_target && g.is_orientation_only() {
+    if identified.format == FormatId::Jxl && lossless_target && !pixel_ops && g.is_orientation_only() {
         let rebuilt = rebuilt_jpeg(registry, &src, (info.width, info.height), &req.ops, req.keep_metadata);
         if let Some((jpeg, target)) = rebuilt {
             if req.format == FormatId::Jpeg {
@@ -216,8 +217,7 @@ pub fn encode(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
     let iv_codec::Decoded { info, image, animation, .. } = registry.decode_unmanaged(&src, &CancelToken::never())?;
     drop(src);
     let dropped_frames = animation.map_or(0, |a| a.frames.len().saturating_sub(1));
-    let g = Geometry::new((image.width(), image.height()), info.orientation, &req.ops);
-    let edited = apply::render(&image, &g)?;
+    let edited = apply::apply_ops(&image, info.orientation, &req.ops)?;
     // only the metadata is needed from here on: the decoded pixels are freed before the
     // encoder's copy is made
     drop(image);

@@ -69,7 +69,8 @@ fn main() {
         time(&format!("{vw}x{vh} 100%, panned"), || go(&[], Some(1.0), true));
         time(&format!("{vw}x{vh} 400% (sharp pixels), panned"), || go(&[], Some(4.0), true));
         time(&format!("{vw}x{vh} fit, rotated, view changed"), || go(&[Op::rotate_cw()], None, true));
-        let adjust = |b: f32| Op::Adjust(Adjust { brightness: b, contrast: 0.2, gamma: 1.3, saturation: 0.2 });
+        let adjust =
+            |b: f32| Op::Adjust(Adjust { brightness: b, contrast: 0.2, gamma: 1.3, saturation: 0.2, temperature: 0.0 });
         let mut b = 0.0;
         time(&format!("{vw}x{vh} fit, adjust slider moved"), || {
             b = 0.1 - b;
@@ -124,7 +125,7 @@ fn main() {
     let (sw, sh) = (6000u32, 4000u32);
     println!("image {sw}x{sh}, saving");
     let photo = image(sw, sh, false);
-    let adjust = Op::Adjust(Adjust { brightness: 0.1, contrast: 0.2, gamma: 1.3, saturation: 0.2 });
+    let adjust = Op::Adjust(Adjust { brightness: 0.1, contrast: 0.2, gamma: 1.3, saturation: 0.2, temperature: 0.0 });
     let encoders = iv_codec::encode::Encoders::default();
     let jpeg = encoders.for_format(iv_core::FormatId::Jpeg).unwrap().info();
     for (label, ops, exif) in [

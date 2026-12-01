@@ -44,12 +44,13 @@ use crate::clipboard;
 use crate::commands::Command;
 use crate::diag;
 use crate::edit::{
-    InPlace, extension_mismatch, frames, in_place, save_request, save_request_as, selection_on_screen, selection_rect,
+    CropHandle, InPlace, drag_crop, extension_mismatch, fit_aspect_rect, frames, hit_test_crop, in_place, save_request,
+    save_request_as, selection_on_screen, selection_rect_with_aspect,
 };
 use crate::hud::{self, HudAction, HudInput, HudLayout};
 use crate::i18n::{Strings, fill};
 use crate::keymap::{Chord, Keymap};
-use crate::panel::{PanelAction, PanelContext, PanelState, typed_resize};
+use crate::panel::{CanvasTool, PanelAction, PanelContext, PanelState, typed_resize};
 use crate::raster::{self, Frame, HdrTarget, Page, Picture, Style};
 use crate::settings::{Settings, ThemeMode};
 use crate::trace::Trace;
@@ -286,6 +287,30 @@ enum AfterSave {
     Quit,
 }
 
+/// Materialized pixel preview when the edit stack contains pixel-level ops (cutout, filters,
+/// free rotation, alpha trim, brush strokes). Built up through the last non-`Adjust` op so
+/// trailing tone sliders still preview at 60 fps through `ToneTable`.
+struct EditedCache {
+    path: PathBuf,
+    ops: Vec<Op>,
+    image: ImageBuf,
+    picture: Picture,
+    restore_base: Option<ImageBuf>,
+}
+
+/// An in-progress freehand brush drag painted incrementally onto a working `Rgba8` copy so
+/// live strokes feel instantaneous before committing one undoable `Op::Brush` on mouse-up.
+struct LiveBrush {
+    kind: iv_ops::BrushKind,
+    radius: f32,
+    hardness: f32,
+    points: Vec<(f32, f32)>,
+    working: Vec<u8>,
+    size: (u32, u32),
+    restore_base: Option<ImageBuf>,
+    picture: Picture,
+}
+
 /// Window placement saved while in full screen.
 struct Restore {
     style: isize,
@@ -332,6 +357,16 @@ pub struct App {
     /// The selection in the shown image's pixels: it stays on the same part of the image while
     /// the view zooms or pans or the window resizes, and it is exactly what Crop keeps.
     selection: Option<Rect>,
+    /// Active drag on one of the 8 crop handles or moving the crop box: `(handle, start_rect, start_img)`.
+    crop_drag: Option<(CropHandle, Rect, (f64, f64))>,
+    /// Hovered crop handle (for dynamic resize cursors in `WM_SETCURSOR`).
+    crop_hover: Option<CropHandle>,
+    /// Cached smooth pixel-dimension badge drawn beside the crop box.
+    crop_label: Option<(String, u32, raster::Label)>,
+    /// Materialized preview pixels when the edit stack contains pixel ops.
+    edited_cache: Option<EditedCache>,
+    /// Active freehand brush drag painted incrementally onto a working copy.
+    brush_live: Option<LiveBrush>,
     /// Wheel deltas toward the next whole notch, for wheel commands.
     wheel: WheelSteps,
     first_frame_logged: bool,
@@ -468,6 +503,11 @@ impl App {
             drag_from: None,
             select_from: None,
             selection: None,
+            crop_drag: None,
+            crop_hover: None,
+            crop_label: None,
+            edited_cache: None,
+            brush_live: None,
             wheel: WheelSteps::default(),
             first_frame_logged: false,
             no_activate,
@@ -993,6 +1033,7 @@ impl App {
             self.schedule_animation();
         }
         if !self.edits.is_empty() {
+            self.refresh_edited_cache();
             self.apply_edits_to_view();
         }
         self.sync_second();
@@ -1249,7 +1290,14 @@ impl App {
             Command::EditRotateCcw => self.edit(Op::rotate_ccw()),
             Command::EditFlipH => self.edit(Op::flip_h()),
             Command::EditFlipV => self.edit(Op::flip_v()),
-            Command::EditCrop => self.crop_to_selection(),
+            Command::EditCrop => {
+                if self.selection.is_some() {
+                    self.crop_to_selection();
+                } else if self.current_shown() {
+                    // Pressing C with no selection enters interactive Crop mode immediately
+                    self.set_canvas_tool(CanvasTool::Crop);
+                }
+            }
             Command::EditUndo => {
                 if !self.busy_saving() && self.edits.undo() {
                     self.after_edit_change();
@@ -1300,7 +1348,13 @@ impl App {
             Command::ViewToggleMetadata => self.toggle_metadata(),
             Command::AnimPlayPause | Command::AnimNextFrame | Command::AnimPrevFrame => self.control_animation(cmd),
             Command::Escape => {
-                if self.selection.take().is_some() {
+                if self.panel.tool != CanvasTool::Pan || self.selection.is_some() {
+                    self.selection = None;
+                    self.crop_drag = None;
+                    self.crop_hover = None;
+                    self.brush_live = None;
+                    self.panel.tool = CanvasTool::Pan;
+                    self.sync_panel();
                     self.invalidate();
                 } else if self.fullscreen.is_some() {
                     self.toggle_fullscreen();

@@ -124,25 +124,26 @@ impl App {
             .and_then(|d| d.playback.as_ref())
             .and_then(|p| Some(&full.animation.as_ref()?.frames.get(p.frame)?.image));
         let image = frame.unwrap_or(&full.image);
-        let g = Geometry::new((image.width(), image.height()), full.info.orientation, self.edits.active());
-        let result = iv_ops::apply::render(image, &g).map_err(|e| e.to_string()).and_then(|edited| {
-            let (w, h) = (edited.width(), edited.height());
-            let rgba = edited.to_rgba8();
-            let mut items = vec![Clip::Standard(clipboard::CF_DIB, clipboard::dib(&rgba, w, h, [255; 3]))];
-            if !edited.is_opaque() {
-                items.push(Clip::Standard(clipboard::CF_DIBV5, clipboard::dibv5(&rgba, w, h)));
-                if let Some(png) = self.encoders.for_format(FormatId::Png) {
-                    let prepared = iv_codec::encode::prepare(&edited, png.info(), [255; 3]);
-                    match png.encode(&prepared, &Default::default(), &Default::default()) {
-                        Ok(bytes) => items.push(Clip::Named(clipboard::PNG_FORMAT, bytes)),
-                        Err(e) => diag::log(&format!("clipboard PNG not made: {e}")),
+        let result = iv_ops::apply::apply_ops(image, full.info.orientation, self.edits.active())
+            .map_err(|e| e.to_string())
+            .and_then(|edited| {
+                let (w, h) = (edited.width(), edited.height());
+                let rgba = edited.to_rgba8();
+                let mut items = vec![Clip::Standard(clipboard::CF_DIB, clipboard::dib(&rgba, w, h, [255; 3]))];
+                if !edited.is_opaque() {
+                    items.push(Clip::Standard(clipboard::CF_DIBV5, clipboard::dibv5(&rgba, w, h)));
+                    if let Some(png) = self.encoders.for_format(FormatId::Png) {
+                        let prepared = iv_codec::encode::prepare(&edited, png.info(), [255; 3]);
+                        match png.encode(&prepared, &Default::default(), &Default::default()) {
+                            Ok(bytes) => items.push(Clip::Named(clipboard::PNG_FORMAT, bytes)),
+                            Err(e) => diag::log(&format!("clipboard PNG not made: {e}")),
+                        }
                     }
                 }
-            }
-            drop(rgba);
-            drop(edited);
-            shell::set_clipboard(hwnd, items).map(|()| (w, h))
-        });
+                drop(rgba);
+                drop(edited);
+                shell::set_clipboard(hwnd, items).map(|()| (w, h))
+            });
         let t = self.t();
         match result {
             Ok((w, h)) => {
