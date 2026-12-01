@@ -13,6 +13,8 @@
 ### 고침
 
 - 손실 WebP(`VP8 `)에 무손실 `ALPH` 청크가 붙은 NovelAI/NAIS3 WebP 이미지에서도 알파 채널 스텔스 메타데이터(`stealth_pngcomp` 등)를 정상적으로 읽도록 수정하고, `qualityToggle`·`ucPreset` 필드가 생략된 경우에도 프롬프트에서 자동 추론하도록 보완
+- 일괄 변환·편집 패널·설정·도움말·이미지 정보 등 보조 창 외곽의 밝은 테두리(`DWMWA_BORDER_COLOR`와 Acrylic 비클라이언트 밝은 여백)를 `DWMWA_COLOR_NONE` 및 Mica 백드롭으로 통일해 제거
+- 다크 모드에서 메인 창 상단 메뉴 표시줄(`Ctrl+M`)과 메뉴 하단 1 px 밝은 구분선이 흰색으로 표시되던 문제를 UAH 메뉴 그리기(`WM_UAHDRAWMENU`·`WM_UAHDRAWMENUITEM`)와 비클라이언트 구분선 보정으로 해결
 
 ## [0.5.1]
 

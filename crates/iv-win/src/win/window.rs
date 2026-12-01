@@ -177,7 +177,15 @@ fn paint(hwnd: HWND) {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = theme::menu_bar_message(hwnd, msg, wp, lp) {
+        return r;
+    }
     match msg {
+        WM_NCPAINT | WM_NCACTIVATE => {
+            let r = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            theme::paint_menu_bar_bottom_line(hwnd);
+            r
+        }
         WM_PAINT => {
             FRAME.with(|f| {
                 if let Ok(mut frame) = f.try_borrow_mut() {
