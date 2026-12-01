@@ -487,6 +487,7 @@ impl App {
         let Some(cur) = &self.current else {
             self.meta_for = None;
             self.meta_seq += 1;
+            meta_window::set_preview(None);
             meta_window::set_nothing();
             return;
         };
@@ -499,6 +500,7 @@ impl App {
             if self.meta_for.as_ref().is_none_or(|(p, _)| *p != path) {
                 self.meta_seq += 1;
                 self.meta_for = None;
+                meta_window::set_preview(None);
                 meta_window::set_loading(&path);
             }
             return;
@@ -508,6 +510,7 @@ impl App {
         }
         self.meta_seq += 1;
         self.meta_for = Some((path.clone(), pixels.is_some()));
+        meta_window::set_preview(pixels.as_ref().map(|d| &d.image));
         meta_window::set_loading(&path);
         let (seq, tx, registry) = (self.meta_seq, self.tx.clone(), self.registry.clone());
         let spawned = std::thread::Builder::new().name("metadata".into()).spawn(move || {

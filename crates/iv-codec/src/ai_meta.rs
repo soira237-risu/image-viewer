@@ -488,6 +488,13 @@ fn novelai(c: &Json, outer: &Outer<'_>, nais: Option<&Json>, kind: MetaSource) -
         .or_else(|| s("model"))
         .or_else(|| s("source"))
         .or_else(|| nais_value("model").and_then(Json::as_str).map(str::to_string));
+    let quality_toggle = b("qualityToggle")
+        .or_else(|| nais_value("qualityToggle").and_then(Json::as_bool))
+        .or_else(|| Some(infer_quality_toggle(&prompt)));
+    let uc_preset = u("ucPreset")
+        .or_else(|| nais_value("ucPreset").and_then(Json::as_u64))
+        .and_then(|v| u32::try_from(v).ok())
+        .or_else(|| infer_uc_preset(&negative_prompt));
     NovelAiMeta {
         source_kind: kind,
         prompt,
@@ -512,14 +519,47 @@ fn novelai(c: &Json, outer: &Outer<'_>, nais: Option<&Json>, kind: MetaSource) -
             .and_then(Json::as_bool)
             .or_else(|| b("use_coords"))
             .unwrap_or(false),
-        quality_toggle: b("qualityToggle").or_else(|| nais_value("qualityToggle").and_then(Json::as_bool)),
-        uc_preset: u("ucPreset")
-            .or_else(|| nais_value("ucPreset").and_then(Json::as_u64))
-            .and_then(|v| u32::try_from(v).ok()),
+        quality_toggle,
+        uc_preset,
         transparent_bg: b("straight_alpha"),
         vibes,
         raw_json: Some(c.pretty()),
     }
+}
+
+const NAI_QUALITY_SUFFIXES: &[&str] =
+    &[", very aesthetic, masterpiece, no text", ", very aesthetic, amazing quality, no text"];
+
+const NAI_UC_HEAVY_V45: &str = "nsfw, lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone, multiple views, logo, too many watermarks, negative space, blank page";
+const NAI_UC_HEAVY_V5: &str = "lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone, multiple views, logo, too many watermarks, negative space, blank page";
+const NAI_UC_LIGHT_V45: &str = "nsfw, lowres, artistic error, scan artifacts, worst quality, bad quality, jpeg artifacts, multiple views, very displeasing, too many watermarks, negative space, blank page";
+const NAI_UC_LIGHT_V5: &str = "lowres, bad hands, bad anatomy, artistic error, sepia, white haze, worst quality, very displeasing, jpeg artifacts, 0::ai-generated::";
+const NAI_UC_HUMAN_V45: &str = "nsfw, lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone, multiple views, logo, too many watermarks, negative space, blank page, @_@, mismatched pupils, glowing eyes, bad anatomy";
+const NAI_UC_HUMAN_V5: &str = "lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone, multiple views, logo, too many watermarks, negative space, blank page, @_@, mismatched pupils, glowing eyes, bad anatomy";
+
+/// Infers whether NovelAI's quality tags suffix was appended when `qualityToggle` is omitted.
+fn infer_quality_toggle(prompt: &str) -> bool {
+    let trimmed = prompt.trim_end();
+    NAI_QUALITY_SUFFIXES.iter().any(|suffix| trimmed.ends_with(suffix))
+}
+
+/// Infers NovelAI's UC preset index (`0` Heavy, `1` Light, `3` Human Focus) from the longest
+/// matching preset prefix in the negative prompt, mirroring NAIS3's `inferUcPreset`.
+fn infer_uc_preset(uc: &str) -> Option<u32> {
+    let uc = uc.trim();
+    let candidates: &[(u32, &str)] = &[
+        (3, NAI_UC_HUMAN_V45),
+        (3, NAI_UC_HUMAN_V5),
+        (0, NAI_UC_HEAVY_V45),
+        (0, NAI_UC_HEAVY_V5),
+        (1, NAI_UC_LIGHT_V45),
+        (1, NAI_UC_LIGHT_V5),
+    ];
+    candidates
+        .iter()
+        .filter(|(_, preset)| uc == *preset || uc.starts_with(preset) && uc[preset.len()..].starts_with(", "))
+        .max_by_key(|(_, preset)| preset.len())
+        .map(|(id, _)| *id)
 }
 
 // ---- Stable Diffusion WebUI ----
@@ -757,7 +797,7 @@ fn read_stealth_in(img: &ImageBuf, rgb: bool) -> Option<StealthPayload> {
     let head = bits.bytes(magics[0].0.len())?;
     let &(magic, compressed) = magics.iter().find(|(m, _)| m.as_bytes() == head)?;
     let len_bits = u32::from_be_bytes(bits.bytes(4)?.try_into().ok()?) as usize;
-    let len = len_bits / 8;
+    let len = len_bits.div_ceil(8);
     if len == 0 || len > MAX_STEALTH || bits.at + len * 8 > bits.total() {
         return None;
     }

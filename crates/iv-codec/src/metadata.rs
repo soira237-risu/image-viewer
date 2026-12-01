@@ -167,7 +167,8 @@ pub struct Container {
     pub exif: Option<Vec<u8>>,
     /// The PNG's `cICP` transfer, or the AVIF's / JPEG's HDR rendition.
     pub hdr: Option<HdrKind>,
-    /// A WebP whose image is lossless (VP8L): its alpha's lowest bits survive.
+    /// A WebP whose image is lossless (`VP8L`) or carries a lossless `ALPH` chunk on a lossy
+    /// `VP8 ` frame: in both cases the alpha channel's lowest bits survive.
     pub lossless: bool,
 }
 
@@ -428,7 +429,9 @@ fn webp(b: &[u8], out: &mut Container) {
                 // some writers keep the JPEG APP1 prefix
                 out.exif = Some(body.strip_prefix(b"Exif\0\0").unwrap_or(body).to_vec());
             }
-            b"VP8L" => out.lossless = true,
+            // Both lossless WebP (`VP8L`) and lossy WebP with an `ALPH` chunk store the alpha
+            // channel losslessly, so alpha-channel stealth metadata (`stealth_pngcomp`) survives.
+            b"VP8L" | b"ALPH" => out.lossless = true,
             _ => {}
         }
         // chunks are padded to an even length

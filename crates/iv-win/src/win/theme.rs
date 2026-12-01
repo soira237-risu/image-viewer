@@ -18,34 +18,37 @@ use std::cell::Cell;
 
 use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMSBT_MAINWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject, HBRUSH, HDC, HGDIOBJ, NULL_BRUSH,
-    PAINTSTRUCT, PS_SOLID, Polyline, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, RoundRect,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreateFontIndirectW, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS,
+    DT_HIDEPREFIX, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    GetStockObject, GetWindowDC, HBRUSH, HDC, HFONT, HGDIOBJ, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, Polyline,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, RoundRect, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::{
     BST_CHECKED, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT,
-    CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, COMBOBOXINFO, GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, PBM_SETBARCOLOR, PBM_SETBKCOLOR,
-    SetWindowTheme, TBCD_CHANNEL, TBCD_THUMB, TBCD_TICS, TBM_GETRANGEMAX, TBM_GETRANGEMIN, TCIF_TEXT, TCITEMW,
-    TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW,
+    CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, COMBOBOXINFO, DRAWITEMSTRUCT, GetComboBoxInfo, LVM_GETHEADER,
+    LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, ODS_DISABLED, ODS_GRAYED,
+    ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED, PBM_SETBARCOLOR, PBM_SETBKCOLOR, SetWindowTheme,
+    TBCD_CHANNEL, TBCD_THUMB, TBCD_TICS, TBM_GETRANGEMAX, TBM_GETRANGEMIN, TCIF_TEXT, TCITEMW, TCM_GETCURSEL,
+    TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, EnumChildWindows,
-    GCLP_HBRBACKGROUND, GWL_STYLE, GetClassNameW, GetClientRect, GetWindowLongW, GetWindowTextW, SM_CXMENUCHECK,
-    SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetClassLongPtrW, SystemParametersInfoW,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETFONT, WM_NOTIFY,
-    WM_PAINT,
+    GCLP_HBRBACKGROUND, GWL_STYLE, GetClassNameW, GetClientRect, GetMenu, GetMenuBarInfo, GetMenuItemInfoW,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, HMENU, MENUBARINFO, MENUITEMINFOW, MIIM_STRING, NONCLIENTMETRICSW,
+    OBJID_MENU, SM_CXMENUCHECK, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageW, SetClassLongPtrW, SystemParametersInfoW, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETFONT, WM_NOTIFY, WM_PAINT, WS_HSCROLL, WS_VSCROLL,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR, w};
 
@@ -122,6 +125,8 @@ thread_local! {
     static WINDOW_BRUSH_LIGHT: Cell<isize> = const { Cell::new(0) };
     static SURFACE_BRUSH_DARK: Cell<isize> = const { Cell::new(0) };
     static SURFACE_BRUSH_LIGHT: Cell<isize> = const { Cell::new(0) };
+    /// Cached menu-bar font and the DPI it was created for (`WM_UAHDRAWMENUITEM`).
+    static MENU_FONT: Cell<(u32, isize)> = const { Cell::new((0, 0)) };
 }
 
 /// Whether Windows' apps are set to dark (Settings > Personalisation > Colours > "Choose your
@@ -246,24 +251,26 @@ fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: &T) {
 }
 
 /// Applies the palette's Windows 11 chrome to `hwnd`: dark or light title bar (its text and
-/// caption buttons), rounded corners, a frame in the border colour and the Mica/Acrylic
-/// backdrop. The auxiliary windows' title bars take the window colour, so title bar and client
-/// area are one surface without a seam, and their class background follows the palette. The
-/// main window's title bar is [`set_caption_colour`]'s. Safe on Windows 10: unsupported
-/// attributes return an error that is ignored.
+/// caption buttons), rounded corners, no bright DWM border rim (`DWMWA_COLOR_NONE`, letting
+/// Windows' drop shadow separate floating windows without a light/white outline) and the Mica
+/// frame backdrop for auxiliary windows. The auxiliary windows' title bars take the window colour,
+/// so title bar and client area are one surface without a seam, and their class background follows
+/// the palette. The main window's title bar is [`set_caption_colour`]'s. Safe on Windows 10:
+/// unsupported attributes return an error that is ignored.
 pub fn style_window(hwnd: HWND, backdrop: Backdrop) {
     let p = palette();
     set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(is_dark()));
     set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND.0);
-    // the main window's canvas meets the desktop without a rim (`set_caption_colour`): a frame
-    // in the palette's border colour would be a bright line around a dark canvas
-    if backdrop != Backdrop::Main {
-        set_attribute(hwnd, DWMWA_BORDER_COLOR, &p.border);
-    }
+    // Suppress the 1 logical-px DWM border stroke on every window (main and auxiliary alike):
+    // setting `p.border` drew a bright rim around dark floating windows (`batch`, `panel`,
+    // `settings`, `help`, `meta`), while Windows 11's drop shadow still separates them cleanly.
+    set_attribute(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
     let kind = match backdrop {
         Backdrop::Main => None,
-        Backdrop::Mica => Some(DWMSBT_MAINWINDOW.0),
-        Backdrop::Acrylic => Some(DWMSBT_TRANSIENTWINDOW.0),
+        // Both persistent and transient auxiliary windows paint an opaque GDI client and solid
+        // caption colour; `DWMSBT_TRANSIENTWINDOW` (Acrylic) only leaks a bright grey tint into
+        // the non-client border, whereas `DWMSBT_MAINWINDOW` (Mica) matches the dark/light window.
+        Backdrop::Mica | Backdrop::Acrylic => Some(DWMSBT_MAINWINDOW.0),
     };
     if let Some(kind) = kind {
         set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind);
@@ -340,8 +347,192 @@ pub fn apply_menu_theme(mode: ThemeMode) {
     }
 }
 
-/// Gives a combo box (and its drop-down list) or an edit field the palette's theme: Windows'
-/// dark one in the dark palette, the standard one in the light palette.
+/// Undocumented Windows 10/11 User-Assisted Header (UAH) messages sent by `DefWindowProcW` to
+/// draw a top-level window's menu bar (`SetMenu`). `SetPreferredAppMode` themes pop-up drop-downs,
+/// but `DefWindowProcW` always paints the menu bar strip light unless these messages are handled.
+const WM_UAHDRAWMENU: u32 = 0x0091;
+const WM_UAHDRAWMENUITEM: u32 = 0x0092;
+
+#[repr(C)]
+struct UahMenu {
+    hmenu: HMENU,
+    hdc: HDC,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+struct UahMenuItem {
+    i_position: i32,
+    _metrics: [u32; 8],
+    _popup_metrics: [u32; 5],
+}
+
+#[repr(C)]
+struct UahDrawMenuItem {
+    dis: DRAWITEMSTRUCT,
+    um: UahMenu,
+    umi: UahMenuItem,
+}
+
+/// The system menu-bar font at `dpi`, cached per thread and replaced only when the DPI changes.
+fn menu_font(dpi: u32) -> HFONT {
+    MENU_FONT.with(|cell| {
+        let (cached_dpi, cached_font) = cell.get();
+        if cached_dpi == dpi && cached_font != 0 {
+            return HFONT(cached_font as *mut _);
+        }
+        let mut m = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+        let ok = unsafe {
+            SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS.0,
+                m.cbSize,
+                Some((&mut m as *mut NONCLIENTMETRICSW).cast()),
+                0,
+                dpi,
+            )
+        };
+        if ok.is_err() {
+            return HFONT::default();
+        }
+        let font = unsafe { CreateFontIndirectW(&m.lfMenuFont) };
+        if !font.is_invalid() {
+            if cached_font != 0 {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(cached_font as *mut _));
+                }
+            }
+            cell.set((dpi, font.0 as isize));
+        }
+        font
+    })
+}
+
+/// Colours for a dark menu-bar item from its `DRAWITEMSTRUCT::itemState` flags: `(back, text)`.
+fn menu_bar_item_colours(state: u32, p: Palette) -> (u32, u32) {
+    let selected = state & ODS_SELECTED.0 != 0;
+    let hot = state & ODS_HOTLIGHT.0 != 0;
+    let dimmed = state & (ODS_INACTIVE.0 | ODS_GRAYED.0 | ODS_DISABLED.0) != 0;
+    let back = if selected {
+        p.surface_pressed
+    } else if hot {
+        p.surface_hot
+    } else {
+        p.window
+    };
+    let text = if dimmed { p.text_dim } else { p.text };
+    (back, text)
+}
+
+/// Handles `WM_UAHDRAWMENU` / `WM_UAHDRAWMENUITEM` to paint the main window's menu bar in the
+/// dark palette. In light mode or high contrast mode, returns `None` so Windows paints its native
+/// menu bar unchanged.
+pub fn menu_bar_message(hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if msg != WM_UAHDRAWMENU && msg != WM_UAHDRAWMENUITEM {
+        return None;
+    }
+    if !enabled() || !is_dark() || lp.0 == 0 {
+        return None;
+    }
+    let p = palette();
+    match msg {
+        WM_UAHDRAWMENU => unsafe {
+            let um = &*(lp.0 as *const UahMenu);
+            let mut mbi = MENUBARINFO { cbSize: size_of::<MENUBARINFO>() as u32, ..Default::default() };
+            let mut rc_win = RECT::default();
+            if GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mut mbi).is_err() || GetWindowRect(hwnd, &mut rc_win).is_err() {
+                return None;
+            }
+            let mut origin = POINT::default();
+            let bottom = if ClientToScreen(hwnd, &mut origin).as_bool() {
+                (origin.y - rc_win.top).max(mbi.rcBar.bottom - rc_win.top)
+            } else {
+                mbi.rcBar.bottom - rc_win.top
+            };
+            let rc = RECT {
+                left: mbi.rcBar.left - rc_win.left,
+                top: mbi.rcBar.top - rc_win.top,
+                right: mbi.rcBar.right - rc_win.left,
+                bottom,
+            };
+            FillRect(um.hdc, &rc, window_brush());
+            Some(LRESULT(0))
+        },
+        WM_UAHDRAWMENUITEM => unsafe {
+            let udmi = &*(lp.0 as *const UahDrawMenuItem);
+            let mut buf = [0u16; 128];
+            let mut mii = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_STRING,
+                dwTypeData: PWSTR(buf.as_mut_ptr()),
+                cch: buf.len() as u32,
+                ..Default::default()
+            };
+            if GetMenuItemInfoW(udmi.um.hmenu, udmi.umi.i_position as u32, true, &mut mii).is_err() {
+                return None;
+            }
+            let len = (mii.cch as usize).min(buf.len());
+            let state = udmi.dis.itemState.0;
+            let (back, text) = menu_bar_item_colours(state, p);
+            let hdc = udmi.um.hdc;
+            if back == p.window {
+                FillRect(hdc, &udmi.dis.rcItem, window_brush());
+            } else {
+                let b = CreateSolidBrush(COLORREF(back));
+                FillRect(hdc, &udmi.dis.rcItem, b);
+                let _ = DeleteObject(HGDIOBJ(b.0));
+            }
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let font = menu_font(dpi);
+            let old_font = (!font.is_invalid()).then(|| SelectObject(hdc, HGDIOBJ(font.0)));
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(text));
+            let mut flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+            if state & ODS_NOACCEL.0 != 0 {
+                flags |= DT_HIDEPREFIX;
+            }
+            let mut rc = udmi.dis.rcItem;
+            DrawTextW(hdc, &mut buf[..len], &mut rc, flags);
+            if let Some(old) = old_font {
+                SelectObject(hdc, old);
+            }
+            Some(LRESULT(0))
+        },
+        _ => None,
+    }
+}
+
+/// Paints over the bright 1-logical-pixel separator line `DefWindowProcW` draws directly below
+/// a visible menu bar during `WM_NCPAINT` and `WM_NCACTIVATE` when the dark palette is active.
+pub fn paint_menu_bar_bottom_line(hwnd: HWND) {
+    if !enabled() || !is_dark() {
+        return;
+    }
+    unsafe {
+        if GetMenu(hwnd).is_invalid() {
+            return;
+        }
+        let mut rc_win = RECT::default();
+        let mut mbi = MENUBARINFO { cbSize: size_of::<MENUBARINFO>() as u32, ..Default::default() };
+        let mut origin = POINT::default();
+        if GetWindowRect(hwnd, &mut rc_win).is_err()
+            || GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mut mbi).is_err()
+            || !ClientToScreen(hwnd, &mut origin).as_bool()
+        {
+            return;
+        }
+        let top = mbi.rcBar.bottom - rc_win.top;
+        let bottom = (origin.y - rc_win.top).max(top + 1);
+        let line = RECT { left: mbi.rcBar.left - rc_win.left, top, right: mbi.rcBar.right - rc_win.left, bottom };
+        let hdc = GetWindowDC(Some(hwnd));
+        if !hdc.is_invalid() {
+            FillRect(hdc, &line, window_brush());
+            ReleaseDC(Some(hwnd), hdc);
+        }
+    }
+}
+
+/// Gives a combo box (and its drop-down list) or a single-line edit field the palette's theme:
+/// Windows' dark one in the dark palette, the standard one in the light palette.
 pub fn theme_control(hwnd: HWND) {
     let dark = is_dark();
     unsafe {
@@ -351,6 +542,15 @@ pub fn theme_control(hwnd: HWND) {
             let list = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
             let _ = SetWindowTheme(info.hwndList, list, PCWSTR::null());
         }
+    }
+}
+
+/// Gives a scrollable multi-line edit field Windows' dark scroll bars in the dark palette and
+/// standard Explorer scroll bars in the light palette (`DarkMode_CFD` leaves scroll bars light).
+pub fn theme_scroll_edit(hwnd: HWND) {
+    let dark = is_dark();
+    unsafe {
+        let _ = SetWindowTheme(hwnd, if dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, PCWSTR::null());
     }
 }
 
@@ -391,7 +591,15 @@ fn class_of(hwnd: HWND) -> String {
 
 unsafe extern "system" fn retheme_child(child: HWND, _: LPARAM) -> BOOL {
     match class_of(child).to_ascii_lowercase().as_str() {
-        "edit" | "combobox" => theme_control(child),
+        "edit" => {
+            let style = unsafe { GetWindowLongW(child, GWL_STYLE) } as u32;
+            if style & (WS_VSCROLL.0 | WS_HSCROLL.0) != 0 {
+                theme_scroll_edit(child);
+            } else {
+                theme_control(child);
+            }
+        }
+        "combobox" => theme_control(child),
         "syslistview32" => theme_list_view(child),
         "msctls_progress32" => theme_progress(child),
         _ => {}
@@ -856,5 +1064,19 @@ mod tests {
             let (white, black) = (1.05 / l, l / 0.05);
             assert_eq!(wants_light_text(c), white >= black, "{v}");
         }
+    }
+
+    #[test]
+    fn uah_menu_bar_layout_and_item_colours() {
+        assert_eq!(std::mem::offset_of!(UahDrawMenuItem, dis), 0);
+        assert_eq!(std::mem::offset_of!(UahDrawMenuItem, um), size_of::<DRAWITEMSTRUCT>());
+        assert_eq!(std::mem::offset_of!(UahDrawMenuItem, umi), size_of::<DRAWITEMSTRUCT>() + size_of::<UahMenu>());
+        assert_eq!(std::mem::offset_of!(UahMenuItem, i_position), 0);
+
+        assert_eq!(menu_bar_item_colours(0, DARK), (DARK.window, DARK.text));
+        assert_eq!(menu_bar_item_colours(ODS_HOTLIGHT.0, DARK), (DARK.surface_hot, DARK.text));
+        assert_eq!(menu_bar_item_colours(ODS_SELECTED.0, DARK), (DARK.surface_pressed, DARK.text));
+        assert_eq!(menu_bar_item_colours(ODS_INACTIVE.0, DARK), (DARK.window, DARK.text_dim));
+        assert_eq!(menu_bar_item_colours(ODS_GRAYED.0 | ODS_HOTLIGHT.0, DARK), (DARK.surface_hot, DARK.text_dim));
     }
 }
