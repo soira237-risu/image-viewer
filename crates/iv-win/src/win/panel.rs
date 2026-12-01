@@ -9,13 +9,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::SS_RIGHT;
-use windows::Win32::UI::Controls::{TBS_NOTICKS, TRACKBAR_CLASSW};
+use windows::Win32::UI::Controls::{NM_CUSTOMDRAW, NMHDR, TBS_NOTICKS, TRACKBAR_CLASSW};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use super::controls::{self, Builder};
-use super::{UiEvent, post_ui, wide};
+use super::{UiEvent, post_ui, theme, wide};
 use crate::i18n::{Strings, fill};
 use crate::panel::{
     PanelAction, PanelContext, PanelState, can_apply, field_value, gamma_from_position, gamma_to_position,
@@ -70,6 +70,8 @@ struct Panel {
 
 thread_local! {
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
+    /// Whether the panel has the dark look (see [`theme::enabled`]).
+    static THEMED: Cell<bool> = const { Cell::new(false) };
     /// Set while the app moves controls, so the notifications that causes are ignored.
     static SYNCING: Cell<bool> = const { Cell::new(false) };
 }
@@ -79,6 +81,8 @@ pub fn hwnd() -> Option<HWND> {
 }
 
 fn create(owner: HWND, s: &Strings) -> windows::core::Result<Panel> {
+    let themed = theme::enabled();
+    THEMED.with(|t| t.set(themed));
     unsafe {
         let instance = GetModuleHandleW(None).expect("module handle");
         let class = WNDCLASSW {
@@ -86,7 +90,11 @@ fn create(owner: HWND, s: &Strings) -> windows::core::Result<Panel> {
             hInstance: instance.into(),
             lpszClassName: w!("iv-edit-panel"),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
+            hbrBackground: if themed {
+                theme::window_brush()
+            } else {
+                HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _)
+            },
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -113,6 +121,9 @@ fn create(owner: HWND, s: &Strings) -> windows::core::Result<Panel> {
             Some(instance.into()),
             None,
         )?;
+        if themed {
+            theme::style_window(hwnd, theme::Backdrop::Acrylic);
+        }
 
         let b = Builder::new(hwnd, dpi);
         let texts = RefCell::new(Vec::<(HWND, Text)>::new());
@@ -148,6 +159,10 @@ fn create(owner: HWND, s: &Strings) -> windows::core::Result<Panel> {
         let width = b.add(w!("EDIT"), "", edit_style, 10, 338, 90, 24, ID_WIDTH)?;
         b.add(w!("STATIC"), "×", 0, 108, 341, 14, 18, 0)?;
         let height = b.add(w!("EDIT"), "", edit_style, 124, 338, 90, 24, ID_HEIGHT)?;
+        if themed {
+            theme::dark_control(width);
+            theme::dark_control(height);
+        }
         let check_style = (BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32) as u32;
         let keep_aspect = b.add(w!("BUTTON"), s.keep_aspect, check_style, 10, 368, 240, 22, ID_KEEP_ASPECT)?;
         texts.borrow_mut().push((keep_aspect, |s| s.keep_aspect));
@@ -338,6 +353,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             });
             LRESULT(0)
         }
+        WM_NOTIFY => {
+            let header = unsafe { &*(lp.0 as *const NMHDR) };
+            if header.code == NM_CUSTOMDRAW && THEMED.with(Cell::get) {
+                if theme::is_button(header.hwndFrom)
+                    && let Some(r) = unsafe { theme::custom_draw_button(lp) }
+                {
+                    return r;
+                }
+                if theme::is_trackbar(header.hwndFrom)
+                    && let Some(r) = unsafe { theme::custom_draw_trackbar(lp) }
+                {
+                    return r;
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN if THEMED.with(Cell::get) => {
+            theme::ctl_color(msg, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+        }
         WM_CLOSE => {
             report(PanelAction::Closed);
             LRESULT(0)
@@ -353,5 +387,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The edit panel builds hidden in both languages and recognises its buttons and trackbars
+    /// for dark custom drawing.
+    #[test]
+    fn panel_creates_with_sliders_and_buttons() {
+        controls::init_common_controls();
+        for s in [&crate::i18n::KO, &crate::i18n::EN] {
+            let p = create(HWND::default(), s).expect("edit panel");
+            assert!(p.sliders.iter().all(|h| theme::is_trackbar(*h)));
+            assert!(theme::is_trackbar(p.quality));
+            assert!(p.edit_buttons.iter().all(|h| theme::is_button(*h)));
+            assert!(theme::is_button(p.keep_aspect));
+            unsafe { DestroyWindow(p.hwnd).unwrap() };
+        }
     }
 }

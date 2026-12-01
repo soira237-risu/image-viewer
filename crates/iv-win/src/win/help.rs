@@ -1,7 +1,7 @@
 //! The help window (F1): every command with the keys bound to it in the keymap in use, then the
 //! mouse actions, in a two-column list. The contents come from [`crate::help::rows`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, HBRUSH};
@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
 use super::controls::{self, Builder, scale};
-use super::{UiEvent, post_ui, wide};
+use super::{UiEvent, post_ui, theme, wide};
 use crate::help::Row;
 use crate::i18n::{Strings, fill};
 
@@ -37,6 +37,8 @@ struct Window {
 
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+    /// Whether the window has the dark look (see [`theme::enabled`]).
+    static THEMED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn hwnd() -> Option<HWND> {
@@ -44,6 +46,8 @@ pub fn hwnd() -> Option<HWND> {
 }
 
 fn create(owner: HWND, t: &Strings) -> windows::core::Result<Window> {
+    let themed = theme::enabled();
+    THEMED.with(|c| c.set(themed));
     unsafe {
         let instance = GetModuleHandleW(None).expect("module handle");
         let class = WNDCLASSW {
@@ -51,7 +55,11 @@ fn create(owner: HWND, t: &Strings) -> windows::core::Result<Window> {
             hInstance: instance.into(),
             lpszClassName: w!("iv-help"),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
+            hbrBackground: if themed {
+                theme::window_brush()
+            } else {
+                HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _)
+            },
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -78,12 +86,18 @@ fn create(owner: HWND, t: &Strings) -> windows::core::Result<Window> {
             Some(instance.into()),
             None,
         )?;
+        if themed {
+            theme::style_window(hwnd, theme::Backdrop::Acrylic);
+        }
         let b = Builder::new(hwnd, dpi);
         let list_style = LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | WS_TABSTOP.0 | WS_BORDER.0 | WS_VSCROLL.0;
         let list =
             b.add(WC_LISTVIEWW, "", list_style, MARGIN, MARGIN, WIDTH - 2 * MARGIN, HEIGHT - 2 * MARGIN, ID_LIST)?;
         let ex_style = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize;
         SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(ex_style as usize)), Some(LPARAM(ex_style)));
+        if themed {
+            theme::dark_list_view(list);
+        }
         for (i, text) in [t.help_action, t.help_keys].into_iter().enumerate() {
             let mut text = wide(text);
             let col = LVCOLUMNW {
@@ -182,6 +196,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_COMMAND if (wp.0 & 0xffff) as i32 == ID_CANCEL => {
             post_ui(UiEvent::HelpClosed);
             LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC if THEMED.with(Cell::get) => {
+            theme::ctl_color(msg, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
         }
         WM_CLOSE => {
             post_ui(UiEvent::HelpClosed);

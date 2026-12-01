@@ -13,7 +13,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromRect, PAINTSTRUCT, SetDIBitsToDevice,
@@ -31,7 +30,7 @@ use windows::core::{PCWSTR, w};
 
 use super::app::App;
 use super::controls::scale;
-use super::{batch_window, controls, hdr, help, panel, session, settings_window};
+use super::{batch_window, controls, hdr, help, panel, session, settings_window, theme};
 use crate::keymap::Keymap;
 use crate::raster::Frame;
 use crate::settings::{Settings, WindowPlacement};
@@ -375,10 +374,12 @@ pub fn run(opts: Options) -> i32 {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
     controls::init_common_controls();
+    theme::enable_dark_menus();
 
     let saved_place = opts.settings_path.as_deref().and_then(|p| WindowPlacement::load(&WindowPlacement::path_for(p)));
     let language = opts.settings.language;
     let startup_window = opts.settings.startup_window;
+    let background = opts.settings.background;
     let repair_registration = opts.repair_registration;
     let mut app = App::new(opts.keymap, opts.trace, opts.settings, opts.settings_path, opts.no_activate);
     // without a console these would go unseen: the title bar says them until the first command
@@ -448,8 +449,10 @@ pub fn run(opts: Options) -> i32 {
         // are other windows and keep theirs.
         let ime_off = ImmAssociateContextEx(hwnd, HIMC::default(), 0).as_bool();
         with_app(|app| app.trace(&format!("input method {}", if ime_off { "off" } else { "still on" })));
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast(), 4);
+        if theme::enabled() {
+            theme::style_window(hwnd, theme::Backdrop::Main);
+            theme::set_caption_colour(hwnd, background);
+        }
         DragAcceptFiles(hwnd, true);
         // with --no-activate the window never takes focus from what the user is doing
         let show = match (opts.no_activate, start.maximized) {

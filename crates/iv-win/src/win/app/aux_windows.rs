@@ -1,0 +1,671 @@
+//! Auxiliary windows, settings, registration, update check, batch conversion and edit panel.
+
+use super::*;
+
+impl App {
+    /// Full screen at start (the `startup_window` setting).
+    pub fn start_fullscreen(&mut self) {
+        if self.fullscreen.is_none() {
+            self.trace.mark("full screen at start");
+            self.toggle_fullscreen();
+        }
+    }
+
+    pub(super) fn toggle_fullscreen(&mut self) {
+        let Some(hwnd) = self.hwnd else { return };
+        unsafe {
+            match self.fullscreen.take() {
+                Some(r) => {
+                    session::set_fullscreen_placement(None);
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, r.style);
+                    self.show_menu_bar(r.menu_bar);
+                    let _ = SetWindowPlacement(hwnd, &r.placement);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+                None => {
+                    let mut placement =
+                        WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                    let _ = GetWindowPlacement(hwnd, &mut placement);
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    let monitor = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                        hwnd,
+                        windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                    );
+                    let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+                        cbSize: size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut mi);
+                    // the whole screen is the picture's
+                    let menu_bar = self.menu_bar_shown;
+                    self.show_menu_bar(false);
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize) | WS_POPUP.0 as isize);
+                    let r = mi.rcMonitor;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                    session::set_fullscreen_placement(Some(placement));
+                    self.fullscreen = Some(Restore { style, placement, menu_bar });
+                }
+            }
+        }
+    }
+
+    pub(super) fn toggle_panel(&mut self) {
+        self.panel.open = !self.panel.open;
+        self.trace.mark(&format!("edit panel: {}", if self.panel.open { "open" } else { "closed" }));
+        match (self.panel.open, self.hwnd) {
+            (true, Some(h)) => match panel::show(h, !self.no_activate, self.t()) {
+                Ok(()) => self.sync_panel(),
+                Err(e) => {
+                    self.panel.open = false;
+                    self.set_notice(e);
+                }
+            },
+            _ => panel::hide(),
+        }
+    }
+
+    pub(super) fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        match (self.settings_open, self.hwnd) {
+            (true, Some(h)) => {
+                if let Err(e) = settings_window::show(h, &self.settings, !self.no_activate) {
+                    self.settings_open = false;
+                    self.set_notice(e);
+                } else {
+                    // another copy may have registered itself since: look again
+                    self.check_registration(false);
+                }
+            }
+            // F2 again closes it like Cancel: unsaved changes are undone
+            _ => settings_window::dismiss(),
+        }
+    }
+
+    /// Looks where the "Open with" registration points on a thread of its own (the registered
+    /// program may sit on a slow or missing drive). With `repair` (at startup), a registration
+    /// whose program is gone is moved to this one. The answer comes back as
+    /// [`AppEvent::Registration`]. One look runs at a time: asking while one runs (the startup
+    /// repair may wait on a slow drive) looks again once it answers, so the line always ends up
+    /// showing a look started after the last change.
+    pub fn check_registration(&mut self, repair: bool) {
+        if self.registration_running {
+            self.registration_again = true;
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        let tx = self.tx.clone();
+        let t = self.t();
+        let spawned = std::thread::Builder::new().name("open-with-check".into()).spawn(move || {
+            let start = Instant::now();
+            // the thumbnail provider goes with this copy: the DLL next to it
+            let dll = crate::thumbs::dll_for(&exe);
+            let ((check, repaired), (thumbnails, thumbnails_repaired)) = if repair {
+                (shell::repair_registration("", &exe, t), shell::repair_thumbnails("", &dll))
+            } else {
+                ((shell::registration_check("", &exe), None), (shell::thumbnails_check("", &dll), None))
+            };
+            let elapsed = start.elapsed();
+            send(&tx, AppEvent::Registration { check, repaired, thumbnails, thumbnails_repaired, elapsed });
+        });
+        match spawned {
+            Ok(_) => self.registration_running = true,
+            Err(e) => self.trace.mark(&format!("open-with check not started: {e}")),
+        }
+    }
+
+    pub(super) fn handle_registration(
+        &mut self,
+        check: Check,
+        repaired: Option<Result<(), String>>,
+        (thumbnails, thumbnails_repaired): (Check, Option<Result<(), String>>),
+        elapsed: Duration,
+    ) {
+        self.trace.mark(&format!(
+            "open-with registration: {check:?}{}, thumbnails: {thumbnails:?}{} ({:.1} ms)",
+            repaired.as_ref().map_or(String::new(), |r| format!(", repaired: {r:?}")),
+            thumbnails_repaired.as_ref().map_or(String::new(), |r| format!(", repaired: {r:?}")),
+            elapsed.as_secs_f64() * 1000.0
+        ));
+        self.registration_running = false;
+        if std::mem::take(&mut self.registration_again) {
+            self.check_registration(false);
+        }
+        let stale = self.registration_running;
+        let t = self.t();
+        let check = match (check, repaired) {
+            (Check::Repair { old }, Some(Ok(()))) => {
+                diag::log(&format!("open-with registration moved from {} to this copy", old.display()));
+                self.set_notice(fill(t.registration_repaired, &[("path", &old.display().to_string())]));
+                Check::Here
+            }
+            (check, Some(Err(e))) => {
+                diag::log(&format!("open-with registration repair: {e}"));
+                self.set_notice(fill(t.register_failed, &[("error", &e)]));
+                check
+            }
+            (check, _) => check,
+        };
+        let thumbnails = match (thumbnails, thumbnails_repaired) {
+            (Check::Repair { old }, Some(Ok(()))) => {
+                diag::log(&format!("thumbnail registration moved from {} to this copy", old.display()));
+                self.set_notice(fill(t.thumbnails_repaired, &[("path", &old.display().to_string())]));
+                Check::Here
+            }
+            (check, Some(Err(e))) => {
+                diag::log(&format!("thumbnail registration repair: {e}"));
+                self.set_notice(fill(t.thumbnails_failed, &[("error", &e)]));
+                check
+            }
+            (check, _) => check,
+        };
+        // a newer look is on its way: it says where the registrations point now
+        if !stale {
+            settings_window::set_registration(check, thumbnails, t);
+        }
+    }
+
+    /// Starts the check for updates the user asked for, unless one is running. The answer
+    /// comes back as [`AppEvent::UpdateChecked`]; nothing waits for it, and if the window
+    /// closes first the answer is dropped with the process.
+    pub(super) fn check_update(&mut self) {
+        if self.update == update::State::Checking {
+            return;
+        }
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+            send(&tx, AppEvent::UpdateChecked(super::super::update_check::check()));
+        });
+        match spawned {
+            Ok(_) => {
+                self.trace.mark("update check started");
+                self.update = update::State::Checking;
+            }
+            Err(e) => {
+                self.trace.mark(&format!("update check not started: {e}"));
+                self.update = update::State::Done(Err(Failure::NotStarted));
+            }
+        }
+        settings_window::set_update(&self.update, self.t());
+    }
+
+    pub(super) fn handle_update(&mut self, result: Result<Outcome, Failure>) {
+        self.trace.mark(&format!("update check: {result:?}"));
+        if let Err(f) = &result {
+            diag::log(&format!("update check: {f:?}"));
+        }
+        self.update = update::State::Done(result);
+        settings_window::set_update(&self.update, self.t());
+    }
+
+    /// The page of the newer release the last check found (checked to be this repository's).
+    pub(super) fn open_release_page(&mut self) {
+        let update::State::Done(Ok(Outcome::Newer { page, .. })) = &self.update else { return };
+        let Some(hwnd) = self.hwnd else { return };
+        if let Err(e) = shell::open_uri(hwnd, page) {
+            self.set_notice(fill(self.t().update_open_failed, &[("error", &e)]));
+        }
+    }
+
+    /// Opens the batch conversion window on the folder (or archive) being viewed, or hides it.
+    /// Hiding it does not stop a conversion.
+    pub(super) fn toggle_batch(&mut self) {
+        self.batch_open = !self.batch_open;
+        self.trace.mark(&format!("batch window: {}", if self.batch_open { "open" } else { "closed" }));
+        match (self.batch_open, self.hwnd) {
+            (true, Some(h)) => {
+                let (source, out_dir) = batch::start_folders(self.current.as_ref().map(|c| c.path.as_path()));
+                let start = batch_window::Start { source, out_dir, quality: self.panel.quality };
+                let choices = batch::formats(&self.encoders);
+                if let Err(e) = batch_window::show(h, self.t(), choices, &start, !self.no_activate) {
+                    self.batch_open = false;
+                    self.set_notice(e);
+                }
+            }
+            _ => batch_window::hide(),
+        }
+    }
+
+    /// Starts the conversion `form` describes on a thread of its own, unless one is running or
+    /// the form cannot be converted (the window's status line says why). Its events come back as
+    /// [`AppEvent::Batch`], its end as [`AppEvent::BatchDone`].
+    pub(super) fn start_batch(&mut self, form: batch::Form) {
+        if self.batch.is_some() {
+            return;
+        }
+        let t = self.t();
+        let plan = match batch::plan(&form, &self.encoders) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.trace.mark(&format!("batch not started: {e:?}"));
+                batch_window::set_status(&e.message(t));
+                return;
+            }
+        };
+        self.trace.mark(&format!("batch started: {plan:?}"));
+        // the conversion lists the files itself: an answer still on its way is not for its list
+        self.batch_list_seq += 1;
+        let cancel = CancelToken::new();
+        let (tx, encoders, token) = (self.tx.clone(), self.encoders.clone(), cancel.clone());
+        let spawned = std::thread::Builder::new().name("batch".into()).spawn(move || {
+            let events = tx.clone();
+            let report = move |e| send(&events, AppEvent::Batch(e));
+            // a crash outside any one file's conversion must still report back, or the window
+            // would show a conversion running forever
+            let result = iv_core::panic::catch("batch conversion", || {
+                Ok(iv_pipeline::batch::run(&plan, &iv_codec::default_registry(), &encoders, &token, &report))
+            });
+            send(&tx, AppEvent::BatchDone(result.map_err(|e| e.to_string())));
+        });
+        match spawned {
+            Ok(thread) => {
+                // kept where quitting and logoff can stop it and wait for it (see `session`)
+                session::set_batch(cancel.clone(), thread);
+                self.batch = Some(BatchRun { cancel, progress: Progress::default(), stale: true });
+                batch_window::set_running(true);
+                self.show_batch_progress();
+            }
+            Err(e) => {
+                self.trace.mark(&format!("batch not started: {e}"));
+                batch_window::set_status(&fill(t.batch_not_started, &[("error", &e.to_string())]));
+            }
+        }
+    }
+
+    /// Stops the running conversion: the files being converted finish, no more are started.
+    pub(super) fn stop_batch(&mut self) {
+        if let Some(run) = &mut self.batch {
+            run.cancel.cancel();
+            run.stale = true;
+            self.trace.mark("batch stop asked for");
+        }
+        self.show_batch_progress();
+    }
+
+    pub(super) fn handle_batch(&mut self, e: BatchEvent) {
+        let t = self.t();
+        let Some(run) = &mut self.batch else { return };
+        run.progress.apply(&e);
+        run.stale = true;
+        match e {
+            // the list becomes exactly what is converted, in the conversion's order
+            BatchEvent::Listed { files } => {
+                self.trace.mark(&format!("batch listed: {} files", files.len()));
+                batch_window::set_files(&files);
+            }
+            BatchEvent::ListFailed { path, error } => {
+                batch_window::set_summary(&batch::list_failure_text(&path, &error, t));
+            }
+            BatchEvent::Item { index, outcome, .. } => batch_window::set_row(index, batch::row_state(&outcome, t)),
+        }
+    }
+
+    /// Lists the images of the batch window's source on a thread of its own (a large tree on a
+    /// slow drive takes a while): the answer comes back as [`AppEvent::BatchListed`]. Not while
+    /// a conversion runs, whose list is what it converts.
+    pub(super) fn list_batch(&mut self, source: &str, recursive: bool, out_dir: &str) {
+        if self.batch.is_some() {
+            return;
+        }
+        self.batch_list_seq += 1;
+        let seq = self.batch_list_seq;
+        let t = self.t();
+        let (source, out_dir) = match batch::folders(source, out_dir) {
+            Ok(folders) => folders,
+            Err(e) => {
+                batch_window::set_files(&[]);
+                batch_window::set_summary(&e.message(t));
+                return;
+            }
+        };
+        batch_window::set_summary(t.batch_listing);
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("batch-list".into()).spawn(move || {
+            let listing = iv_pipeline::batch::list(&[source], recursive, out_dir.as_deref());
+            send(&tx, AppEvent::BatchListed { seq, listing });
+        });
+        if let Err(e) = spawned {
+            batch_window::set_summary(&fill(t.batch_not_started, &[("error", &e.to_string())]));
+        }
+    }
+
+    pub(super) fn handle_batch_listed(&mut self, seq: u64, listing: Listing) {
+        // superseded by a newer request, or by a conversion that has listed the files itself
+        if seq != self.batch_list_seq || self.batch.is_some() {
+            return;
+        }
+        self.trace.mark(&format!("batch window listed: {} files", listing.found.len()));
+        batch_window::set_files(&listing.found);
+        if let Some((path, error)) = listing.errors.first() {
+            batch_window::set_summary(&batch::list_failure_text(path, error, self.t()));
+        }
+    }
+
+    /// Makes the preview the batch window asked for on a thread of its own: `path` as it is,
+    /// or as `form`'s conversion would make it. The one being made for an earlier request is
+    /// told to stop, and its answer is dropped. The answer comes back as
+    /// [`AppEvent::BatchPreview`].
+    pub(super) fn preview_batch(&mut self, path: Option<PathBuf>, form: Option<batch::Form>, side: u32) {
+        self.batch_preview_cancel.cancel();
+        self.batch_preview_seq += 1;
+        let Some(path) = path else { return };
+        let seq = self.batch_preview_seq;
+        let plan = match form.map(|f| batch::plan(&f, &self.encoders)) {
+            Some(Ok(plan)) => Some(plan),
+            // the form cannot be converted as it is: the preview says why
+            Some(Err(e)) => return batch_window::set_preview(Err(&e.message(self.t()))),
+            None => None,
+        };
+        let cancel = CancelToken::new();
+        self.batch_preview_cancel = cancel.clone();
+        let (tx, encoders) = (self.tx.clone(), self.encoders.clone());
+        let spawned = std::thread::Builder::new().name("batch-preview".into()).spawn(move || {
+            // a codec crashing on the file is that preview's failure
+            let result = iv_core::panic::catch("preview", || {
+                iv_pipeline::batch::preview(
+                    &iv_codec::default_registry(),
+                    &encoders,
+                    &path,
+                    plan.as_ref(),
+                    side,
+                    &cancel,
+                )
+            });
+            // nobody waits for a preview that was told to stop
+            if !cancel.is_cancelled() {
+                send(&tx, AppEvent::BatchPreview { seq, result: result.map(Box::new).map_err(|e| e.to_string()) });
+            }
+        });
+        if let Err(e) = spawned {
+            batch_window::set_preview(Err(&e.to_string()));
+        }
+    }
+
+    /// Brings the batch window's bar and status line up to date with the running conversion.
+    pub(super) fn show_batch_progress(&mut self) {
+        let t = self.t();
+        let Some(run) = &mut self.batch else { return };
+        if !std::mem::take(&mut run.stale) {
+            return;
+        }
+        batch_window::set_progress(run.progress.done(), run.progress.total);
+        let text = if run.cancel.is_cancelled() {
+            t.batch_stopping.to_string()
+        } else {
+            batch::progress_text(&run.progress, t)
+        };
+        batch_window::set_status(&text);
+    }
+
+    pub(super) fn handle_batch_done(&mut self, result: Result<Summary, String>) {
+        if self.batch.take().is_none() {
+            return;
+        }
+        // the thread has sent its last word: this returns at once
+        session::finish_batch();
+        self.trace.mark(&format!("batch finished: {result:?}"));
+        let t = self.t();
+        let text = match &result {
+            Ok(summary) => {
+                batch_window::set_progress(summary.total - summary.not_started, summary.total);
+                batch::summary_text(summary, t)
+            }
+            Err(e) => {
+                diag::log(&format!("batch conversion: {e}"));
+                fill(t.batch_failed, &[("error", e)])
+            }
+        };
+        batch_window::set_running(false);
+        batch_window::set_status(&text);
+        // the window may be closed: the title bar says how it ended too
+        self.set_notice(text);
+    }
+
+    pub(super) fn help_rows(&self) -> Vec<crate::help::Row> {
+        crate::help::rows(&self.keymap, self.t(), self.settings.wheel_navigates)
+    }
+
+    pub(super) fn toggle_help(&mut self) {
+        self.help_open = !self.help_open;
+        self.trace.mark(&format!("help: {}", if self.help_open { "open" } else { "closed" }));
+        match (self.help_open, self.hwnd) {
+            (true, Some(h)) => {
+                if let Err(e) = help::show(h, self.t(), &self.help_rows(), !self.no_activate) {
+                    self.help_open = false;
+                    self.set_notice(e);
+                }
+            }
+            _ => help::hide(),
+        }
+    }
+
+    pub(super) fn handle_ui(&mut self, e: UiEvent) {
+        match e {
+            UiEvent::Panel(a) => self.apply_panel_action(a),
+            UiEvent::SettingsChanged(s) => {
+                let language_changed = s.language != self.settings.language;
+                let help_changed = language_changed || s.wheel_navigates != self.settings.wheel_navigates;
+                let zoom_changed = s.zoom_on_open != self.settings.zoom_on_open;
+                let sort_changed = s.sort_order() != self.settings.sort_order();
+                self.settings = s.clamped();
+                if zoom_changed {
+                    // the image on screen shows the new way at once
+                    let open = self.settings.zoom_on_open;
+                    self.with_view(|v| v.set_open(open));
+                }
+                if sort_changed {
+                    self.resort();
+                }
+                if language_changed {
+                    let t = self.t();
+                    panel::set_language(t);
+                    settings_window::set_language(t);
+                    batch_window::set_language(t);
+                    // the status line of a running conversion is worded again
+                    if let Some(run) = &mut self.batch {
+                        run.stale = true;
+                    }
+                    self.rebuild_menu_bar();
+                    self.update_title();
+                }
+                if help_changed {
+                    help::refresh(self.t(), &self.help_rows());
+                }
+                self.panel.quality = self.settings.save_quality;
+                self.settings_changed();
+            }
+            // Save closes the window once the file is written; a failed write keeps it open
+            UiEvent::SettingsSave => {
+                if self.save_settings() {
+                    self.settings_open = false;
+                    settings_window::saved();
+                } else {
+                    settings_window::save_failed();
+                }
+            }
+            UiEvent::SettingsClosed => {
+                self.settings_open = false;
+                settings_window::hide();
+            }
+            UiEvent::HelpClosed => {
+                self.help_open = false;
+                help::hide();
+            }
+            UiEvent::Register(on) => {
+                let t = self.t();
+                let result = if on { shell::register(t) } else { shell::unregister() };
+                self.trace
+                    .mark(&format!("open-with registration {}: {result:?}", if on { "added" } else { "removed" }));
+                match result {
+                    Ok(()) => self.set_notice(if on { t.registered } else { t.unregistered }.into()),
+                    Err(e) => {
+                        diag::log(&format!("open-with registration: {e}"));
+                        self.set_notice(fill(t.register_failed, &[("error", &e)]));
+                    }
+                }
+                self.check_registration(false);
+            }
+            UiEvent::Thumbnails(on) => {
+                let result = shell::change_thumbnails(on, self.t());
+                self.trace
+                    .mark(&format!("thumbnail registration {}: {result:?}", if on { "added" } else { "removed" }));
+                let notice = match result {
+                    Ok(notice) => notice,
+                    Err(e) => {
+                        diag::log(&format!("thumbnail registration: {e}"));
+                        e
+                    }
+                };
+                self.set_notice(notice);
+                self.check_registration(false);
+            }
+            UiEvent::BatchList { source, recursive, out_dir } => self.list_batch(&source, recursive, &out_dir),
+            UiEvent::BatchPreview { path, form, side } => self.preview_batch(path, form.map(|f| *f), side),
+            UiEvent::BatchStart(form) => self.start_batch(form),
+            UiEvent::BatchStop => self.stop_batch(),
+            UiEvent::BatchClosed => {
+                self.batch_open = false;
+                batch_window::hide();
+            }
+            UiEvent::CheckUpdate => self.check_update(),
+            UiEvent::OpenReleasePage => self.open_release_page(),
+            UiEvent::OpenDefaultApps => {
+                let Some(hwnd) = self.hwnd else { return };
+                if let Err(e) = shell::open_uri(hwnd, shell::DEFAULT_APPS_URI) {
+                    self.set_notice(fill(self.t().default_apps_failed, &[("error", &e)]));
+                }
+            }
+        }
+    }
+
+    pub(super) fn settings_changed(&mut self) {
+        self.style =
+            Style { background: self.settings.background, nearest_above_zoom: self.settings.nearest_above_zoom as f64 };
+        if let Some(hwnd) = self.hwnd
+            && theme::enabled()
+        {
+            theme::set_caption_colour(hwnd, self.settings.background);
+        }
+        self.sync_panel();
+        self.invalidate();
+    }
+
+    /// Writes the settings file; `false` when it could not be written (the notice says why).
+    /// Without a settings folder there is nothing to write, which is not a failure.
+    pub(super) fn save_settings(&mut self) -> bool {
+        let Some(path) = self.settings_path.clone() else { return true };
+        match self.settings.save(&path) {
+            Ok(None) => self.trace.mark(&format!("settings saved to {}", path.display())),
+            // the file it replaced could not be read (the warning at startup): say where it went
+            Ok(Some(kept)) => {
+                self.trace.mark(&format!("settings saved to {}; old file kept as {}", path.display(), kept.display()));
+                self.set_notice(fill(self.t().settings_backed_up, &[("name", &file_name(&kept))]));
+            }
+            Err(e) => {
+                self.set_notice(fill(self.t().settings_error, &[("error", &e)]));
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn panel_context(&self) -> PanelContext {
+        let shown = self.current.as_ref().is_some_and(|c| self.display.as_ref().is_some_and(|d| d.path == c.path));
+        PanelContext {
+            size: if shown { self.geometry().map(|g| g.size) } else { None },
+            can_undo: self.edits.can_undo(),
+            can_redo: self.edits.can_redo(),
+            // Save is greyed out while the edits are being saved
+            edited: !self.edits.is_empty() && self.saving.is_none(),
+        }
+    }
+
+    pub(super) fn sync_panel(&mut self) {
+        if !self.panel.open {
+            return;
+        }
+        let cx = self.panel_context();
+        if let Some(size) = cx.size
+            && self.panel.resize == (0, 0)
+        {
+            self.panel.resize = size;
+        }
+        panel::sync(&self.panel, &cx);
+    }
+
+    pub(super) fn apply_panel_action(&mut self, action: PanelAction) {
+        let size = self.panel_context().size;
+        self.clear_notice();
+        match action {
+            // the slider springs back (sync_panel below) to the adjustment being saved
+            PanelAction::Adjust(_) if self.busy_saving() => {}
+            PanelAction::Adjust(a) => {
+                self.panel.adjust = a;
+                if self.spread.is_some() {
+                    self.set_notice(self.t().edit_single_page.into());
+                } else if self.current.as_ref().is_some_and(|c| c.info.is_some()) {
+                    self.edits.push_or_replace(Op::Adjust(a), |o| matches!(o, Op::Adjust(_)));
+                    self.after_edit_change();
+                }
+            }
+            PanelAction::Edit(op) => self.edit(op),
+            PanelAction::Undo => self.run_command(Command::EditUndo, false),
+            PanelAction::Redo => self.run_command(Command::EditRedo, false),
+            PanelAction::Save => self.save_in_place(None),
+            PanelAction::SaveAs => self.save_as(None),
+            PanelAction::Quality(q) => {
+                self.panel.quality = q;
+                self.settings.save_quality = q;
+                // the settings window edits a copy of the settings: keep its quality in step
+                settings_window::set_quality(q);
+            }
+            PanelAction::ResizeWidth(w) => {
+                self.panel.resize = typed_resize(self.panel.resize, self.panel.keep_aspect, size, true, w);
+            }
+            PanelAction::ResizeHeight(h) => {
+                self.panel.resize = typed_resize(self.panel.resize, self.panel.keep_aspect, size, false, h);
+            }
+            PanelAction::ResizeHalf => {
+                if let Some(s) = size {
+                    self.panel.resize = (s.0.div_ceil(2), s.1.div_ceil(2));
+                }
+            }
+            PanelAction::ResizeApply => {
+                let (width, height) = self.panel.resize;
+                if width > 0 && height > 0 && size != Some((width, height)) {
+                    self.edit(Op::Resize { width, height });
+                }
+            }
+            PanelAction::KeepAspect(on) => self.panel.keep_aspect = on,
+            PanelAction::Closed => {
+                self.panel.open = false;
+                panel::hide();
+            }
+        }
+        self.sync_panel();
+        self.update_title();
+    }
+
+    /// The file or folder changed under the panel: edits are gone, fields start over.
+    pub(super) fn after_image_change(&mut self) {
+        self.panel.adjust = Default::default();
+        self.panel.resize = (0, 0);
+        self.sync_panel();
+        self.invalidate();
+    }
+}

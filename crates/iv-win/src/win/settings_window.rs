@@ -339,7 +339,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
             None,
         )?;
         if themed {
-            theme::dark_title_bar(hwnd);
+            theme::style_window(hwnd, theme::Backdrop::Mica);
         }
         let b = Builder::new(hwnd, dpi);
         let texts = RefCell::new(Vec::<(HWND, Text)>::new());

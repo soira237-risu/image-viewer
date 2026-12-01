@@ -1,0 +1,513 @@
+//! Animation playback, menu bar, frame rendering and Win32 input/message handling.
+
+use super::*;
+
+/// Animation.
+impl App {
+    pub(super) fn schedule_animation(&self) {
+        let (Some(h), Some(p)) = (self.hwnd, self.display.as_ref().and_then(|d| d.playback.as_ref())) else { return };
+        if p.paused {
+            return;
+        }
+        let ms = p.next_at.saturating_duration_since(Instant::now()).as_millis().clamp(1, u32::MAX as u128) as u32;
+        unsafe {
+            SetTimer(Some(h), ANIMATION_TIMER, ms, None);
+        }
+    }
+
+    pub(super) fn tick_animation(&mut self) {
+        if let Some(h) = self.hwnd {
+            unsafe {
+                let _ = KillTimer(Some(h), ANIMATION_TIMER);
+            }
+        }
+        let Some(d) = self.display.as_mut() else { return };
+        let Some(p) = d.playback.as_mut() else { return };
+        if p.advance(Instant::now()) {
+            let Some(anim) = p.decoded.animation.as_ref() else { return };
+            d.picture = Picture::new(&anim.frames[p.frame].image, p.decoded.info.has_alpha);
+            if p.frame == 0 && !p.loop_logged {
+                p.loop_logged = true;
+                let expected: Duration = anim.frames.iter().map(|f| f.delay).sum();
+                self.trace.mark(&format!(
+                    "animation looped: {} frames in {:.0} ms (delays sum to {:.0} ms)",
+                    anim.frames.len(),
+                    p.started_at.elapsed().as_secs_f64() * 1000.0,
+                    expected.as_secs_f64() * 1000.0
+                ));
+            }
+            self.invalidate();
+        }
+        self.schedule_animation();
+    }
+
+    /// Play / pause, next frame, previous frame on the animation on screen (nothing for a still
+    /// image, or an image flipped past while a key is held, which does not play).
+    pub(super) fn control_animation(&mut self, cmd: Command) {
+        let Some(d) = self.display.as_mut() else { return };
+        let Some(p) = d.playback.as_mut() else { return };
+        let before = p.frame;
+        match cmd {
+            Command::AnimPlayPause => p.toggle_pause(Instant::now()),
+            Command::AnimNextFrame => p.step(true),
+            Command::AnimPrevFrame => p.step(false),
+            _ => return,
+        }
+        if p.frame != before
+            && let Some(anim) = p.decoded.animation.as_ref()
+        {
+            d.picture = Picture::new(&anim.frames[p.frame].image, p.decoded.info.has_alpha);
+        }
+        self.trace.mark(&format!(
+            "animation {} at frame {}/{}",
+            if p.paused { "paused" } else { "playing" },
+            p.frame + 1,
+            p.frame_count()
+        ));
+        // a paused animation sets no timer, so one already set finds nothing to do
+        self.schedule_animation();
+        self.invalidate();
+    }
+
+    /// The frame counter for the animation on screen ("Frame 3 / 24", and whether it is paused),
+    /// when the setting shows it.
+    pub(super) fn frame_counter_text(&self) -> Option<String> {
+        if !self.settings.frame_counter {
+            return None;
+        }
+        let p = self.display.as_ref()?.playback.as_ref()?;
+        let t = self.t();
+        let text = fill(t.frame_number, &[("n", &(p.frame + 1).to_string()), ("total", &p.frame_count().to_string())]);
+        Some(if p.paused { format!("{text} · {}", t.frame_paused) } else { text })
+    }
+}
+
+/// The menu bar.
+impl App {
+    /// Puts the menu bar on the window, or takes it off. The window keeps its size; the picture
+    /// gets the room that is left.
+    pub(super) fn show_menu_bar(&mut self, on: bool) {
+        let Some(hwnd) = self.hwnd else { return };
+        if on && self.menu_bar.is_none() {
+            self.menu_bar = menu::bar(&self.keymap, self.t(), &self.menu_state());
+        }
+        let menu = if on { self.menu_bar } else { None };
+        if on && menu.is_none() {
+            diag::log("the menu bar could not be created");
+            return;
+        }
+        if on != self.menu_bar_shown {
+            unsafe {
+                let _ = SetMenu(hwnd, menu);
+            }
+            self.menu_bar_shown = on;
+            self.trace.mark(&format!("menu bar: {}", if on { "shown" } else { "hidden" }));
+        }
+    }
+
+    /// The language changed: the menu bar is built again in the new one.
+    pub(super) fn rebuild_menu_bar(&mut self) {
+        let Some(old) = self.menu_bar.take() else { return };
+        if self.menu_bar_shown {
+            self.menu_bar = menu::bar(&self.keymap, self.t(), &self.menu_state());
+            if let Some(h) = self.hwnd {
+                unsafe {
+                    let _ = SetMenu(h, self.menu_bar);
+                }
+            }
+            self.menu_bar_shown = self.menu_bar.is_some();
+        }
+        // off the window now, so it can go
+        unsafe {
+            let _ = DestroyMenu(old);
+        }
+    }
+
+    /// DPI of the window (96 before it exists).
+    pub(super) fn dpi(&self) -> u32 {
+        self.hwnd.map_or(96, |h| unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) }).max(96)
+    }
+}
+
+/// Drawing and window messages.
+impl App {
+    /// Whether a picture on screen should show its highlights brighter than GDI can on an HDR
+    /// monitor (turned on in settings and at least one visible page carries a gain map).
+    pub fn shows_highlights(&self) -> bool {
+        self.settings.hdr_output
+            && self
+                .display
+                .as_ref()
+                .is_some_and(|d| d.picture.has_gain() || d.second.as_ref().is_some_and(|s| s.picture.has_gain()))
+    }
+
+    /// Draws again from scratch at the next paint (the monitor changed under the window).
+    pub fn redraw(&mut self) {
+        self.invalidate();
+    }
+
+    /// Redraws the frame if the state changed since the last paint. `hdr` tells how an HDR
+    /// monitor under the window shows light; it is asked only while a picture with highlights
+    /// is on screen.
+    pub fn render_if_dirty(&mut self, frame: &mut Frame, hdr: &mut dyn FnMut() -> Option<HdrTarget>) {
+        let target = if self.shows_highlights() { hdr() } else { None };
+        if frame.set_hdr(target) {
+            self.dirty = true;
+            self.trace.mark(&match target {
+                Some(t) => format!(
+                    "drawing highlights for HDR: headroom {:.2}, SDR white {:.2} scRGB",
+                    t.headroom, t.sdr_white
+                ),
+                None => "drawing for SDR".into(),
+            });
+        }
+        if !self.dirty && (frame.width(), frame.height()) == self.viewport {
+            return;
+        }
+        self.dirty = false;
+        frame.resize(self.viewport.0, self.viewport.1);
+        // redraws that change only the selection (a Shift+drag), the tones (edit panel sliders)
+        // or the background (settings) reuse the resampled image; otherwise nothing is kept
+        frame.keep_resampled(self.select_from.is_some() || self.panel.open || self.settings_open);
+        let t = Instant::now();
+        let editing = self.current.as_ref().zip(self.display.as_ref()).is_some_and(|(c, d)| c.path == d.path);
+        let live: &[Op] = if editing { self.edits.active() } else { &[] };
+        match &self.display {
+            None => raster::render(frame, &[], None, &self.style),
+            Some(d) => {
+                let main_g = match &d.saved_edits {
+                    // the old pixels of a file just saved in place: the saved edits, then any
+                    // made since (they apply to the saved file, which is those pixels edited)
+                    Some(saved) => {
+                        let ops: Vec<Op> = saved.iter().chain(live).cloned().collect();
+                        Geometry::new(d.stored, d.orientation, &ops)
+                    }
+                    None => Geometry::new(d.stored, d.orientation, live),
+                };
+                let dest = d.view.dest_rect();
+                let mut pages = Vec::with_capacity(2);
+                match &d.second {
+                    None => pages.push(Page {
+                        picture: &d.picture,
+                        uv: main_g.display_to_stored_uv(),
+                        adjusts: &main_g.adjusts,
+                        dest,
+                    }),
+                    Some(s) => {
+                        // a whole number of screen pixels, so both pages start on whole pixels too
+                        let main_w = (dest.width * s.fraction).round();
+                        let second_w = dest.width - main_w;
+                        let rtl = self.spread.unwrap_or(true);
+                        let (main_x, second_x) =
+                            if rtl { (dest.x + second_w, dest.x) } else { (dest.x, dest.x + main_w) };
+                        let second_g = Geometry::new(s.stored, s.orientation, &[]);
+                        pages.push(Page {
+                            picture: &d.picture,
+                            uv: main_g.display_to_stored_uv(),
+                            adjusts: &main_g.adjusts,
+                            dest: ScreenRect { x: main_x, width: main_w, ..dest },
+                        });
+                        pages.push(Page {
+                            picture: &s.picture,
+                            uv: second_g.display_to_stored_uv(),
+                            adjusts: &[],
+                            dest: ScreenRect { x: second_x, width: second_w, ..dest },
+                        });
+                    }
+                }
+                let selection = self.selection.map(|r| selection_on_screen(&d.view, r));
+                raster::render(frame, &pages, selection, &self.style);
+            }
+        }
+        if let Some(text) = self.frame_counter_text() {
+            let dpi = self.dpi();
+            if self.frame_label.as_ref().is_none_or(|(t, d, _)| *t != text || *d != dpi) {
+                self.frame_label = self.frame_label_pieces.label(&text, dpi).map(|l| (text, dpi, l));
+            }
+            if let Some((_, _, label)) = &self.frame_label {
+                let px = |v: i32| super::super::controls::scale(v, dpi) as u32;
+                raster::draw_label(frame, label, px(12), (px(8), px(3)));
+            }
+        }
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            self.trace.mark(&format!("first frame drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0));
+        }
+        if let (Some(cur), Some(d)) = (&mut self.current, &self.display)
+            && d.path == cur.path
+            && d.kind == Shown::Full
+            && !cur.shown_logged
+        {
+            cur.shown_logged = true;
+            let stats = self.pipeline.stats();
+            self.trace.mark(&format!(
+                "shown {} {:.1} ms after request ({}; drawn in {:.1} ms) | cache {} images, {:.0} MiB of {:.0} MiB{}",
+                file_name(&cur.path),
+                cur.requested_at.elapsed().as_secs_f64() * 1000.0,
+                if cur.load_time.is_some() { "decoded" } else { "cache hit" },
+                t.elapsed().as_secs_f64() * 1000.0,
+                stats.cached,
+                stats.used_bytes as f64 / 1048576.0,
+                self.pipeline.budget_bytes() as f64 / 1048576.0,
+                if self.quick_browsing { " | quick browsing" } else { "" }
+            ));
+        }
+    }
+
+    pub(super) fn chord(&self, vk: VIRTUAL_KEY, lp: LPARAM) -> Option<Chord> {
+        let shift = key_down(VK_SHIFT);
+        let scan = ((lp.0 >> 16) & 0xff) as u32;
+        let extended = lp.0 & (1 << 24) != 0;
+        let vk = keys::real_key(vk, scan, extended);
+        let name = keys::key_name(vk, scan, shift)?;
+        Some(Chord::new(name, key_down(VK_CONTROL), key_down(VK_MENU), shift))
+    }
+
+    pub(super) fn on_key_down(&mut self, wp: WPARAM, lp: LPARAM) -> bool {
+        let Some(chord) = self.chord(VIRTUAL_KEY(wp.0 as u16), lp) else { return false };
+        let Some(cmd) = self.keymap.lookup(&chord) else { return false };
+        // bit 30: the key was already down (auto-repeat)
+        let repeat = lp.0 & (1 << 30) != 0;
+        // a held key runs a one-shot command (Delete, Esc, a toggle) once, but the key is
+        // still bound: swallowed, not passed on to Windows
+        if !repeat || cmd.repeats() {
+            self.run_command(cmd, repeat);
+        }
+        true
+    }
+
+    pub(super) fn on_key_up(&mut self, wp: WPARAM, lp: LPARAM) {
+        let cmd = self.chord(VIRTUAL_KEY(wp.0 as u16), lp).and_then(|c| self.keymap.lookup(&c));
+        if cmd.is_some_and(Command::is_navigation) || self.quick_browsing && cmd.is_none() {
+            self.end_quick_browsing();
+        }
+    }
+
+    pub(super) fn menu_state(&self) -> menu::MenuState {
+        menu::MenuState {
+            fullscreen: self.fullscreen.is_some(),
+            spread: self.spread,
+            panel_open: self.panel.open,
+            settings_open: self.settings_open,
+            batch_open: self.batch_open,
+            menu_bar: self.menu_bar_shown,
+            has_image: self.display.is_some(),
+            can_undo: self.edits.can_undo(),
+            can_redo: self.edits.can_redo(),
+            edited: !self.edits.is_empty(),
+            has_selection: self.selection.is_some(),
+            can_navigate: self.index.is_some()
+                && self
+                    .folder
+                    .as_ref()
+                    .is_some_and(|f| f.len() > 1 || self.settings.at_end == AtEnd::NextFolder && !f.is_empty()),
+            has_path: self.current.is_some(),
+            on_disk: self.current.as_ref().is_some_and(|c| iv_pipeline::archive::split(&c.path).is_none()),
+            loaded: self.current.as_ref().is_some_and(|c| c.full.is_some()),
+            animated: self.display.as_ref().is_some_and(|d| d.playback.is_some()),
+        }
+    }
+
+    /// Ctrl and Shift from a mouse message's key flags, Alt from the keyboard state.
+    pub(super) fn mouse_chord(&self, key: &str, wp: WPARAM) -> Chord {
+        let flags = wp.0 as u32;
+        Chord::new(key, flags & MK_CONTROL.0 != 0, key_down(VK_MENU), flags & MK_SHIFT.0 != 0)
+    }
+
+    pub(super) fn on_wheel(&mut self, hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+        let delta = i32::from((wp.0 >> 16) as u16 as i16);
+        let up = delta > 0;
+        let chord = self.mouse_chord(if up { "WheelUp" } else { "WheelDown" }, wp);
+        // a picture fitted to the width and taller than the window scrolls under the wheel
+        let scroll = self
+            .display
+            .as_ref()
+            .map(|d| &d.view)
+            .filter(|v| v.mode() == ZoomMode::Fit(Fit::Width) && v.scrolls_y())
+            .map(|v| v.can_scroll(!up));
+        let navigates = self.settings.wheel_navigates;
+        match wheel_use(&self.keymap, up, chord.ctrl, chord.alt, chord.shift, navigates, scroll) {
+            WheelUse::Scroll => {
+                let dy = -f64::from(delta) / f64::from(crate::wheel::NOTCH) * f64::from(self.viewport.1) * SCROLL_STEP;
+                self.with_view(|v| {
+                    v.scroll_by(dy);
+                });
+            }
+            WheelUse::Command(cmd) => {
+                // one command per whole notch, so a precision wheel does not race through files
+                if self.wheel.push(delta, Instant::now()) != 0 {
+                    self.run_command(cmd, false);
+                }
+            }
+            WheelUse::Zoom => {
+                let (sx, sy) = super::super::point_from_lparam(lp);
+                let mut pt = POINT { x: sx, y: sy };
+                unsafe {
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                }
+                let anchor = (pt.x as f64, pt.y as f64);
+                self.with_view(|v| {
+                    v.zoom_by_at(ZOOM_STEP.powf(f64::from(delta) / f64::from(crate::wheel::NOTCH)), anchor)
+                });
+            }
+        }
+    }
+
+    /// One window message; `None` lets Windows handle it.
+    pub fn on_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let point = || {
+            let (x, y) = super::super::point_from_lparam(lp);
+            (x as f64, y as f64)
+        };
+        match msg {
+            // WM_SIZE is handled by the window procedure (see `super::super::set_pending_size`)
+            WM_KEYDOWN => {
+                self.on_key_down(wp, lp);
+                Some(LRESULT(0))
+            }
+            WM_SYSKEYDOWN => {
+                // Alt chords that are bound (Alt+Enter); others (Alt+F4, Alt alone) go to Windows
+                self.swallow_syschar = self.on_key_down(wp, lp);
+                self.swallow_syschar.then_some(LRESULT(0))
+            }
+            WM_SYSCHAR if self.swallow_syschar => {
+                self.swallow_syschar = false;
+                Some(LRESULT(0))
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                self.on_key_up(wp, lp);
+                None
+            }
+            WM_LBUTTONDOWN => {
+                let p = point();
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                if wp.0 as u32 & MK_SHIFT.0 != 0 {
+                    // only on the current image: one still loading would be cropped to a
+                    // rectangle drawn on the image before it
+                    self.select_from =
+                        self.display.as_ref().filter(|_| self.current_shown()).map(|d| d.view.screen_to_image(p));
+                    self.selection = None;
+                    self.invalidate();
+                } else {
+                    self.drag_from = Some(p);
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDBLCLK => {
+                let p = point();
+                self.with_view(|v| if v.is_fitted() { v.actual_size_at(p) } else { v.fit() });
+                Some(LRESULT(0))
+            }
+            WM_MOUSEMOVE => {
+                let p = point();
+                if let (Some(from), Some(d)) =
+                    (self.select_from, self.display.as_ref().filter(|_| self.current_shown()))
+                {
+                    let to = d.view.screen_to_image(p);
+                    let (w, h) = d.view.image_size();
+                    let selection = selection_rect(from, to, (w, h));
+                    if selection != self.selection {
+                        self.selection = selection;
+                        self.invalidate();
+                    }
+                }
+                if let Some(from) = self.drag_from {
+                    self.drag_from = Some(p);
+                    self.with_view(|v| v.pan_by(p.0 - from.0, p.1 - from.1));
+                }
+                self.cursor = p;
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                self.drag_from = None;
+                self.select_from = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                self.drag_from = None;
+                self.select_from = None;
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL => {
+                self.on_wheel(hwnd, wp, lp);
+                Some(LRESULT(0))
+            }
+            // the side buttons (back / forward): bound in the keymap as Mouse4 / Mouse5
+            WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
+                let key = match (wp.0 >> 16) & 0xffff {
+                    1 => "Mouse4", // XBUTTON1
+                    _ => "Mouse5",
+                };
+                let cmd = self.keymap.lookup(&self.mouse_chord(key, wp))?;
+                self.run_command(cmd, false);
+                // Windows asks for TRUE from a handled X button message
+                Some(LRESULT(1))
+            }
+            WM_XBUTTONUP => {
+                // a bound button's release must not also become a "browser back" app command
+                let key = if (wp.0 >> 16) & 0xffff == 1 { "Mouse4" } else { "Mouse5" };
+                self.keymap.lookup(&self.mouse_chord(key, wp)).map(|_| LRESULT(1))
+            }
+            WM_KILLFOCUS => {
+                // the key-up of a held navigation key goes to the window that took the focus
+                self.end_quick_browsing();
+                None
+            }
+            WM_CONTEXTMENU => {
+                let (mut x, mut y) = super::super::point_from_lparam(lp);
+                if (x, y) == (-1, -1) {
+                    // from the keyboard: at the window's centre
+                    let mut pt = POINT { x: self.viewport.0 as i32 / 2, y: self.viewport.1 as i32 / 2 };
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                    }
+                    (x, y) = (pt.x, pt.y);
+                }
+                if let Some(cmd) = menu::show(hwnd, (x, y), &self.keymap, self.t(), &self.menu_state()) {
+                    self.run_command(cmd, false);
+                }
+                Some(LRESULT(0))
+            }
+            // an item of the menu bar (a control's notification would carry its window in
+            // `lp`, an accelerator a 1 in the high word)
+            WM_COMMAND if (wp.0 >> 16) & 0xffff == 0 && lp.0 == 0 => {
+                let cmd = menu::command_of(wp.0 & 0xffff)?;
+                self.run_command(cmd, false);
+                Some(LRESULT(0))
+            }
+            // one of the menu bar's menus is opening (not the window menu): check and grey its
+            // items for what is on screen now
+            WM_INITMENUPOPUP if (lp.0 >> 16) & 0xffff == 0 => {
+                menu::update(HMENU(wp.0 as *mut _), &self.menu_state());
+                Some(LRESULT(0))
+            }
+            WM_DROPFILES => {
+                let drop = HDROP(wp.0 as *mut _);
+                let mut buf = vec![0u16; 32768];
+                let n = unsafe { DragQueryFileW(drop, 0, Some(&mut buf)) } as usize;
+                unsafe { DragFinish(drop) };
+                if n > 0 {
+                    self.open(PathBuf::from(String::from_utf16_lossy(&buf[..n])));
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == ANIMATION_TIMER => {
+                self.tick_animation();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == NOTICE_TIMER => {
+                self.clear_notice();
+                Some(LRESULT(0))
+            }
+            // WM_CLOSE, WM_QUERYENDSESSION and WM_ENDSESSION are handled by the window procedure
+            // (see `session`): they must be answered while a modal dialog has the app too
+            super::super::WM_APP_WAKE => Some(LRESULT(0)), // the caller drains the queues
+            _ => None,
+        }
+    }
+}

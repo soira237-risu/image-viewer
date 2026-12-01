@@ -526,7 +526,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings, choices: Vec<FormatChoice>
             None,
         )?;
         if themed {
-            theme::dark_title_bar(hwnd);
+            theme::style_window(hwnd, theme::Backdrop::Mica);
         }
         let b = Builder::new(hwnd, dpi);
         let texts = RefCell::new(Vec::<(HWND, Text)>::new());
