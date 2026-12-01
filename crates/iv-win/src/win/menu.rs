@@ -53,6 +53,8 @@ const ITEMS: &[Option<Command>] = &[
     Some(Command::ViewToggleSpread),
     Some(Command::ViewToggleDirection),
     Some(Command::ViewToggleMenuBar),
+    Some(Command::ViewToggleHud),
+    Some(Command::ViewToggleMetadata),
     None,
     Some(Command::ViewToggleEditPanel),
     Some(Command::AppSettings),
@@ -116,6 +118,9 @@ const BAR: &[(Title, &[Option<Command>])] = &[
             Some(Command::ViewToggleDirection),
             None,
             Some(Command::ViewToggleMenuBar),
+            Some(Command::ViewToggleHud),
+            None,
+            Some(Command::ViewToggleMetadata),
         ],
     ),
     (|s| s.menu_go, &[Some(Command::NavNext), Some(Command::NavPrev), Some(Command::NavFirst), Some(Command::NavLast)]),
@@ -130,7 +135,11 @@ pub struct MenuState {
     pub panel_open: bool,
     pub settings_open: bool,
     pub batch_open: bool,
+    /// The image info window is open.
+    pub meta_open: bool,
     pub menu_bar: bool,
+    /// The floating toolbar is toggled on (Tab).
+    pub hud: bool,
     pub has_image: bool,
     pub can_undo: bool,
     pub can_redo: bool,
@@ -167,8 +176,10 @@ fn checked(cmd: Command, s: &MenuState) -> bool {
         Command::ViewToggleDirection => s.spread == Some(true),
         Command::ViewToggleEditPanel => s.panel_open,
         Command::ViewToggleMenuBar => s.menu_bar,
+        Command::ViewToggleHud => s.hud,
         Command::AppSettings => s.settings_open,
         Command::FileBatchConvert => s.batch_open,
+        Command::ViewToggleMetadata => s.meta_open,
         _ => false,
     }
 }
@@ -303,7 +314,9 @@ mod tests {
             panel_open: false,
             settings_open: false,
             batch_open: false,
+            meta_open: animated,
             menu_bar,
+            hud: animated,
             has_image: true,
             can_undo: false,
             can_redo: false,
@@ -338,6 +351,10 @@ mod tests {
         }
         assert!(checked(Command::ViewToggleMenuBar, &state(false, true)));
         assert!(!checked(Command::ViewToggleMenuBar, &state(false, false)));
+        assert!(checked(Command::ViewToggleHud, &state(true, false)));
+        assert!(!checked(Command::ViewToggleHud, &state(false, false)));
+        assert!(checked(Command::ViewToggleMetadata, &state(true, false)));
+        assert!(!checked(Command::ViewToggleMetadata, &state(false, false)));
     }
 
     #[test]

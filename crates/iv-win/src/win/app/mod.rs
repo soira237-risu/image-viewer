@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::dialogs::{self, Answer, Filter};
 use super::shell::{self, Clip};
-use super::{UiEvent, batch_window, help, keys, menu, panel, session, settings_window, theme, wake, wide};
+use super::{UiEvent, batch_window, help, keys, menu, meta_window, panel, session, settings_window, theme, wake, wide};
 use crate::assoc::Check;
 use crate::batch::{self, Progress};
 use crate::clipboard;
@@ -62,9 +62,6 @@ const ANIMATION_TIMER: usize = 1;
 /// Clears a notice from the title bar.
 const NOTICE_TIMER: usize = 2;
 const NOTICE_TIME_MS: u32 = 6000;
-/// Auto-hides the floating HUD after the mouse stays still.
-const HUD_HIDE_TIMER: usize = 3;
-const HUD_HIDE_MS: u32 = 2000;
 /// One scroll step (an arrow key, a wheel notch) as a share of the window's height.
 const SCROLL_STEP: f64 = 0.125;
 
@@ -112,6 +109,13 @@ pub enum AppEvent {
     BatchPreview {
         seq: u64,
         result: Result<Box<Preview>, String>,
+    },
+    /// The metadata of `path` read for the image info window (request number `seq`).
+    Metadata {
+        seq: u64,
+        path: PathBuf,
+        result: Result<Box<iv_codec::Metadata>, String>,
+        elapsed: Duration,
     },
 }
 
@@ -345,6 +349,15 @@ pub struct App {
     settings_open: bool,
     help_open: bool,
     batch_open: bool,
+    /// The image info window is open: it follows the current image.
+    meta_open: bool,
+    /// The latest metadata read asked for: an answer to an older one is dropped.
+    meta_seq: u64,
+    /// The image the info window was last asked to read, and whether its decoded pixels went
+    /// with it (stealth metadata is read from them).
+    meta_for: Option<(PathBuf, bool)>,
+    /// The decoders, shared with the pipeline (the metadata reader probes with them).
+    registry: Arc<iv_codec::Registry>,
     batch: Option<BatchRun>,
     /// The batch window's latest request for a listing: an answer to an older one is dropped.
     batch_list_seq: u64,
@@ -371,13 +384,14 @@ pub struct App {
     /// The pieces frame counters are put together from: a playing animation changes its counter
     /// on every frame, and only digits not drawn before at this DPI are rasterised.
     frame_label_pieces: super::label::LabelCache,
-    /// Floating Acrylic HUD visibility, hit layout and pointer interaction state.
+    /// The floating Acrylic HUD is toggled on (Tab, or shown from the start by the setting);
+    /// dragging, selecting and quick browsing hide it for a while without turning it off.
     hud_visible: bool,
     hud_hover: Option<HudAction>,
     hud_pressed: Option<HudAction>,
     hud_layout: HudLayout,
+    /// The HUD's status text as last rasterised (whole, supersampled), its DPI, and the result.
     hud_label: Option<(String, u32, raster::Label)>,
-    hud_label_pieces: super::label::LabelCache,
     mouse_tracked: bool,
     /// The monitor the window is on and its colour profile.
     monitor_colour: super::monitor_icc::Tracker,
@@ -423,10 +437,12 @@ impl App {
         let sink = tx.clone();
         let config =
             PipelineConfig { budget_bytes: settings.cache_mib as u64 * 1024 * 1024, ..PipelineConfig::default() };
-        let pipeline = Pipeline::new(Arc::new(iv_codec::default_registry()), config, move |e| {
+        let registry = Arc::new(iv_codec::default_registry());
+        let pipeline = Pipeline::new(registry.clone(), config, move |e| {
             send(&sink, AppEvent::Pipeline(e));
         });
         let style = Style { background: settings.background, nearest_above_zoom: settings.nearest_above_zoom as f64 };
+        let hud_visible = settings.floating_hud;
         session::set_placement_file(settings_path.clone());
         Self {
             tx,
@@ -466,6 +482,10 @@ impl App {
             settings_open: false,
             help_open: false,
             batch_open: false,
+            meta_open: false,
+            meta_seq: 0,
+            meta_for: None,
+            registry,
             batch: None,
             batch_list_seq: 0,
             batch_preview_seq: 0,
@@ -480,12 +500,11 @@ impl App {
             menu_bar_shown: false,
             frame_label: None,
             frame_label_pieces: Default::default(),
-            hud_visible: false,
+            hud_visible,
             hud_hover: None,
             hud_pressed: None,
             hud_layout: HudLayout::default(),
             hud_label: None,
-            hud_label_pieces: Default::default(),
             mouse_tracked: false,
             monitor_colour: Default::default(),
         }
@@ -535,6 +554,9 @@ impl App {
                     AppEvent::Batch(e) => self.handle_batch(e),
                     AppEvent::BatchDone(result) => self.handle_batch_done(result),
                     AppEvent::BatchListed { seq, listing } => self.handle_batch_listed(seq, listing),
+                    AppEvent::Metadata { seq, path, result, elapsed } => {
+                        self.handle_metadata(seq, &path, result, elapsed)
+                    }
                     AppEvent::BatchPreview { seq, result } => {
                         // a preview of a row chosen before the latest one is not shown
                         if seq == self.batch_preview_seq {
@@ -663,6 +685,7 @@ impl App {
         self.error = Some(e);
         self.after_image_change();
         self.update_title();
+        self.refresh_metadata();
     }
 
     /// A one-off message after the title; it goes away after a few seconds or at the next
@@ -749,6 +772,7 @@ impl App {
         }
         self.sync_display();
         self.update_title();
+        self.refresh_metadata();
     }
 
     fn navigate(&mut self, cmd: Command, repeat: bool) {
@@ -1156,6 +1180,7 @@ impl App {
                 cur.info = Some(decoded.info.clone());
                 cur.load_time = Some(elapsed);
                 cur.full = Some(decoded);
+                self.refresh_metadata();
             }
             PipelineEvent::Failed { path, error, kind } if is_current(&path, &self.current) => {
                 diag::log(&format!("{}: {error}", path.display()));
@@ -1165,6 +1190,7 @@ impl App {
                 self.display = None;
                 self.current.as_mut().expect("checked").preview = None;
                 self.invalidate();
+                self.refresh_metadata();
             }
             // while a key is held, an image flipped past is shown as soon as it is decoded, so
             // the screen moves with the key instead of freezing until release
@@ -1270,6 +1296,8 @@ impl App {
                     r.menu_bar = on;
                 }
             }
+            Command::ViewToggleHud => self.toggle_hud(),
+            Command::ViewToggleMetadata => self.toggle_metadata(),
             Command::AnimPlayPause | Command::AnimNextFrame | Command::AnimPrevFrame => self.control_animation(cmd),
             Command::Escape => {
                 if self.selection.take().is_some() {

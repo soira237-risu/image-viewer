@@ -1,0 +1,412 @@
+//! The metadata reader on real files made at test time: NovelAI PNGs (text chunks, NAIS3's
+//! parameters, stealth alpha LSB in PNG and lossless WebP), WebP with EXIF / XMP, WebUI
+//! `parameters`, a JPEG with EXIF and an ICC profile, an Ultra HDR JPEG, and damaged metadata.
+
+use iv_codec::ai_meta::{AiMeta, MetaSource, embed_stealth};
+use iv_codec::inflate::crc32;
+use iv_codec::metadata::{ExifField, HdrKind, TextOrigin};
+use iv_codec::{Metadata, default_registry};
+use iv_core::{CancelToken, FormatId, ImageBuf, PixelFormat, Source};
+use png::text_metadata::ITXtChunk;
+
+#[path = "support/gain_map.rs"]
+mod gain_map;
+
+const W: u32 = 256;
+const H: u32 = 160;
+
+/// Mid-grey RGBA pixels with alpha 255 (NovelAI's are opaque, the stealth bits in alpha).
+fn pixels() -> Vec<u8> {
+    (0..W * H).flat_map(|i| [(i % 251) as u8, 128, (i % 7 * 30) as u8, 255]).collect()
+}
+
+/// An RGBA PNG of `rgba` with these tEXt chunks, then a zTXt and a compressed iTXt (each made
+/// by the `png` crate's own zlib), before the image data.
+fn png_with(rgba: &[u8], text: &[(&str, &str)], ztxt: &[(&str, &str)], itxt: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, W, H);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    for (k, v) in ztxt {
+        enc.add_ztxt_chunk(k.to_string(), v.to_string()).unwrap();
+    }
+    let mut w = enc.write_header().unwrap();
+    for (k, v) in text {
+        // NovelAI writes UTF-8 into tEXt
+        let data = [k.as_bytes(), b"\0", v.as_bytes()].concat();
+        w.write_chunk(png::chunk::ChunkType(*b"tEXt"), &data).unwrap();
+    }
+    for (k, v) in itxt {
+        let mut chunk = ITXtChunk::new(k.to_string(), v.to_string());
+        chunk.compressed = true;
+        chunk.compress_text().unwrap();
+        w.write_text_chunk(&chunk).unwrap();
+    }
+    w.write_image_data(rgba).unwrap();
+    w.finish().unwrap();
+    out
+}
+
+fn meta(name: &str, bytes: Vec<u8>, pixels: Option<&ImageBuf>) -> Metadata {
+    default_registry().metadata(&Source::from_bytes(name, bytes), pixels).unwrap()
+}
+
+fn novelai(m: &Metadata) -> &iv_codec::ai_meta::NovelAiMeta {
+    match &m.ai {
+        Some(AiMeta::NovelAi(n)) => n,
+        other => panic!("expected NovelAI metadata, got {other:?}"),
+    }
+}
+
+/// A NovelAI V4.5 generation: two characters with positions, two vibes, Variety+.
+const COMMENT: &str = r#"{"prompt": "2girls, {masterpiece}, 한국어 prompt", "steps": 28, "height": 1216, "width": 832,
+ "scale": 5.5, "uncond_scale": 0.0, "cfg_rescale": 0.2, "seed": 3141592653, "n_samples": 1,
+ "noise_schedule": "karras", "sampler": "k_euler_ancestral", "sm": false, "sm_dyn": false,
+ "skip_cfg_above_sigma": 58.0, "straight_alpha": false,
+ "reference_information_extracted_multiple": [1.0, 0.5], "reference_strength_multiple": [0.6, 0.35],
+ "uc": "lowres, bad anatomy", "request_type": "PromptGenerateRequest", "signed_hash": "abc=",
+ "v4_prompt": {"caption": {"base_caption": "2girls, {masterpiece}",
+   "char_captions": [{"char_caption": "girl, red hair", "centers": [{"x": 0.3, "y": 0.5}]},
+                     {"char_caption": "girl, blue hair", "centers": [{"x": 0.7, "y": 0.5}]}]},
+   "use_coords": true, "use_order": true},
+ "v4_negative_prompt": {"caption": {"base_caption": "lowres, bad anatomy",
+   "char_captions": [{"char_caption": "extra arms", "centers": [{"x": 0.3, "y": 0.5}]},
+                     {"char_caption": "", "centers": [{"x": 0.7, "y": 0.5}]}]}, "legacy_uc": false}}"#;
+
+/// NAIS3's own parameters, as it embeds them (base64 of JSON).
+fn nais3_params() -> String {
+    let json = r#"{"promptParts":{"base":"2girls, {masterpiece}","additional":"__outfits__","detail":"sunset, rim light"},"qualityToggle":true,"ucPreset":0}"#;
+    base64(json.as_bytes())
+}
+
+fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    b.chunks(3)
+        .flat_map(|c| {
+            let n =
+                u32::from(c[0]) << 16 | u32::from(*c.get(1).unwrap_or(&0)) << 8 | u32::from(*c.get(2).unwrap_or(&0));
+            (0..4).map(move |i| if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' })
+        })
+        .collect()
+}
+
+#[test]
+fn a_novelai_v45_png_is_read_from_its_text_chunks() {
+    let png = png_with(
+        &pixels(),
+        &[
+            ("Title", "NovelAI generated image"),
+            ("Description", "2girls, {masterpiece}, 한국어 prompt"),
+            ("Software", "NovelAI"),
+            ("Source", "NovelAI Diffusion V4.5 4BDE2A90"),
+            ("Generation time", "4.2"),
+            ("Comment", COMMENT),
+            ("nais3-params", &nais3_params()),
+        ],
+        &[("Author", "tester")],
+        &[("Notes", "zlib-compressed iTXt, 한글")],
+    );
+    let m = meta("nai.png", png, None);
+    assert_eq!(m.info.format, FormatId::Png);
+    let n = novelai(&m);
+    assert_eq!(n.source_kind, MetaSource::PngChunks);
+    assert_eq!(n.prompt, "2girls, {masterpiece}, 한국어 prompt");
+    assert_eq!(n.negative_prompt, "lowres, bad anatomy");
+    assert_eq!(n.model.as_deref(), Some("NovelAI Diffusion V4.5 4BDE2A90"));
+    assert_eq!(n.software.as_deref(), Some("NovelAI"));
+    assert_eq!(n.seed, Some(3_141_592_653));
+    assert_eq!(n.steps, Some(28));
+    assert_eq!(n.cfg_scale, Some(5.5));
+    assert_eq!(n.cfg_rescale, Some(0.2));
+    assert_eq!(n.sampler.as_deref(), Some("k_euler_ancestral"));
+    assert_eq!(n.noise_schedule.as_deref(), Some("karras"));
+    assert_eq!((n.width, n.height), (Some(832), Some(1216)));
+    assert!(n.variety, "skip_cfg_above_sigma is set");
+    assert_eq!((n.smea, n.smea_dyn), (Some(false), Some(false)));
+    assert!(n.use_coords);
+    assert_eq!(n.transparent_bg, Some(false));
+    // characters pair the positive and negative captions, with their positions
+    assert_eq!(n.character_prompts.len(), 2);
+    assert_eq!(n.character_prompts[0].prompt, "girl, red hair");
+    assert_eq!(n.character_prompts[0].negative_prompt, "extra arms");
+    assert_eq!(n.character_prompts[0].center, Some((0.3, 0.5)));
+    assert_eq!(n.character_prompts[1].prompt, "girl, blue hair");
+    assert_eq!(n.character_prompts[1].center, Some((0.7, 0.5)));
+    // vibes
+    assert_eq!(n.vibes.len(), 2);
+    assert_eq!((n.vibes[0].strength, n.vibes[0].info_extracted), (Some(0.6), Some(1.0)));
+    assert_eq!((n.vibes[1].strength, n.vibes[1].info_extracted), (Some(0.35), Some(0.5)));
+    // NAIS3's prompt parts and the settings only it records
+    let parts = n.prompt_parts.as_ref().expect("prompt parts");
+    assert_eq!(parts.base, "2girls, {masterpiece}");
+    assert_eq!(parts.additional, "__outfits__");
+    assert_eq!(parts.detail, "sunset, rim light");
+    assert_eq!(n.quality_toggle, Some(true));
+    assert_eq!(n.uc_preset, Some(0));
+    assert!(n.raw_json.as_deref().unwrap().contains("\n  \"seed\": 3141592653,"));
+    // the compressed chunks were inflated, and every chunk is kept for the raw view
+    let text = |k: &str| m.text.iter().find(|e| e.key == k).map(|e| (e.value.as_str(), e.origin));
+    assert_eq!(text("Author"), Some(("tester", TextOrigin::PngZtxt)));
+    assert_eq!(text("Notes"), Some(("zlib-compressed iTXt, 한글", TextOrigin::PngItxt)));
+    assert_eq!(text("Title"), Some(("NovelAI generated image", TextOrigin::PngText)));
+    assert_eq!(m.hdr, None);
+}
+
+/// gzip of `data` with real Huffman coding: the `png` crate's zlib stream from a zTXt chunk,
+/// rewrapped.
+fn gzip(data: &str) -> Vec<u8> {
+    let png = png_with(&pixels(), &[], &[("k", data)], &[]);
+    let at = png.windows(4).position(|w| w == b"zTXt").unwrap();
+    let len = u32::from_be_bytes(png[at - 4..at].try_into().unwrap()) as usize;
+    let zlib = &png[at + 4 + 3..at + 4 + len];
+    let deflate = &zlib[2..zlib.len() - 4];
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    out.extend_from_slice(deflate);
+    out.extend_from_slice(&crc32(data.as_bytes()).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+/// NovelAI's stealth payload: its chunks as one JSON object, the comment as a string in it.
+fn stealth_json() -> String {
+    let comment = COMMENT.replace('\n', " ");
+    let quoted: String = comment.chars().flat_map(|c| if c == '"' { vec!['\\', '"'] } else { vec![c] }).collect();
+    format!(
+        r#"{{"Title": "NovelAI generated image", "Description": "2girls", "Software": "NovelAI", "Source": "NovelAI Diffusion V4.5 4BDE2A90", "Comment": "{quoted}"}}"#
+    )
+}
+
+fn rgba(data: Vec<u8>) -> ImageBuf {
+    ImageBuf::new(W, H, PixelFormat::Rgba8, data).unwrap()
+}
+
+#[test]
+fn stealth_alpha_metadata_in_a_png_and_a_lossless_webp() {
+    // ASCII only: the gzip helper goes through a Latin-1 zTXt chunk
+    let json = stealth_json().replace("한국어 ", "");
+    for (magic, payload) in [("stealth_pngcomp", gzip(&json)), ("stealth_pnginfo", json.as_bytes().to_vec())] {
+        let marked = embed_stealth(&rgba(pixels()), magic, &payload, false).unwrap();
+        let check = |m: &Metadata, what: &str| {
+            let n = novelai(m);
+            assert_eq!(n.source_kind, MetaSource::StealthAlpha, "{what}");
+            assert_eq!(n.prompt, "2girls, {masterpiece}, prompt", "{what}");
+            assert_eq!(n.seed, Some(3_141_592_653), "{what}");
+            assert_eq!(n.character_prompts.len(), 2, "{what}");
+            assert_eq!(n.model.as_deref(), Some("NovelAI Diffusion V4.5 4BDE2A90"), "{what}");
+            let raw = m.text.iter().find(|e| e.origin == TextOrigin::Stealth).expect("payload kept");
+            assert_eq!(raw.key, magic);
+            assert_eq!(raw.value, json);
+        };
+        // a PNG without text chunks: decoded on demand, or read from pixels handed in
+        let png = png_with(marked.data(), &[], &[], &[]);
+        check(&meta("stealth.png", png.clone(), None), &format!("{magic} PNG, decoded here"));
+        check(&meta("stealth.png", png, Some(&marked)), &format!("{magic} PNG, pixels handed in"));
+        // a lossless WebP keeps the alpha bits
+        let webp = webp::Encoder::from_rgba(marked.data(), W, H).encode_lossless().to_vec();
+        let decoded =
+            default_registry().decode_unmanaged(&Source::from_bytes("s.webp", webp.clone()), &CancelToken::never());
+        assert_eq!(decoded.unwrap().image.data(), marked.data(), "lossless");
+        check(&meta("stealth.webp", webp, None), &format!("{magic} lossless WebP"));
+    }
+}
+
+#[test]
+fn damaged_stealth_and_broken_json_fall_back_without_failing() {
+    // a cut-off gzip payload
+    let json = stealth_json().replace("한국어 ", "");
+    let cut = gzip(&json)[..60].to_vec();
+    let marked = embed_stealth(&rgba(pixels()), "stealth_pngcomp", &cut, false).unwrap();
+    let m = meta("cut.png", png_with(marked.data(), &[], &[], &[]), None);
+    assert!(m.ai.is_none());
+    assert!(m.text.is_empty());
+    // a stealth payload that is not JSON (nor WebUI parameters)
+    let marked = embed_stealth(&rgba(pixels()), "stealth_pnginfo", b"{\"prompt\": broken", false).unwrap();
+    let m = meta("junk.png", png_with(marked.data(), &[], &[], &[]), Some(&marked));
+    assert!(m.ai.is_none());
+    assert_eq!(m.text.len(), 1, "the payload is still shown raw");
+    // a Comment chunk that is not JSON: the chunks are still listed
+    let png = png_with(&pixels(), &[("Software", "NovelAI"), ("Comment", "{\"prompt\": \"a\", ")], &[], &[]);
+    let m = meta("broken.png", png, None);
+    assert!(m.ai.is_none());
+    assert_eq!(m.text.len(), 2);
+    // a PNG with no metadata at all
+    let m = meta("plain.png", png_with(&pixels(), &[], &[], &[]), None);
+    assert!(m.ai.is_none() && m.text.is_empty() && m.exif.is_empty() && m.xmp.is_none());
+}
+
+/// A little-endian TIFF block: IFD0 with ImageDescription and Software, and an EXIF IFD with
+/// UserComment (`UNICODE` and UTF-16, as A1111 and NAIS write it).
+fn exif_block(description: &str, user_comment: &str) -> Vec<u8> {
+    let desc = [description.as_bytes(), b"\0"].concat();
+    let software = b"NovelAI\0".to_vec();
+    let mut comment = b"UNICODE\0".to_vec();
+    comment.extend(user_comment.encode_utf16().flat_map(u16::to_be_bytes));
+    // layout: header 8, IFD0 (3 entries) at 8, EXIF IFD (1 entry) after it, then the values
+    let ifd0_len = 2 + 3 * 12 + 4;
+    let exif_at = 8 + ifd0_len;
+    let exif_len = 2 + 12 + 4;
+    let desc_at = exif_at + exif_len;
+    let software_at = desc_at + desc.len();
+    let comment_at = software_at + software.len();
+    let mut t = b"II*\0".to_vec();
+    t.extend_from_slice(&8u32.to_le_bytes());
+    let entry = |t: &mut Vec<u8>, tag: u16, kind: u16, count: usize, value: u32| {
+        t.extend_from_slice(&tag.to_le_bytes());
+        t.extend_from_slice(&kind.to_le_bytes());
+        t.extend_from_slice(&(count as u32).to_le_bytes());
+        t.extend_from_slice(&value.to_le_bytes());
+    };
+    t.extend_from_slice(&3u16.to_le_bytes());
+    entry(&mut t, 0x010E, 2, desc.len(), desc_at as u32);
+    entry(&mut t, 0x0131, 2, software.len(), software_at as u32);
+    entry(&mut t, 0x8769, 4, 1, exif_at as u32);
+    t.extend_from_slice(&0u32.to_le_bytes());
+    t.extend_from_slice(&1u16.to_le_bytes());
+    entry(&mut t, 0x9286, 7, comment.len(), comment_at as u32);
+    t.extend_from_slice(&0u32.to_le_bytes());
+    t.extend_from_slice(&desc);
+    t.extend_from_slice(&software);
+    t.extend_from_slice(&comment);
+    t
+}
+
+fn riff_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut c = tag.to_vec();
+    c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    c.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        c.push(0);
+    }
+    c
+}
+
+/// A lossy WebP of the test pixels rewritten into the extended container with `extra` chunks.
+fn webp_with(extra: &[Vec<u8>], flags: u8) -> Vec<u8> {
+    let simple = webp::Encoder::from_rgba(&pixels(), W, H).encode(80.0).to_vec();
+    // the image chunks, without a VP8X the encoder may have written
+    let mut image = Vec::new();
+    let mut flags = flags;
+    let mut pos = 12;
+    while pos + 8 <= simple.len() {
+        let len = u32::from_le_bytes(simple[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let end = pos + 8 + len + (len & 1);
+        match &simple[pos..pos + 4] {
+            b"VP8X" => {}
+            tag => {
+                if tag == b"ALPH" {
+                    flags |= 0x10;
+                }
+                image.extend_from_slice(&simple[pos..end.min(simple.len())]);
+            }
+        }
+        pos = end;
+    }
+    let le24 = |v: u32| [v as u8, (v >> 8) as u8, (v >> 16) as u8];
+    let mut vp8x = vec![flags, 0, 0, 0];
+    vp8x.extend_from_slice(&le24(W - 1));
+    vp8x.extend_from_slice(&le24(H - 1));
+    let mut body = b"WEBP".to_vec();
+    body.extend(riff_chunk(b"VP8X", &vp8x));
+    body.extend_from_slice(&image);
+    for c in extra {
+        body.extend_from_slice(c);
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+#[test]
+fn novelai_json_in_a_webps_exif_and_xmp() {
+    let wrapped = stealth_json();
+    let exif = exif_block("2girls", &wrapped);
+    let m = meta("nai.webp", webp_with(&[riff_chunk(b"EXIF", &exif)], 0x08), None);
+    let n = novelai(&m);
+    assert_eq!(n.source_kind, MetaSource::WebpExifXmp);
+    assert_eq!(n.prompt, "2girls, {masterpiece}, 한국어 prompt");
+    assert_eq!(n.seed, Some(3_141_592_653));
+    assert_eq!(n.software.as_deref(), Some("NovelAI"));
+    assert!(m.exif.iter().any(|(f, v)| *f == ExifField::Software && v == "NovelAI"));
+    assert!(m.text.iter().any(|e| e.key == "UserComment" && e.origin == TextOrigin::Exif));
+    // in XMP instead, XML-escaped
+    let escaped = COMMENT.replace('&', "&amp;").replace('"', "&quot;");
+    let xmp = format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:Description nai:Comment="{escaped}"/></x:xmpmeta>"#);
+    let m = meta("nai-xmp.webp", webp_with(&[riff_chunk(b"XMP ", xmp.as_bytes())], 0x04), None);
+    assert!(m.xmp.as_deref().unwrap().starts_with("<x:xmpmeta"));
+    let n = novelai(&m);
+    assert_eq!(n.source_kind, MetaSource::WebpExifXmp);
+    assert_eq!(n.character_prompts.len(), 2);
+    assert_eq!(n.negative_prompt, "lowres, bad anatomy");
+}
+
+#[test]
+fn webui_parameters_in_a_png_and_a_jpegs_user_comment() {
+    let params = "masterpiece, 1girl\nNegative prompt: lowres\nSteps: 30, Sampler: DPM++ 2M Karras, CFG scale: 6.5, \
+                  Seed: 987654321, Size: 512x768, Model: anything-v5";
+    let m = meta("a1111.png", png_with(&pixels(), &[("parameters", params)], &[], &[]), None);
+    let Some(AiMeta::WebUi(w)) = &m.ai else { panic!("{:?}", m.ai) };
+    assert_eq!(w.source_kind, MetaSource::PngChunks);
+    assert_eq!(w.prompt, "masterpiece, 1girl");
+    assert_eq!(w.negative_prompt, "lowres");
+    assert_eq!(w.param("Steps"), Some("30"));
+    assert_eq!(w.param("Sampler"), Some("DPM++ 2M Karras"));
+    assert_eq!(w.param("CFG scale"), Some("6.5"));
+    assert_eq!(w.seed(), Some(987_654_321));
+    assert_eq!(m.ai.as_ref().unwrap().seed(), Some(987_654_321));
+    // the WebUI saves JPEGs with the same text in EXIF UserComment
+    let rgb: Vec<u8> = pixels().chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let jpeg = gain_map::jpeg(&rgb, W, H, false);
+    let exif = [b"Exif\0\0".as_slice(), &exif_block("", params)].concat();
+    let jpeg = gain_map::with_segments(&jpeg, &[gain_map::segment(0xe1, &exif)]);
+    let m = meta("a1111.jpg", jpeg, None);
+    let Some(AiMeta::WebUi(w)) = &m.ai else { panic!("{:?}", m.ai) };
+    assert_eq!(w.source_kind, MetaSource::WebpExifXmp);
+    assert_eq!(w.prompt, "masterpiece, 1girl");
+}
+
+#[test]
+fn a_photos_exif_icc_comment_and_an_ultra_hdr_jpeg() {
+    let rgb: Vec<u8> = pixels().chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let jpeg = gain_map::jpeg(&rgb, W, H, false);
+    let icc = moxcms::ColorProfile::new_srgb().encode().unwrap();
+    let icc_segment = [b"ICC_PROFILE\0\x01\x01".as_slice(), &icc].concat();
+    let exif = [b"Exif\0\0".as_slice(), &exif_block("a lake at dawn", "")].concat();
+    let file = gain_map::with_segments(
+        &jpeg,
+        &[
+            gain_map::segment(0xe1, &exif),
+            gain_map::segment(0xe2, &icc_segment),
+            gain_map::segment(0xfe, b"shot on film"),
+        ],
+    );
+    let m = meta("photo.jpg", file.clone(), None);
+    assert_eq!(m.info.format, FormatId::Jpeg);
+    assert_eq!(m.file_size, Some(file.len() as u64));
+    assert!(m.ai.is_none());
+    assert!(m.exif.iter().any(|(f, v)| *f == ExifField::Software && v == "NovelAI"));
+    assert!(m.icc_description.as_deref().is_some_and(|d| !d.is_empty()), "{:?}", m.icc_description);
+    assert!(
+        m.text.iter().any(|e| e.key == "Comment" && e.value == "shot on film" && e.origin == TextOrigin::JpegComment)
+    );
+    assert!(m.text.iter().any(|e| e.key == "ImageDescription" && e.value == "a lake at dawn"));
+    assert_eq!(m.hdr, None);
+    // an Ultra HDR JPEG says so
+    let map = gain_map::jpeg(&vec![128u8; (W / 2 * H / 2) as usize], W / 2, H / 2, true);
+    let map = gain_map::with_segments(&map, &[gain_map::gain_map_xmp(0.0, 2.0, 0.0, false)]);
+    let m = meta("ultra.jpg", gain_map::ultra_hdr(&jpeg, &map, true), None);
+    assert_eq!(m.hdr, Some(HdrKind::GainMap));
+}
+
+#[test]
+fn a_pq_png_is_reported_as_hdr() {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, 2, 1);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Sixteen);
+    let mut w = enc.write_header().unwrap();
+    w.write_chunk(png::chunk::ChunkType(*b"cICP"), &[9, 16, 0, 1]).unwrap();
+    w.write_image_data(&[0u8; 12]).unwrap();
+    w.finish().unwrap();
+    assert_eq!(meta("pq.png", out, None).hdr, Some(HdrKind::Pq));
+}

@@ -1,4 +1,5 @@
-//! Auxiliary windows, settings, registration, update check, batch conversion and edit panel.
+//! Auxiliary windows, settings, registration, update check, batch conversion, image info and edit
+//! panel.
 
 use super::*;
 
@@ -454,6 +455,106 @@ impl App {
         }
     }
 
+    /// Opens the image info window on the current image, or hides it.
+    pub(super) fn toggle_metadata(&mut self) {
+        self.meta_open = !self.meta_open;
+        self.trace.mark(&format!("image info: {}", if self.meta_open { "open" } else { "closed" }));
+        match (self.meta_open, self.hwnd) {
+            (true, Some(h)) => match meta_window::show(h, self.t(), !self.no_activate) {
+                Ok(()) => {
+                    // read again: the window may still show an image from before it was hidden
+                    self.meta_for = None;
+                    self.refresh_metadata();
+                }
+                Err(e) => {
+                    self.meta_open = false;
+                    self.set_notice(e);
+                }
+            },
+            _ => meta_window::hide(),
+        }
+    }
+
+    /// Has the open image info window follow the current image: reads its metadata on a thread
+    /// of its own once its pixels are decoded (they are handed over, so stealth metadata is read
+    /// from memory instead of decoding the file again), or straight away when it cannot be
+    /// decoded. Nothing happens when the window is closed, while a key flips through images, or
+    /// when this image was already read with its pixels.
+    pub(super) fn refresh_metadata(&mut self) {
+        if !self.meta_open {
+            return;
+        }
+        let Some(cur) = &self.current else {
+            self.meta_for = None;
+            self.meta_seq += 1;
+            meta_window::set_nothing();
+            return;
+        };
+        let path = cur.path.clone();
+        let pixels = cur.full.clone();
+        let failed = self.error.is_some();
+        // the pixels are on their way: read once they are here
+        if self.quick_browsing || (pixels.is_none() && !failed) {
+            // a read of another image still running is not shown
+            if self.meta_for.as_ref().is_none_or(|(p, _)| *p != path) {
+                self.meta_seq += 1;
+                self.meta_for = None;
+                meta_window::set_loading(&path);
+            }
+            return;
+        }
+        if self.meta_for.as_ref().is_some_and(|(p, with_pixels)| *p == path && (*with_pixels || pixels.is_none())) {
+            return;
+        }
+        self.meta_seq += 1;
+        self.meta_for = Some((path.clone(), pixels.is_some()));
+        meta_window::set_loading(&path);
+        let (seq, tx, registry) = (self.meta_seq, self.tx.clone(), self.registry.clone());
+        let spawned = std::thread::Builder::new().name("metadata".into()).spawn(move || {
+            let start = Instant::now();
+            let result = iv_pipeline::archive::source_for(&path)
+                .and_then(|src| registry.metadata(&src, pixels.as_ref().map(|d| &d.image)))
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            send(&tx, AppEvent::Metadata { seq, path, result, elapsed: start.elapsed() });
+        });
+        if let Err(e) = spawned {
+            self.meta_for = None;
+            meta_window::set_failed(&cur.path, e.to_string());
+        }
+    }
+
+    /// The metadata the info window asked for (request `seq`); an older request's is dropped.
+    pub(super) fn handle_metadata(
+        &mut self,
+        seq: u64,
+        path: &Path,
+        result: Result<Box<iv_codec::Metadata>, String>,
+        elapsed: Duration,
+    ) {
+        if seq != self.meta_seq || !self.meta_open {
+            return;
+        }
+        match result {
+            Ok(m) => {
+                self.trace.mark(&format!(
+                    "image info read in {:.1} ms: {}",
+                    elapsed.as_secs_f64() * 1000.0,
+                    m.ai.as_ref().map_or("no AI metadata".to_string(), |ai| format!(
+                        "{} ({:?})",
+                        ai.generator(),
+                        ai.source_kind()
+                    ))
+                ));
+                meta_window::set_metadata(path, m);
+            }
+            Err(e) => {
+                diag::log(&format!("image info of {}: {e}", path.display()));
+                meta_window::set_failed(path, e);
+            }
+        }
+    }
+
     pub(super) fn handle_ui(&mut self, e: UiEvent) {
         match e {
             UiEvent::Panel(a) => self.apply_panel_action(a),
@@ -463,6 +564,7 @@ impl App {
                 let zoom_changed = s.zoom_on_open != self.settings.zoom_on_open;
                 let theme_changed = s.theme != self.settings.theme;
                 let sort_changed = s.sort_order() != self.settings.sort_order();
+                let hud_changed = s.floating_hud != self.settings.floating_hud;
                 self.settings = s.clamped();
                 if zoom_changed {
                     // the image on screen shows the new way at once
@@ -477,6 +579,7 @@ impl App {
                     panel::set_language(t);
                     settings_window::set_language(t);
                     batch_window::set_language(t);
+                    meta_window::set_language(t);
                     // the status line of a running conversion is worded again
                     if let Some(run) = &mut self.batch {
                         run.stale = true;
@@ -491,6 +594,10 @@ impl App {
                 if theme_changed {
                     // chosen in the settings window, or put back by its Cancel
                     self.apply_theme_setting();
+                }
+                if hud_changed {
+                    // the startup setting shows its effect at once (Tab still toggles it)
+                    self.set_hud_visible(self.settings.floating_hud);
                 }
                 self.settings_changed();
             }
@@ -510,6 +617,10 @@ impl App {
             UiEvent::HelpClosed => {
                 self.help_open = false;
                 help::hide();
+            }
+            UiEvent::MetaClosed => {
+                self.meta_open = false;
+                meta_window::hide();
             }
             UiEvent::Register(on) => {
                 let t = self.t();
@@ -600,6 +711,7 @@ impl App {
             panel::apply_theme();
             help::apply_theme();
             batch_window::apply_theme();
+            meta_window::apply_theme();
         }
         // the floating toolbar is drawn in the frame
         self.invalidate();
@@ -612,9 +724,6 @@ impl App {
             && theme::enabled()
         {
             theme::set_caption_colour(hwnd, self.settings.background);
-        }
-        if !self.settings.floating_hud {
-            self.hide_hud();
         }
         self.sync_panel();
         self.invalidate();

@@ -2,7 +2,8 @@
 //! system's message font at the window's DPI into a coverage mask that the renderer blends into
 //! the frame ([`crate::raster::draw_label`]). A counter changes on every frame of a playing
 //! animation, so [`LabelCache`] rasterises each digit and each run of other text once and joins
-//! the pieces.
+//! the pieces. Text that changes only now and then (the floating toolbar's status) is drawn
+//! whole and supersampled by [`rasterise_smooth`], for finer grey levels and its own kerning.
 
 use std::collections::HashMap;
 
@@ -78,6 +79,32 @@ fn pieces(text: &str) -> Vec<&str> {
 /// `None` when GDI cannot do it (the label is then left out).
 pub fn rasterise(text: &str, dpi: u32) -> Option<Label> {
     render(text, dpi, |_| 0).map(|p| p.ink)
+}
+
+/// `text` rasterised whole at twice the size (`dpi * 2`) and box-filtered 2×2 down to `dpi`:
+/// every output pixel is the mean of four anti-aliased samples, so edges get far more than
+/// GDI's few grey levels at 1×, and one `TextOutW` for the whole string keeps the font's own
+/// spacing (no joins between pieces). A pixel of room is left on each side for overhanging
+/// glyphs. `None` when GDI cannot rasterise it or `text` is empty.
+pub fn rasterise_smooth(text: &str, dpi: u32) -> Option<Label> {
+    let big = render(text, dpi.max(1) * 2, |_| 2)?.ink;
+    Some(downsample_2x(&big))
+}
+
+/// `big` reduced to half its size, each pixel the rounded mean of the 2×2 block it covers
+/// (an odd last row or column counts the missing samples as uncovered).
+fn downsample_2x(big: &Label) -> Label {
+    let (bw, bh) = (big.width as usize, big.height as usize);
+    let (w, h) = (bw.div_ceil(2), bh.div_ceil(2));
+    let at = |x: usize, y: usize| if x < bw && y < bh { u32::from(big.coverage[y * bw + x]) } else { 0 };
+    let mut coverage = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let sum = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
+            coverage.push(((sum + 2) / 4) as u8);
+        }
+    }
+    Label { width: w as u32, height: h as u32, coverage }
 }
 
 /// `text` as a [`Piece`] of a line: drawn with room on both sides for glyphs that reach past
@@ -178,6 +205,38 @@ mod tests {
         let large = rasterise("Frame 12 / 48", 192).expect("label at 192 DPI");
         assert!(large.height > small.height * 3 / 2 && large.width > small.width * 3 / 2);
         assert!(rasterise("", 96).is_none());
+    }
+
+    #[test]
+    fn smooth_text_is_supersampled_whole_with_many_grey_levels() {
+        for dpi in [96, 144] {
+            let text = "12 / 48  ·  4032×3024  ·  37%";
+            let smooth = rasterise_smooth(text, dpi).expect("smooth label");
+            let plain = rasterise(text, dpi).expect("plain label");
+            assert_eq!(smooth.coverage.len(), (smooth.width * smooth.height) as usize);
+            // about the size of the line drawn at 1×: the same font, at twice the size and halved
+            assert!(smooth.height.abs_diff(plain.height) <= 2, "{} vs {}", smooth.height, plain.height);
+            assert!(smooth.width.abs_diff(plain.width) <= plain.width / 10 + 4, "{} vs {}", smooth.width, plain.width);
+            // ink, blank space, and edges in many shades between
+            assert!(smooth.coverage.iter().any(|&c| c >= 250), "solid strokes at {dpi} DPI");
+            assert!(smooth.coverage.iter().filter(|&&c| c == 0).count() > smooth.coverage.len() / 3);
+            let levels = |l: &Label| {
+                let mut seen = [false; 256];
+                l.coverage.iter().filter(|&&c| c > 0 && c < 255).for_each(|&c| seen[c as usize] = true);
+                seen.iter().filter(|&&s| s).count()
+            };
+            assert!(levels(&smooth) >= 40, "{} partial levels at {dpi} DPI", levels(&smooth));
+            assert!(levels(&smooth) > levels(&plain), "{} vs {}", levels(&smooth), levels(&plain));
+        }
+        assert!(rasterise_smooth("", 96).is_none());
+    }
+
+    #[test]
+    fn downsampling_averages_each_two_by_two_block() {
+        let big = Label { width: 3, height: 3, coverage: vec![255, 0, 255, 255, 0, 0, 100, 100, 0] };
+        let small = downsample_2x(&big);
+        assert_eq!((small.width, small.height), (2, 2));
+        assert_eq!(small.coverage, [128, 64, 50, 0]);
     }
 
     #[test]

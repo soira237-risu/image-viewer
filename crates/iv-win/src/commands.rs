@@ -49,6 +49,11 @@ pub enum Command {
     ViewToggleDirection,
     /// The menu bar under the title bar (hidden until asked for).
     ViewToggleMenuBar,
+    /// The floating toolbar (status capsule and side arrows) over the image.
+    ViewToggleHud,
+    /// The image info window: AI generation data (NovelAI, WebUI, ComfyUI), EXIF, colour
+    /// profile and the raw text metadata of the current image, following it while open.
+    ViewToggleMetadata,
     /// Pause a playing animation, or play a paused one.
     AnimPlayPause,
     /// Pause the animation and show its next frame (the first after the last).
@@ -67,7 +72,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 40] = [
+    pub const ALL: [Command; 42] = [
         Command::FileOpen,
         Command::FileSave,
         Command::FileSaveAs,
@@ -100,6 +105,8 @@ impl Command {
         Command::ViewToggleSpread,
         Command::ViewToggleDirection,
         Command::ViewToggleMenuBar,
+        Command::ViewToggleHud,
+        Command::ViewToggleMetadata,
         Command::AnimPlayPause,
         Command::AnimNextFrame,
         Command::AnimPrevFrame,
@@ -144,6 +151,8 @@ impl Command {
             Command::ViewToggleSpread => "view.toggle_spread",
             Command::ViewToggleDirection => "view.toggle_direction",
             Command::ViewToggleMenuBar => "view.toggle_menu_bar",
+            Command::ViewToggleHud => "view.toggle_hud",
+            Command::ViewToggleMetadata => "view.toggle_metadata",
             Command::AnimPlayPause => "anim.play_pause",
             Command::AnimNextFrame => "anim.next_frame",
             Command::AnimPrevFrame => "anim.prev_frame",
@@ -219,6 +228,8 @@ mod tests {
             Command::EditCrop,
             Command::AnimPlayPause,
             Command::ViewToggleMenuBar,
+            Command::ViewToggleHud,
+            Command::ViewToggleMetadata,
         ] {
             assert!(!c.repeats(), "{c:?}");
         }

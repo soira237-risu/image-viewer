@@ -85,6 +85,14 @@ impl Header {
     }
 }
 
+/// The code points of an AVIF whose pixels are HDR light (PQ or HLG), for the metadata window.
+pub(crate) fn hdr_cicp(bytes: &[u8]) -> Option<Cicp> {
+    match header(bytes).ok()?.colour() {
+        Colour::Hdr(c) => Some(c),
+        Colour::Sdr(_) => None,
+    }
+}
+
 /// Probe and decode both read the file through here, so they agree on size, orientation and
 /// profile.
 fn header(bytes: &[u8]) -> Result<Header> {

@@ -148,8 +148,7 @@ impl App {
 
     /// Whether the floating Acrylic HUD should be drawn over the current image.
     pub(super) fn hud_active(&self) -> bool {
-        self.settings.floating_hud
-            && self.hud_visible
+        self.hud_visible
             && self.display.is_some()
             && !self.quick_browsing
             && self.drag_from.is_none()
@@ -174,32 +173,33 @@ impl App {
         }
     }
 
-    pub(super) fn show_hud(&mut self) {
-        if !self.settings.floating_hud || self.display.is_none() {
-            return;
-        }
-        if !self.hud_visible {
-            self.hud_visible = true;
-            self.invalidate();
-        }
-        if let Some(h) = self.hwnd {
-            unsafe {
-                SetTimer(Some(h), HUD_HIDE_TIMER, HUD_HIDE_MS, None);
-            }
-        }
+    /// Shows or hides the floating HUD (Tab, the View menu).
+    pub(super) fn toggle_hud(&mut self) {
+        self.set_hud_visible(!self.hud_visible);
     }
 
-    pub(super) fn hide_hud(&mut self) {
-        if let Some(h) = self.hwnd {
-            unsafe {
-                let _ = KillTimer(Some(h), HUD_HIDE_TIMER);
-            }
+    /// Turns the floating HUD on or off; off also forgets any hover or press on it.
+    pub(super) fn set_hud_visible(&mut self, on: bool) {
+        if on == self.hud_visible {
+            return;
         }
-        if self.hud_visible || self.hud_hover.is_some() || self.hud_pressed.is_some() {
-            self.hud_visible = false;
+        self.hud_visible = on;
+        if !on {
+            if self.hud_pressed.take().is_some() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
             self.hud_hover = None;
-            self.hud_pressed = None;
             self.hud_layout = HudLayout::default();
+        }
+        self.trace.mark(&format!("floating toolbar {}", if on { "shown" } else { "hidden" }));
+        self.invalidate();
+    }
+
+    /// Clears the hover highlight of a HUD button (the pointer left it or the window).
+    fn clear_hud_hover(&mut self) {
+        if self.hud_hover.take().is_some() {
             self.invalidate();
         }
     }
@@ -214,6 +214,7 @@ impl App {
                 self.run_command(if fitted { Command::ViewActualSize } else { Command::ViewFit }, false);
             }
             HudAction::ToggleEditPanel => self.run_command(Command::ViewToggleEditPanel, false),
+            HudAction::ToggleMetadata => self.run_command(Command::ViewToggleMetadata, false),
             HudAction::Settings => self.run_command(Command::AppSettings, false),
         }
     }
@@ -306,7 +307,9 @@ impl App {
             if let Some(text) = self.hud_status_text()
                 && self.hud_label.as_ref().is_none_or(|(t, d, _)| *t != text || *d != dpi)
             {
-                self.hud_label = self.hud_label_pieces.label(&text, dpi).map(|l| (text, dpi, l));
+                // whole and supersampled: the text changes with the image or zoom, not per frame,
+                // so its kerning is kept and its strokes come out smooth
+                self.hud_label = super::super::label::rasterise_smooth(&text, dpi).map(|l| (text, dpi, l));
             }
             let mut input = HudInput {
                 viewport: (frame.width(), frame.height()),
@@ -388,7 +391,9 @@ impl App {
             panel_open: self.panel.open,
             settings_open: self.settings_open,
             batch_open: self.batch_open,
+            meta_open: self.meta_open,
             menu_bar: self.menu_bar_shown,
+            hud: self.hud_visible,
             has_image: self.display.is_some(),
             can_undo: self.edits.can_undo(),
             can_redo: self.edits.can_redo(),
@@ -495,11 +500,15 @@ impl App {
                     self.select_from =
                         self.display.as_ref().filter(|_| self.current_shown()).map(|d| d.view.screen_to_image(p));
                     self.selection = None;
-                    self.hide_hud();
+                    self.hud_hover = None;
                     self.invalidate();
                 } else {
                     self.drag_from = Some(p);
-                    self.hide_hud();
+                    // `hud_active` hides the HUD while dragging; it comes back on release
+                    if self.hud_visible {
+                        self.hud_hover = None;
+                        self.invalidate();
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -532,11 +541,11 @@ impl App {
                     self.with_view(|v| v.pan_by(p.0 - from.0, p.1 - from.1));
                 }
                 self.cursor = p;
-                if self.drag_from.is_none() && self.select_from.is_none() && self.settings.floating_hud {
+                if self.hud_active() {
                     if !self.mouse_tracked {
                         // Only arm TME_LEAVE when the physical pointer is actually inside the
                         // client rect; otherwise Windows posts WM_MOUSELEAVE immediately (e.g.
-                        // for touch or synthesized WM_MOUSEMOVE) and hides the HUD before paint.
+                        // for touch or synthesized WM_MOUSEMOVE) and clears the hover before paint.
                         let mut cur = POINT::default();
                         let mut rc = RECT::default();
                         let inside = unsafe {
@@ -559,7 +568,6 @@ impl App {
                             }
                         }
                     }
-                    self.show_hud();
                     let hover = self.hud_layout.hit_test(p.0, p.1);
                     if hover != self.hud_hover {
                         self.hud_hover = hover;
@@ -570,8 +578,9 @@ impl App {
             }
             WM_MOUSELEAVE => {
                 self.mouse_tracked = false;
+                // the HUD stays up (Tab hides it); only the hover highlight goes
                 if self.hud_pressed.is_none() {
-                    self.hide_hud();
+                    self.clear_hud_hover();
                 }
                 Some(LRESULT(0))
             }
@@ -587,14 +596,22 @@ impl App {
                     }
                     return Some(LRESULT(0));
                 }
+                let hud_back = self.hud_visible && (self.drag_from.is_some() || self.select_from.is_some());
                 self.drag_from = None;
                 self.select_from = None;
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+                if hud_back {
+                    // the HUD hidden while dragging or selecting comes back
+                    self.invalidate();
+                }
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
+                if self.hud_visible && (self.drag_from.is_some() || self.select_from.is_some()) {
+                    self.invalidate();
+                }
                 self.drag_from = None;
                 self.select_from = None;
                 if self.hud_pressed.take().is_some() {
@@ -678,16 +695,6 @@ impl App {
             }
             WM_TIMER if wp.0 == NOTICE_TIMER => {
                 self.clear_notice();
-                Some(LRESULT(0))
-            }
-            WM_TIMER if wp.0 == HUD_HIDE_TIMER => {
-                if self.hud_layout.hits_any(self.cursor.0, self.cursor.1) || self.hud_pressed.is_some() {
-                    unsafe {
-                        SetTimer(Some(hwnd), HUD_HIDE_TIMER, HUD_HIDE_MS, None);
-                    }
-                } else {
-                    self.hide_hud();
-                }
                 Some(LRESULT(0))
             }
             // WM_CLOSE, WM_QUERYENDSESSION and WM_ENDSESSION are handled by the window procedure

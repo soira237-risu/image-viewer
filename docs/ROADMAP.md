@@ -27,5 +27,5 @@
 ## 4단계: 배포 경량화 · 편의 기능 고도화 (선택)
 
 - [ ] 코덱 디코더/인코더 분리 또는 CLI 통합을 통한 설치 바이너리 용량 절감
-- [ ] 이미지 상세 정보 창(해상도·색공간·HDR 여부·EXIF 촬영 정보)
+- [x] 이미지 상세 정보 창(해상도·색공간·HDR 여부·EXIF 촬영 정보) + NovelAI/NAIS3·스텔스 LSB·WebUI·ComfyUI AI 생성 정보 (`iv-codec` `metadata`·`ai_meta`, `iv-win/src/meta.rs`·`win/meta_window.rs`, `I` / HUD `ⓘ`)
 - [ ] 실물 카메라 RAW 파일(CR2/CR3·NEF·ARW·DNG) 디코드·방향·미리 보기 검증

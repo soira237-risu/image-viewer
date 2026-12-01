@@ -2,9 +2,12 @@
 //!
 //! Zero GPU driver overhead: only the small bounding boxes of the floating capsule and side
 //! navigation arrows are blurred (two-pass separable box blur for a frosted-glass backdrop),
-//! tinted with WinUI 3 Acrylic colours (dark or light, following the theme), edged with a subtle
-//! 1 px border and top highlight and anti-aliased through signed distance fields. Any pixel
+//! tinted lightly enough with WinUI 3 Acrylic colours (dark or light, following the theme) that
+//! the image shows through, edged with a hairline border and top highlight and anti-aliased
+//! through signed distance fields. The status text is blended in linear light. Any pixel
 //! touched clears the frame's HDR layer so the HUD stays legible above HDR highlights as well.
+
+use std::sync::OnceLock;
 
 use crate::raster::{Frame, Label};
 
@@ -16,6 +19,8 @@ pub enum HudAction {
     RotateCw,
     ToggleFit,
     ToggleEditPanel,
+    /// The image info window (AI generation data, EXIF).
+    ToggleMetadata,
     Settings,
 }
 
@@ -97,18 +102,24 @@ pub struct HudInput<'a> {
     pub dark: bool,
 }
 
+/// The frame of one glass surface: its 1 px edge (colour and opacity, plus more opacity
+/// towards the top: top-lit), a white highlight just inside the top edge (a specular rim, its
+/// opacity) and how dark its drop shadow gets at its strongest (0..=255).
+#[derive(Clone, Copy)]
+struct Rim {
+    edge: ([u8; 3], f32, f32),
+    highlight: f32,
+    shadow: f32,
+}
+
 /// The colours of one Acrylic look. A tint is a colour with its opacity (0..=255) over the
 /// blurred backdrop.
 struct Style {
-    /// The side arrows at rest, hovered and pressed.
+    /// The side arrows at rest, hovered and pressed: faint until pointed at.
     arrow: [([u8; 3], u32); 3],
+    arrow_rim: Rim,
     capsule: ([u8; 3], u32),
-    /// The 1 px edge: its colour and opacity, plus more opacity towards the top (top-lit).
-    edge: ([u8; 3], f32, f32),
-    /// A white highlight just inside the top edge (the light look's specular rim), its opacity.
-    highlight: f32,
-    /// Darkening of the drop shadow at its strongest (0..=255).
-    shadow: f32,
+    capsule_rim: Rim,
     text: [u8; 3],
     icon: [u8; 3],
     icon_hot: [u8; 3],
@@ -118,15 +129,15 @@ struct Style {
     badge: [u8; 3],
 }
 
-/// WinUI 3 dark Acrylic: smoky glass, white text and icons, a faint top-lit white edge.
+/// WinUI 3 dark Acrylic: translucent smoky glass (under half opaque, the image shows through
+/// the blur), white text and icons, a faint top-lit white hairline.
 const DARK_STYLE: Style = Style {
-    arrow: [([28, 28, 32], 178), ([44, 44, 52], 198), ([54, 54, 62], 210)],
-    capsule: ([26, 26, 30], 194),
-    edge: ([255, 255, 255], 34.0, 28.0),
-    highlight: 0.0,
-    shadow: 95.0,
-    text: [236, 236, 240],
-    icon: [218, 218, 224],
+    arrow: [([20, 20, 24], 64), ([28, 28, 34], 128), ([36, 36, 44], 168)],
+    arrow_rim: Rim { edge: ([255, 255, 255], 14.0, 14.0), highlight: 0.0, shadow: 18.0 },
+    capsule: ([20, 20, 24], 118),
+    capsule_rim: Rim { edge: ([255, 255, 255], 22.0, 26.0), highlight: 0.0, shadow: 52.0 },
+    text: [246, 246, 250],
+    icon: [232, 232, 238],
     icon_hot: [255, 255, 255],
     hover_fill: ([255, 255, 255], 36),
     pressed_fill: ([42, 120, 214], 150),
@@ -134,17 +145,16 @@ const DARK_STYLE: Style = Style {
     badge: [226, 122, 24],
 };
 
-/// WinUI 3 light Acrylic: bright frosted white glass, a dark hairline edge with a white top
-/// highlight, charcoal text and icons, a gentle shadow.
+/// WinUI 3 light Acrylic: translucent frosted white glass (about half opaque), a very faint dark
+/// hairline with a soft white top highlight, charcoal text and icons, a gentle shadow.
 const LIGHT_STYLE: Style = Style {
-    arrow: [([249, 249, 249], 206), ([240, 240, 242], 218), ([228, 228, 232], 228)],
-    capsule: ([250, 250, 250], 212),
-    edge: ([0, 0, 0], 30.0, 0.0),
-    highlight: 150.0,
-    shadow: 60.0,
-    text: [26, 26, 28],
-    icon: [44, 44, 50],
-    icon_hot: [14, 14, 18],
+    arrow: [([250, 250, 253], 76), ([246, 246, 250], 128), ([236, 236, 242], 168)],
+    arrow_rim: Rim { edge: ([0, 0, 0], 14.0, 0.0), highlight: 40.0, shadow: 14.0 },
+    capsule: ([250, 250, 253], 132),
+    capsule_rim: Rim { edge: ([0, 0, 0], 22.0, 0.0), highlight: 70.0, shadow: 30.0 },
+    text: [20, 20, 24],
+    icon: [36, 36, 42],
+    icon_hot: [10, 10, 14],
     hover_fill: ([0, 0, 0], 20),
     pressed_fill: ([0, 95, 184], 56),
     separator: ([0, 0, 0], 34),
@@ -154,6 +164,11 @@ const LIGHT_STYLE: Style = Style {
 fn style(dark: bool) -> &'static Style {
     if dark { &DARK_STYLE } else { &LIGHT_STYLE }
 }
+
+/// The side arrows' size and corner radius at 96 DPI.
+const ARROW_W: i32 = 32;
+const ARROW_H: i32 = 44;
+const ARROW_RADIUS: i32 = 12;
 
 fn px(v: i32, dpi: u32) -> i32 {
     (v * dpi as i32 + 48) / 96
@@ -166,11 +181,11 @@ pub fn layout(input: &HudInput<'_>) -> HudLayout {
     let s = |v: i32| px(v, dpi);
     let mut out = HudLayout::default();
 
-    // Side navigation arrows: centred vertically when the window is wide enough
+    // Side navigation arrows: slim pills centred vertically when the window is big enough
     if input.can_navigate && vw >= s(320) && vh >= s(180) {
-        let aw = s(36);
-        let ah = s(52);
-        let margin = s(16);
+        let aw = s(ARROW_W);
+        let ah = s(ARROW_H);
+        let margin = s(14);
         let ay = (vh - ah) / 2;
         out.prev_arrow = Some(HudRect { x: margin, y: ay, w: aw, h: ah });
         out.next_arrow = Some(HudRect { x: vw - margin - aw, y: ay, w: aw, h: ah });
@@ -181,7 +196,13 @@ pub fn layout(input: &HudInput<'_>) -> HudLayout {
     let gap = s(8);
     let btn_size = s(28);
     let btn_gap = s(4);
-    let actions = [HudAction::RotateCw, HudAction::ToggleFit, HudAction::ToggleEditPanel, HudAction::Settings];
+    let actions = [
+        HudAction::RotateCw,
+        HudAction::ToggleFit,
+        HudAction::ToggleEditPanel,
+        HudAction::ToggleMetadata,
+        HudAction::Settings,
+    ];
     let buttons_w = actions.len() as i32 * btn_size + (actions.len() as i32 - 1) * btn_gap;
     let badge_w = if input.hdr_active { s(34) } else { 0 };
     let badge_h = s(18);
@@ -245,7 +266,8 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
     let dpi = input.dpi.max(96);
     let st = style(input.dark);
     let s = |v: i32| px(v, dpi);
-    let blur_r = s(6).clamp(3, 14) as usize;
+    // a wide, soft blur: the glass shows the image's colours, not its detail
+    let blur_r = s(10).clamp(5, 22) as usize;
 
     // 1. Side navigation arrows
     for (action, rect) in
@@ -255,9 +277,9 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
     {
         let hovered = input.hovered == Some(action);
         let pressed = input.pressed == Some(action);
-        let radius = s(10) as f32;
+        let radius = s(ARROW_RADIUS) as f32;
         let tint = st.arrow[if pressed { 2 } else { usize::from(hovered) }];
-        draw_acrylic_panel(frame, rect, radius, blur_r, tint, st, dpi);
+        draw_acrylic_panel(frame, rect, radius, blur_r, tint, st.arrow_rim, dpi);
         let icon_col = if hovered || pressed { st.icon_hot } else { st.icon };
         draw_chevron(frame, rect, action == HudAction::Next, icon_col, dpi);
     }
@@ -269,7 +291,7 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
     // 2. Bottom Acrylic floating capsule
     let cap = layout.capsule;
     let radius = cap.h as f32 * 0.5;
-    draw_acrylic_panel(frame, cap, radius, blur_r, st.capsule, st, dpi);
+    draw_acrylic_panel(frame, cap, radius, blur_r, st.capsule, st.capsule_rim, dpi);
 
     // 3. Status label
     if let Some(label) = input.label {
@@ -303,6 +325,7 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
             HudAction::RotateCw => draw_rotate_icon(frame, rect, icon_col, dpi),
             HudAction::ToggleFit => draw_fit_icon(frame, rect, input.is_fitted, icon_col, dpi),
             HudAction::ToggleEditPanel => draw_sliders_icon(frame, rect, icon_col, dpi),
+            HudAction::ToggleMetadata => draw_info_icon(frame, rect, icon_col, dpi),
             HudAction::Settings => draw_gear_icon(frame, rect, icon_col, dpi),
             HudAction::Prev | HudAction::Next => {}
         }
@@ -334,14 +357,14 @@ fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
 }
 
 /// Draws a frosted Acrylic panel with soft drop shadow, two-pass blurred backdrop, `tint`, and
-/// `st`'s 1 px edge and top highlight (WinUI 3 Acrylic signature).
+/// `rim`'s 1 px edge and top highlight (WinUI 3 Acrylic signature).
 fn draw_acrylic_panel(
     frame: &mut Frame,
     rect: HudRect,
     radius: f32,
     blur_r: usize,
     (tint, tint_alpha): ([u8; 3], u32),
-    st: &Style,
+    rim: Rim,
     dpi: u32,
 ) {
     let (fw, fh) = (frame.width() as i32, frame.height() as i32);
@@ -416,7 +439,7 @@ fn draw_acrylic_panel(
                 let ds = sd_rounded_box(px_f, py - shadow_dy, cx, cy, hx, hy, radius);
                 if ds < shadow_spread {
                     let t = (1.0 - (ds.max(0.0) / shadow_spread)).powi(2);
-                    let sa = (t * st.shadow) as u32;
+                    let sa = (t * rim.shadow) as u32;
                     let keep = 255 - sa;
                     r = r * keep / 255;
                     g = g * keep / 255;
@@ -434,7 +457,7 @@ fn draw_acrylic_panel(
                 let mut fb = (u32::from(bg[2]) * inv_tint + u32::from(tint[2]) * tint_alpha) / 255;
 
                 // Subtle 1 px border, stronger towards the top (WinUI 3 Acrylic edge)
-                let (edge, edge_base, edge_top) = st.edge;
+                let (edge, edge_base, edge_top) = rim.edge;
                 let mix = |c: u32, to: u8, a: u32| (c * (255 - a) + u32::from(to) * a) / 255;
                 if d > -1.45 {
                     let border_cov = (1.0 - (d + 0.5).abs()).clamp(0.0, 1.0);
@@ -444,9 +467,9 @@ fn draw_acrylic_panel(
                     fb = mix(fb, edge[2], ba);
                 }
                 // A white specular rim just inside the top edge
-                if st.highlight > 0.0 && d > -2.6 && d < -0.4 {
+                if rim.highlight > 0.0 && d > -2.6 && d < -0.4 {
                     let rim_cov = (1.0 - (d + 1.5).abs()).clamp(0.0, 1.0);
-                    let ha = ((st.highlight * top_factor * rim_cov) as u32).min(255);
+                    let ha = ((rim.highlight * top_factor * rim_cov) as u32).min(255);
                     fr = mix(fr, 255, ha);
                     fg = mix(fg, 255, ha);
                     fb = mix(fb, 255, ha);
@@ -571,9 +594,45 @@ fn draw_rounded_fill(frame: &mut Frame, rect: HudRect, radius: f32, col: [u8; 3]
     }
 }
 
+/// Linear-light lookup tables for blending text: sRGB to linear (12 bits), linear back to sRGB,
+/// and coverage curves for dark and for light ink.
+struct GammaLuts {
+    to_linear: [u16; 256],
+    to_srgb: Vec<u8>,
+    /// Dark ink on lighter glass: linear blending alone thins anti-aliased edges, so partial
+    /// coverage is lifted a little (keeps thin stems from washing out).
+    cov_dark_ink: [u8; 256],
+    /// Light ink on darker glass: linear blending alone fattens edges, so partial coverage is
+    /// eased a little.
+    cov_light_ink: [u8; 256],
+}
+
+const LINEAR_MAX: u32 = 4095;
+
+fn gamma_luts() -> &'static GammaLuts {
+    static LUTS: OnceLock<GammaLuts> = OnceLock::new();
+    LUTS.get_or_init(|| {
+        let decode = |s: f64| if s <= 0.040_45 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
+        let encode = |l: f64| if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        let to_linear = std::array::from_fn(|i| (decode(i as f64 / 255.0) * f64::from(LINEAR_MAX)).round() as u16);
+        let to_srgb =
+            (0..=LINEAR_MAX).map(|l| (encode(f64::from(l) / f64::from(LINEAR_MAX)) * 255.0).round() as u8).collect();
+        let curve = |exp: f64| -> [u8; 256] {
+            std::array::from_fn(|i| ((i as f64 / 255.0).powf(exp) * 255.0).round().clamp(0.0, 255.0) as u8)
+        };
+        GammaLuts { to_linear, to_srgb, cov_dark_ink: curve(0.72), cov_light_ink: curve(1.1) }
+    })
+}
+
+/// Blends `label`'s coverage at `pos` in `col`, in linear light (as light mixes) through
+/// [`gamma_luts`], so edges keep a steady weight in both looks.
 fn draw_label_at(frame: &mut Frame, label: &Label, pos: (i32, i32), col: [u8; 3]) {
     let (fw, fh) = (frame.width() as i32, frame.height() as i32);
     let (lw, lh) = (label.width as i32, label.height as i32);
+    let luts = gamma_luts();
+    let ink = col.map(|c| u32::from(luts.to_linear[c as usize]));
+    let dark_ink = u32::from(col[0]) * 2126 + u32::from(col[1]) * 7152 + u32::from(col[2]) * 722 < 128 * 10000;
+    let curve = if dark_ink { &luts.cov_dark_ink } else { &luts.cov_light_ink };
     let (pixels, mut hdr) = frame.buffers_mut();
     for gy in 0..lh {
         let y = pos.1 + gy;
@@ -587,9 +646,24 @@ fn draw_label_at(frame: &mut Frame, label: &Label, pos: (i32, i32), col: [u8; 3]
             if !(0..fw).contains(&x) {
                 continue;
             }
-            let a = u32::from(label.coverage[lrow + gx as usize]);
-            if a > 0 {
-                blend_pixel(pixels, &mut hdr, frow + x as usize, col, a);
+            let cov = label.coverage[lrow + gx as usize];
+            if cov == 0 {
+                continue;
+            }
+            let idx = frow + x as usize;
+            pixels[idx] = if cov == 255 {
+                (u32::from(col[0]) << 16) | (u32::from(col[1]) << 8) | u32::from(col[2])
+            } else {
+                let a = u32::from(curve[cov as usize]);
+                let p = pixels[idx];
+                let mix = |shift: u32, ink: u32| {
+                    let back = u32::from(luts.to_linear[(p >> shift & 0xff) as usize]);
+                    u32::from(luts.to_srgb[((back * (255 - a) + ink * a + 127) / 255) as usize]) << shift
+                };
+                mix(16, ink[0]) | mix(8, ink[1]) | mix(0, ink[2])
+            };
+            if let Some(h) = hdr.as_deref_mut() {
+                h[idx] = [0; 4];
             }
         }
     }
@@ -707,8 +781,9 @@ fn draw_chevron(frame: &mut Frame, rect: HudRect, right: bool, col: [u8; 3], dpi
     let cx = rect.x as f32 + rect.w as f32 * 0.5;
     let cy = rect.y as f32 + rect.h as f32 * 0.5;
     let dx = px(4, dpi) as f32;
-    let dy = px(7, dpi) as f32;
-    let hw = (px(1, dpi) as f32 * 0.9).max(0.85);
+    let dy = px(6, dpi) as f32;
+    // a refined 1.5 px stroke at 96 DPI
+    let hw = (dpi as f32 / 96.0 * 0.75).max(0.75);
     let (x_back, x_tip) = if right { (cx - dx * 0.6, cx + dx * 0.8) } else { (cx + dx * 0.6, cx - dx * 0.8) };
     draw_segment(frame, (x_back, cy - dy), (x_tip, cy), hw, col);
     draw_segment(frame, (x_tip, cy), (x_back, cy + dy), hw, col);
@@ -764,6 +839,18 @@ fn draw_sliders_icon(frame: &mut Frame, rect: HudRect, col: [u8; 3], dpi: u32) {
     }
 }
 
+/// An "i" in a circle: the ring at the gear's outer radius and stroke, a dot and a stem.
+fn draw_info_icon(frame: &mut Frame, rect: HudRect, col: [u8; 3], dpi: u32) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let r = px(7, dpi) as f32;
+    let hw = (px(1, dpi) as f32 * 0.8).max(0.75);
+    draw_ring(frame, (cx, cy), r, hw, col, None);
+    let u = r / 7.0;
+    draw_disc(frame, (cx, cy - u * 3.4), hw * 1.35, col);
+    draw_segment(frame, (cx, cy - u * 0.9), (cx, cy + u * 3.6), hw, col);
+}
+
 fn draw_gear_icon(frame: &mut Frame, rect: HudRect, col: [u8; 3], dpi: u32) {
     let cx = rect.x as f32 + rect.w as f32 * 0.5;
     let cy = rect.y as f32 + rect.h as f32 * 0.5;
@@ -807,7 +894,19 @@ mod tests {
         assert!(!lay.capsule.is_empty());
         assert!(lay.hdr_badge.is_some());
         assert!(lay.prev_arrow.is_some() && lay.next_arrow.is_some());
-        assert_eq!(lay.buttons.len(), 4);
+        assert_eq!(lay.buttons.len(), 5);
+        // the info button sits between the edit panel's and the settings'
+        let order: Vec<HudAction> = lay.buttons.iter().map(|(a, _)| *a).collect();
+        assert_eq!(
+            order,
+            [
+                HudAction::RotateCw,
+                HudAction::ToggleFit,
+                HudAction::ToggleEditPanel,
+                HudAction::ToggleMetadata,
+                HudAction::Settings
+            ]
+        );
 
         let prev = lay.prev_arrow.unwrap();
         assert_eq!(lay.hit_test(f64::from(prev.x + 5), f64::from(prev.y + 5)), Some(HudAction::Prev));
@@ -850,11 +949,13 @@ mod tests {
 
         // Outside the HUD: untouched bright colour
         assert_eq!(frame.rgb(4, 4), [255, 136, 68]);
-        // Inside the Acrylic capsule: darkened & tinted, not solid black, and HDR layer cleared
-        let cx = (lay.capsule.x + lay.capsule.w / 2) as u32;
+        // Inside the Acrylic capsule (its glass, between label and separator): darkened & tinted
+        // yet translucent (the orange still shows through), and HDR layer cleared
+        let cx = (lay.sep_x - 3) as u32;
         let cy = (lay.capsule.y + lay.capsule.h / 2) as u32;
         let mid = frame.rgb(cx, cy);
-        assert!(mid[0] < 160 && mid[0] > 30, "expected frosted tinted pixel, got {mid:?}");
+        assert!(mid[0] < 200 && mid[0] > 100, "expected translucent frosted pixel, got {mid:?}");
+        assert!(mid[0] > mid[2] + 20, "the backdrop's hue shows through, got {mid:?}");
         let mut scrgb = vec![[0u16; 4]; 480];
         frame.scrgb_into(cy as usize..cy as usize + 1, &mut scrgb);
         // If HDR had NOT been cleared, alpha would still be 0x3c00 with raw 0x3c00 RGB (1.0),
@@ -891,32 +992,63 @@ mod tests {
         (frame, lay)
     }
 
+    /// The info button's "i": a ring, a dot above the centre and a stem below it, in the icon
+    /// colour of each look, with the same stroke as the gear beside it.
+    #[test]
+    fn the_info_button_draws_a_circled_i_in_both_looks() {
+        for (dark, back) in [(true, 0x0080_8080), (false, 0x0040_4040)] {
+            let (frame, lay) = drawn_over(back, dark);
+            let (_, r) = *lay.buttons.iter().find(|(a, _)| *a == HudAction::ToggleMetadata).unwrap();
+            let (cx, cy) = ((r.x + r.w / 2) as u32, (r.y + r.h / 2) as u32);
+            let glass = frame.rgb(r.x as u32 + 2, r.y as u32 + 2);
+            let ink = |x: u32, y: u32| luma(frame.rgb(x, y)).abs_diff(luma(glass)) > 40;
+            assert!(ink(cx, cy - 3), "dot (dark {dark})");
+            assert!(ink(cx, cy + 2), "stem (dark {dark})");
+            assert!(!ink(cx, cy - 6), "gap between the dot and the ring top (dark {dark})");
+            assert!(ink(cx + 7, cy) && ink(cx - 7, cy) && ink(cx, cy - 7) && ink(cx, cy + 7), "ring (dark {dark})");
+            assert!(!ink(cx + 4, cy), "the ring is hollow (dark {dark})");
+            // light ink on the dark glass, dark ink on the light glass
+            let stem = luma(frame.rgb(cx, cy + 2));
+            assert_eq!(stem > luma(glass), dark, "ink contrast (dark {dark})");
+        }
+    }
+
     fn luma(p: [u8; 3]) -> u32 {
         (u32::from(p[0]) * 2126 + u32::from(p[1]) * 7152 + u32::from(p[2]) * 722) / 10000
     }
 
-    /// Light Acrylic is bright frosted glass with dark, readable text even over a dark canvas;
-    /// dark Acrylic is smoky glass with light text even over a bright one. Both clear the HDR
-    /// layer under them and leave the rest of the frame alone.
+    /// Both looks are translucent glass: the backdrop shows through (the same glass is clearly
+    /// lighter over a bright canvas than over a dark one), yet the glass leans towards its tint
+    /// and the text stands well clear of it. Both clear the HDR layer under them and leave the
+    /// rest of the frame alone.
     #[test]
-    fn light_and_dark_acrylic_keep_text_readable() {
+    fn light_and_dark_acrylic_are_translucent_and_keep_text_readable() {
         let dark_canvas = 0x001a_1a1c;
         let bright_canvas = 0x00f0_f0f0;
+        let glass_of = |frame: &Frame, lay: &HudLayout| {
+            // the glass between the label and the separator, away from the edge
+            frame.rgb((lay.sep_x - 3) as u32, (lay.capsule.y + lay.capsule.h / 2) as u32)
+        };
+        for dark in [false, true] {
+            let (over_dark, lay) = drawn_over(dark_canvas, dark);
+            let (over_bright, _) = drawn_over(bright_canvas, dark);
+            let (a, b) = (luma(glass_of(&over_dark, &lay)), luma(glass_of(&over_bright, &lay)));
+            assert!(b > a + 80, "dark {dark}: the image shows through the glass ({a} over dark, {b} over bright)");
+            if dark {
+                assert!(a < 40 && b < 160, "smoky glass: {a}, {b}");
+            } else {
+                assert!(a > 110 && b > 230, "frosted white glass: {a}, {b}");
+            }
+        }
         for (back, dark) in [(dark_canvas, false), (bright_canvas, false), (dark_canvas, true), (bright_canvas, true)] {
             let (frame, lay) = drawn_over(back, dark);
             let at = format!("dark {dark} over {back:06x}");
             assert_eq!(frame.rgb(4, 4), [(back >> 16) as u8, (back >> 8) as u8, back as u8], "{at}: outside");
-            // the glass between the label and the separator, away from the edge
-            let glass = frame.rgb((lay.sep_x - 3) as u32, (lay.capsule.y + lay.capsule.h / 2) as u32);
-            // a pixel of the (fully covered) label
+            let glass = glass_of(&frame, &lay);
+            // a pixel of the (fully covered) label: exactly the ink
             let text = frame.rgb((lay.label_pos.0 + 20) as u32, (lay.label_pos.1 + 6) as u32);
-            if dark {
-                assert!(luma(glass) < 100, "{at}: smoky glass, got {glass:?}");
-                assert!(luma(text) > 200, "{at}: light text, got {text:?}");
-            } else {
-                assert!(luma(glass) > 190, "{at}: frosted white glass, got {glass:?}");
-                assert!(luma(text) < 50, "{at}: charcoal text, got {text:?}");
-            }
+            assert_eq!(text, if dark { [246, 246, 250] } else { [20, 20, 24] }, "{at}");
+            assert!(luma(text).abs_diff(luma(glass)) > 90, "{at}: text {text:?} on glass {glass:?}");
             let y = (lay.capsule.y + lay.capsule.h / 2) as usize;
             let mut scrgb = vec![[0u16; 4]; 480];
             frame.scrgb_into(y..y + 1, &mut scrgb);
@@ -928,5 +1060,91 @@ mod tests {
         let rim = frame.rgb(lay.capsule.x as u32, cy);
         let glass = frame.rgb((lay.sep_x - 3) as u32, cy);
         assert!(luma(rim) < luma(glass), "rim {rim:?} vs glass {glass:?}");
+    }
+
+    /// The side arrows are slim pills (32 × 44 at 96 DPI, scaled with the DPI) inset from the
+    /// edges, and so faint at rest that most of the image shows through; hovering and pressing
+    /// make them more solid.
+    #[test]
+    fn side_arrows_are_slim_faint_and_brighten_when_pointed_at() {
+        for dpi in [96, 144, 192] {
+            let input = HudInput {
+                viewport: (1200, 800),
+                dpi,
+                label: None,
+                hdr_active: false,
+                can_navigate: true,
+                is_fitted: true,
+                hovered: None,
+                pressed: None,
+                dark: true,
+            };
+            let lay = layout(&input);
+            let (prev, next) = (lay.prev_arrow.unwrap(), lay.next_arrow.unwrap());
+            assert_eq!((prev.w, prev.h), (px(32, dpi), px(44, dpi)), "at {dpi} DPI");
+            assert_eq!((next.w, next.h), (prev.w, prev.h));
+            assert!(prev.x >= px(12, dpi) && 1200 - (next.x + next.w) == prev.x, "inset evenly at {dpi} DPI");
+            assert_eq!(prev.y + prev.h / 2, 400, "centred");
+        }
+        for style in [&DARK_STYLE, &LIGHT_STYLE] {
+            let [rest, hover, pressed] = style.arrow.map(|(_, a)| a);
+            assert!(rest <= 80 && rest < hover && hover < pressed, "{rest} {hover} {pressed}");
+            assert!(style.capsule.1 < 140, "translucent capsule: {}", style.capsule.1);
+            assert!(style.arrow_rim.shadow < style.capsule_rim.shadow);
+        }
+        // at rest over a bright canvas, the arrow's middle stays close to the canvas
+        let back = 0x00f0_f0f0;
+        let mut frame = Frame::new(480, 240);
+        frame.buffers_mut().0.fill(back);
+        let mut input = HudInput {
+            viewport: (480, 240),
+            dpi: 96,
+            label: None,
+            hdr_active: false,
+            can_navigate: true,
+            is_fitted: true,
+            hovered: None,
+            pressed: None,
+            dark: true,
+        };
+        let lay = layout(&input);
+        let prev = lay.prev_arrow.unwrap();
+        // a glass pixel beside the chevron
+        let at = ((prev.x + 6) as u32, (prev.y + prev.h / 2) as u32);
+        draw(&mut frame, &lay, &input);
+        let rest = luma(frame.rgb(at.0, at.1));
+        frame.buffers_mut().0.fill(back);
+        input.hovered = Some(HudAction::Prev);
+        draw(&mut frame, &lay, &input);
+        let hovered = luma(frame.rgb(at.0, at.1));
+        assert!(rest > 170, "faint at rest: {rest}");
+        assert!(hovered + 40 < rest, "more solid when hovered: {hovered} vs {rest}");
+    }
+
+    /// Text is blended in linear light: full coverage is exactly the ink, none leaves the glass,
+    /// and half-covered light ink on dark glass comes out brighter than a plain sRGB mix (the
+    /// stems keep their weight instead of looking thin and grey).
+    #[test]
+    fn label_edges_blend_in_linear_light() {
+        let label = Label { width: 3, height: 1, coverage: vec![0, 128, 255] };
+        let mut frame = Frame::new(3, 1);
+        frame.buffers_mut().0.fill(0x0014_1418);
+        draw_label_at(&mut frame, &label, (0, 0), [246, 246, 250]);
+        assert_eq!(frame.rgb(0, 0), [20, 20, 24]);
+        assert_eq!(frame.rgb(2, 0), [246, 246, 250]);
+        let mid = frame.rgb(1, 0);
+        assert!(mid[0] > 150 && mid[0] < 246, "linear-light edge on dark glass: {mid:?}");
+        // dark ink on light glass: the edge is lifted towards the ink rather than washing out
+        let mut frame = Frame::new(3, 1);
+        frame.buffers_mut().0.fill(0x00f0_f0f2);
+        draw_label_at(&mut frame, &label, (0, 0), [20, 20, 24]);
+        assert_eq!(frame.rgb(2, 0), [20, 20, 24]);
+        let mid = frame.rgb(1, 0);
+        assert!(mid[0] < 200 && mid[0] > 20, "edge on light glass: {mid:?}");
+        // round trip through the tables keeps every sRGB value
+        let luts = gamma_luts();
+        for v in 0..=255u8 {
+            assert_eq!(luts.to_srgb[usize::from(luts.to_linear[usize::from(v)])], v);
+        }
     }
 }

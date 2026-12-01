@@ -216,6 +216,12 @@ fn find_gain_map(file: &[u8]) -> Option<(&[u8], GainMapMetadata)> {
     Some((jpeg, metadata_in(jpeg).or_else(primary)?))
 }
 
+/// Whether the JPEG `file` carries an SDR picture with an HDR gain map (Ultra HDR, ISO 21496-1):
+/// what the metadata window reports, without decoding anything.
+pub(crate) fn has_gain_map(file: &[u8]) -> bool {
+    find_gain_map(file).is_some_and(|(_, meta)| !meta.base_is_hdr)
+}
+
 /// Whether the primary JPEG's segments say a gain map follows: an ISO 21496-1 box (the primary
 /// image's holds only versions) or XMP with the `hdrgm` namespace.
 fn announces_gain_map(file: &[u8]) -> bool {

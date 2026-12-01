@@ -5,6 +5,7 @@ use iv_core::{CancelToken, Error, FormatId, ImageBuf, ImageInfo, Result, Source}
 
 use crate::color::DisplayProfile;
 use crate::decoder::{Decoded, Decoder};
+use crate::metadata::Metadata;
 use crate::sniff::{SNIFF_LEN, sniff};
 
 /// How a source's format was determined.
@@ -120,6 +121,24 @@ impl Registry {
         decoded.color_managed =
             catch("colour management", || Ok(crate::color::to_display(&mut decoded, display).is_ok()))?;
         Ok(decoded)
+    }
+
+    /// Everything known about `src` beyond its pixels: what probing finds (EXIF, ICC profile),
+    /// made readable, the container's text entries, XMP and HDR description, and what an AI
+    /// generator recorded ([`crate::ai_meta`]). For one file on demand (the metadata window, `iv
+    /// meta`): probing and decoding never read any of this.
+    ///
+    /// Stealth metadata hides in the pixels: `decoded_pixels` are the stored pixels of the first
+    /// frame when the caller has them (the viewer does), read in a few milliseconds; without them
+    /// a PNG or lossless WebP with alpha is decoded here, and only when its chunks hold no AI
+    /// metadata.
+    pub fn metadata(&self, src: &Source, decoded_pixels: Option<&ImageBuf>) -> Result<Metadata> {
+        let info = self.probe(src)?;
+        catch("metadata reader", || {
+            let container = crate::metadata::read_container(src, info.format);
+            let decode = || self.decode_unmanaged(src, &CancelToken::never()).ok().map(|d| d.image);
+            Ok(Metadata::build(info, src.len().ok(), container, decoded_pixels, decode))
+        })
     }
 
     /// The first preview any decoder for the format can produce cheaply.

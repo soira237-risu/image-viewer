@@ -25,7 +25,7 @@ zip 안에 포함된 [`install.ps1`](scripts/install.ps1)을 실행하면 관리
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1                  # 푼 zip 설치 또는 최신 버전 업그레이드
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.5.0  # 특정 버전 설치
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.5.1  # 특정 버전 설치
 powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall       # 제거
 ```
 
@@ -62,6 +62,8 @@ HEIC/HEIF와 RAW는 Windows 이미지 코덱(WIC)을 사용하므로 Microsoft S
 | `D` / `Shift+D` | 두 쪽 보기 / 읽는 방향 전환 |
 | `P` / `.` / `,` | 애니메이션 재생·일시정지 / 프레임 단위 이동 |
 | `F11` / `Ctrl+M` / `F2` / `F1` | 전체 화면 / 메뉴 표시줄 / 설정 / 단축키 도움말 |
+| `Tab` | 플로팅 도구 모음 보이기 / 숨기기 |
+| `I` | 이미지 정보 창 (NovelAI·WebUI·ComfyUI 프롬프트와 설정, 스텔스 정보, EXIF·색 프로필·HDR, 원본 메타데이터) |
 
 ## 일괄 변환
 

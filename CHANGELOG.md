@@ -6,6 +6,21 @@
 
 ## [Unreleased]
 
+## [0.5.1]
+
+NAIS3 스타일의 강력한 이미지 정보 창(`I` / 하단 바 `ⓘ` — NovelAI PNG·WebP·스텔스 알파 LSB·V4/V4.5 캐릭터 프롬프트·바이브, A1111·ComfyUI, EXIF·ICC·HDR) 추가, 그리고 메인 창 하얀 외곽 테두리 제거·하단 HUD 2× 슈퍼샘플링 글꼴·더 투명한 유리 질감과 간결한 `< >` 화살표·`Tab` 단축키 토글 전환.
+
+### 추가
+
+- 이미지 정보 창(`I`, 플로팅 도구 모음의 `ⓘ` 단추, 우클릭·보기 메뉴의 **이미지 정보**): NAIS3처럼 AI 생성 정보를 한눈에. **AI 생성 정보** 탭은 왼쪽에 설정 목록(모델·시드·스텝·CFG·CFG 리스케일·샘플러·노이즈 스케줄·해상도·Variety+·SMEA/DYN·UC 프리셋·품질 태그·캐릭터 위치·바이브·정보 출처)과 **시드 복사**·**파라미터 복사**, 오른쪽에 프롬프트·네거티브 프롬프트(UC)·V4/V4.5 캐릭터 프롬프트(위치 좌표 포함)와 각각의 **복사** 단추. **파일 · EXIF** 탭은 파일·크기·색 깊이·투명도·방향·색 프로필 이름·HDR 여부(PQ·HLG·Ultra HDR·부동소수점)와 카메라 EXIF, **원본** 탭은 텍스트 청크(JSON은 보기 좋게)·스텔스 원문·XMP를 고정폭 글꼴로 보여 주고 전체 복사. 창을 연 채 사진을 넘기면 새 사진의 정보로 바로 바뀌며, 다크/라이트 테마와 언어 변경을 그대로 따름
+- 읽는 메타데이터: NovelAI PNG 텍스트 청크(`Comment` JSON, `Description`·`Software`·`Source`), NAIS3의 `nais3-params`/`nais2-params`(고정·가변·디테일 프롬프트 파트), WebP·JPEG의 EXIF `UserComment`·`ImageDescription`·`XPComment`와 XMP에 든 NovelAI JSON, 알파 채널 최하위 비트에 숨긴 스텔스 정보(`stealth_pngcomp`·`stealth_pnginfo`, RGB판 `stealth_rgbcomp`·`stealth_rgbinfo`; PNG와 무손실 WebP), Stable Diffusion WebUI(A1111·Forge) `parameters`, ComfyUI `prompt`·`workflow` 그래프. 스텔스 정보는 이미 디코드된 픽셀에서 바로 읽어(1 ms 안팎) 파일을 다시 디코드하지 않음. 손상된 압축·JSON은 실패 없이 원문만 보여 줌. 새 외부 의존성 없이 구현(작은 DEFLATE/gzip·JSON 해석기를 `iv-codec`에 둠)
+
+### 바뀜
+
+- 메인 창 외곽의 밝은 1 px 테두리를 `DWMWA_COLOR_NONE`으로 제거해 어두운 배경에서도 깔끔한 프레임 유지
+- 플로팅 도구 모음 글꼴을 2× 슈퍼샘플링 통문자 래스터화와 선형 감마 블렌딩으로 교체해 글자 자글거림을 해소
+- 플로팅 하단 바와 `< >` 화살표를 아래 이미지가 은은히 비치는 더 투명한 프로스티드 글래스와 간결한 크기로 다듬고, 마우스 이동 자동 표시 대신 **`Tab`** 단축키(`view.toggle_hud`, 기본값 시작 시 숨김)로 켜고 끄도록 변경
+
 ## [0.5.0]
 
 실생활 HDR과 광색역 지원 완성(10/12비트 PQ·HLG AVIF, PNG `cICP`, Ultra HDR JPEG 게인맵, Windows 모니터 ICC 프로필 광색역 색 관리), 그리고 시스템/다크/라이트 테마 선택과 편집·도움말 창 Win11 네이티브 닫기 단추 및 여백 정돈.

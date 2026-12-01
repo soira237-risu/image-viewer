@@ -236,6 +236,9 @@ pub enum Backdrop {
     Acrylic,
 }
 
+/// `DWMWA_COLOR_NONE`: no window border at all (Windows 11; for `DWMWA_BORDER_COLOR`).
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
 fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: &T) {
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, attribute, (value as *const T).cast(), size_of::<T>() as u32);
@@ -252,7 +255,11 @@ pub fn style_window(hwnd: HWND, backdrop: Backdrop) {
     let p = palette();
     set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(is_dark()));
     set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND.0);
-    set_attribute(hwnd, DWMWA_BORDER_COLOR, &p.border);
+    // the main window's canvas meets the desktop without a rim (`set_caption_colour`): a frame
+    // in the palette's border colour would be a bright line around a dark canvas
+    if backdrop != Backdrop::Main {
+        set_attribute(hwnd, DWMWA_BORDER_COLOR, &p.border);
+    }
     let kind = match backdrop {
         Backdrop::Main => None,
         Backdrop::Mica => Some(DWMSBT_MAINWINDOW.0),
@@ -286,10 +293,12 @@ pub fn wants_light_text(rgb: [u8; 3]) -> bool {
 /// Tints `hwnd`'s title bar to an sRGB `[r, g, b]` colour (the main window's, to match the
 /// canvas), and makes its text and caption buttons white or black, whichever reads on it, so
 /// they stay readable on any background the user picks (Windows 11; ignored on Windows 10).
+/// The window gets no 1 px border (`DWMWA_COLOR_NONE`), so no light rim frames a dark canvas.
 pub fn set_caption_colour(hwnd: HWND, rgb: [u8; 3]) {
     let c: u32 = u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16);
     set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(wants_light_text(rgb)));
     set_attribute(hwnd, DWMWA_CAPTION_COLOR, &c);
+    set_attribute(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
 }
 
 /// Whether a `WM_SETTINGCHANGE`'s `lp` says Windows' colours changed ("ImmersiveColorSet",
