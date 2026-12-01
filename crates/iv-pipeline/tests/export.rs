@@ -821,3 +821,42 @@ fn an_avif_profile_is_kept_where_the_format_can_hold_it_and_applied_where_not() 
     let got = quarters(&decode_stored(&bare).image.to_rgba8(), (48, 32));
     assert!(near(got, quarters(&raw_shown, (48, 32)), 4), "{got:?} vs stored {:?}", quarters(&raw_shown, (48, 32)));
 }
+
+#[test]
+fn pixel_ops_cutout_trim_and_brush_export_with_alpha() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = vec![255u8; 32 * 32 * 4];
+    for y in 8..24 {
+        for x in 8..24 {
+            let o = (y * 32 + x) * 4;
+            data[o..o + 4].copy_from_slice(&[210, 30, 120, 255]);
+        }
+    }
+    let src_buf = iv_core::ImageBuf::new(32, 32, iv_core::PixelFormat::Rgba8, data).unwrap();
+    let enc = Encoders::default();
+    let png_enc = enc.for_format(FormatId::Png).unwrap();
+    let src = dir.path().join("subject.png");
+    let prepared = iv_codec::encode::prepare(&src_buf, png_enc.info(), [255; 3]);
+    let bytes = png_enc.encode(&prepared, &Default::default(), &Default::default()).unwrap();
+    std::fs::write(&src, bytes).unwrap();
+
+    let dest = dir.path().join("cutout.png");
+    let ops = vec![
+        Op::RemoveBgBorder { tolerance: 25, feather: 0, decontaminate: true },
+        Op::Brush(Arc::new(iv_ops::BrushStroke {
+            kind: iv_ops::BrushKind::Erase,
+            radius: 2.0,
+            hardness: 1.0,
+            points: vec![(8.0, 8.0)],
+        })),
+        Op::TrimAlpha { threshold: 0 },
+    ];
+    let outcome = run(&request(&src, &dest, FormatId::Png, ops));
+    assert!(matches!(outcome, ExportOutcome::Encoded { .. }));
+    let saved = decode_stored(&dest);
+    assert_eq!((saved.image.width(), saved.image.height()), (16, 16));
+    assert_eq!(saved.image.data()[3], 0);
+    let mid = (8 * 16 + 8) * 4;
+    assert_eq!(&saved.image.data()[mid..mid + 4], &[210, 30, 120, 255]);
+}

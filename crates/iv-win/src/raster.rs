@@ -476,16 +476,12 @@ fn over(a: u8, b: u8) -> u8 {
 /// Share of the light behind a label's plate that still shows through it, out of 256.
 const PLATE_SHOWS: u32 = 96;
 
-/// Draws `label` in white on a translucent dark plate in the bottom-left corner of the frame:
-/// the plate is `pad` pixels (x, y) larger than the text on each side and `margin` pixels from
-/// the frame's left and bottom edges. Whatever does not fit in the frame is left out.
-pub fn draw_label(frame: &mut Frame, label: &Label, margin: u32, pad: (u32, u32)) {
+/// Draws a dark translucent label plate at arbitrary `(left, top)` in `frame`.
+fn draw_label_at(frame: &mut Frame, label: &Label, left: i64, top: i64, pad: (u32, u32)) {
     debug_assert_eq!(label.coverage.len(), label.width as usize * label.height as usize);
     let plate_w = label.width + 2 * pad.0;
     let plate_h = label.height + 2 * pad.1;
     let (fw, fh) = (frame.width as i64, frame.height as i64);
-    let left = i64::from(margin);
-    let top = fh - i64::from(margin) - i64::from(plate_h);
     let darken = |c: u32| c * PLATE_SHOWS / 256;
     for py in 0..i64::from(plate_h) {
         let y = top + py;
@@ -500,16 +496,163 @@ pub fn draw_label(frame: &mut Frame, label: &Label, margin: u32, pad: (u32, u32)
             let i = (y * fw + x) as usize;
             let p = frame.pixels[i];
             let mut rgb = [darken(p >> 16 & 0xff), darken(p >> 8 & 0xff), darken(p & 0xff)];
-            // the glyphs: white over the darkened plate, as much as they cover the pixel
             let (gx, gy) = (px - i64::from(pad.0), py - i64::from(pad.1));
             if (0..i64::from(label.width)).contains(&gx) && (0..i64::from(label.height)).contains(&gy) {
                 let a = u32::from(label.coverage[(gy * i64::from(label.width) + gx) as usize]);
                 rgb = rgb.map(|c| c + (255 - c) * a / 255);
             }
             frame.pixels[i] = rgb[0] << 16 | rgb[1] << 8 | rgb[2];
-            // the plate covers whatever was drawn there for an HDR screen
             if let Some(l) = &mut frame.hdr {
                 l.pixels[i] = [0; 4];
+            }
+        }
+    }
+}
+
+/// Draws `label` in white on a translucent dark plate in the bottom-left corner of the frame:
+/// the plate is `pad` pixels (x, y) larger than the text on each side and `margin` pixels from
+/// the frame's left and bottom edges. Whatever does not fit in the frame is left out.
+pub fn draw_label(frame: &mut Frame, label: &Label, margin: u32, pad: (u32, u32)) {
+    let plate_h = label.height + 2 * pad.1;
+    let left = i64::from(margin);
+    let top = frame.height as i64 - i64::from(margin) - i64::from(plate_h);
+    draw_label_at(frame, label, left, top, pad);
+}
+
+/// Blends an RGB colour with alpha `a` (`0..=255`) over a single pixel of `frame`.
+#[inline]
+fn blend_px(frame: &mut Frame, x: i64, y: i64, rgb: [u8; 3], a: u8) {
+    let (fw, fh) = (frame.width as i64, frame.height as i64);
+    if !(0..fw).contains(&x) || !(0..fh).contains(&y) || a == 0 {
+        return;
+    }
+    let i = (y * fw + x) as usize;
+    let inv = 255u32 - u32::from(a);
+    let aa = u32::from(a);
+    let p = frame.pixels[i];
+    let r = ((p >> 16 & 0xff) * inv + u32::from(rgb[0]) * aa + 127) / 255;
+    let g = ((p >> 8 & 0xff) * inv + u32::from(rgb[1]) * aa + 127) / 255;
+    let b = ((p & 0xff) * inv + u32::from(rgb[2]) * aa + 127) / 255;
+    frame.pixels[i] = r << 16 | g << 8 | b;
+    if let Some(l) = &mut frame.hdr {
+        l.pixels[i] = [0; 4];
+    }
+}
+
+/// Fills an axis-aligned rectangle `[x0, x1) × [y0, y1)` in `frame` with blended colour.
+fn fill_blend_rect(frame: &mut Frame, x0: i64, y0: i64, x1: i64, y1: i64, rgb: [u8; 3], a: u8) {
+    let x0 = x0.max(0);
+    let y0 = y0.max(0);
+    let x1 = x1.min(frame.width as i64);
+    let y1 = y1.min(frame.height as i64);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            blend_px(frame, x, y, rgb, a);
+        }
+    }
+}
+
+/// Draws an interactive crop overlay around `rect`: crisp white/dark frame, rule-of-thirds
+/// guides, 8 resize handles (4 corner brackets + 4 edge bars), and an optional dimension badge.
+pub fn draw_crop_overlay(frame: &mut Frame, rect: ScreenRect, dpi: u32, size_label: Option<&Label>) {
+    let sc = |v: i64| ((v * i64::from(dpi.max(96)) + 48) / 96).max(1);
+    let x0 = rect.x.round() as i64;
+    let y0 = rect.y.round() as i64;
+    let x1 = (rect.x + rect.width).round() as i64;
+    let y1 = (rect.y + rect.height).round() as i64;
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w < 2 || h < 2 {
+        return;
+    }
+
+    // Rule-of-thirds 3x3 guide lines inside the crop box
+    let thin = sc(1);
+    if w >= sc(48) && h >= sc(48) {
+        for k in 1..=2 {
+            let gx = x0 + w * k / 3;
+            let gy = y0 + h * k / 3;
+            fill_blend_rect(frame, gx, y0 + 1, gx + thin, y1 - 1, [255, 255, 255], 96);
+            fill_blend_rect(frame, x0 + 1, gy, x1 - 1, gy + thin, [255, 255, 255], 96);
+        }
+    }
+
+    // Outer dark shadow border + crisp white inner border
+    fill_blend_rect(frame, x0 - thin, y0 - thin, x1 + thin, y0, [0, 0, 0], 170);
+    fill_blend_rect(frame, x0 - thin, y1, x1 + thin, y1 + thin, [0, 0, 0], 170);
+    fill_blend_rect(frame, x0 - thin, y0, x0, y1, [0, 0, 0], 170);
+    fill_blend_rect(frame, x1, y0, x1 + thin, y1, [0, 0, 0], 170);
+
+    fill_blend_rect(frame, x0, y0, x1, y0 + thin, [255, 255, 255], 235);
+    fill_blend_rect(frame, x0, y1 - thin, x1, y1, [255, 255, 255], 235);
+    fill_blend_rect(frame, x0, y0, x0 + thin, y1, [255, 255, 255], 235);
+    fill_blend_rect(frame, x1 - thin, y0, x1, y1, [255, 255, 255], 235);
+
+    // 4 L-shaped corner handles + 4 edge midpoint bars
+    let arm = sc(14).min(w / 3).min(h / 3).max(sc(4));
+    let thick = sc(3);
+    let draw_bar = |frame: &mut Frame, bx0: i64, by0: i64, bx1: i64, by1: i64| {
+        fill_blend_rect(frame, bx0 - thin, by0 - thin, bx1 + thin, by1 + thin, [0, 0, 0], 160);
+        fill_blend_rect(frame, bx0, by0, bx1, by1, [255, 255, 255], 255);
+    };
+    // NW
+    draw_bar(frame, x0 - thin, y0 - thin, x0 + arm, y0 - thin + thick);
+    draw_bar(frame, x0 - thin, y0 - thin, x0 - thin + thick, y0 + arm);
+    // NE
+    draw_bar(frame, x1 - arm, y0 - thin, x1 + thin, y0 - thin + thick);
+    draw_bar(frame, x1 + thin - thick, y0 - thin, x1 + thin, y0 + arm);
+    // SW
+    draw_bar(frame, x0 - thin, y1 + thin - thick, x0 + arm, y1 + thin);
+    draw_bar(frame, x0 - thin, y1 - arm, x0 - thin + thick, y1 + thin);
+    // SE
+    draw_bar(frame, x1 - arm, y1 + thin - thick, x1 + thin, y1 + thin);
+    draw_bar(frame, x1 + thin - thick, y1 - arm, x1 + thin, y1 + thin);
+
+    // Edge bars (N, S, W, E) when box is large enough
+    let bar_half = sc(10);
+    if w >= sc(56) {
+        let mx = (x0 + x1) / 2;
+        draw_bar(frame, mx - bar_half, y0 - thin, mx + bar_half, y0 - thin + thick);
+        draw_bar(frame, mx - bar_half, y1 + thin - thick, mx + bar_half, y1 + thin);
+    }
+    if h >= sc(56) {
+        let my = (y0 + y1) / 2;
+        draw_bar(frame, x0 - thin, my - bar_half, x0 - thin + thick, my + bar_half);
+        draw_bar(frame, x1 + thin - thick, my - bar_half, x1 + thin, my + bar_half);
+    }
+
+    // Dimension badge above top-left corner (or tucked inside if near viewport top)
+    if let Some(label) = size_label {
+        let pad = (sc(7) as u32, sc(3) as u32);
+        let plate_w = i64::from(label.width + 2 * pad.0);
+        let plate_h = i64::from(label.height + 2 * pad.1);
+        let gap = sc(6);
+        let bx = x0.clamp(gap, (frame.width as i64 - plate_w - gap).max(gap));
+        let by = if y0 - plate_h - gap >= gap { y0 - plate_h - gap } else { y0 + gap };
+        draw_label_at(frame, label, bx, by, pad);
+    }
+}
+
+/// Draws a high-contrast double-ring circular brush footprint cursor at `center` with `radius_px`.
+pub fn draw_brush_cursor(frame: &mut Frame, center: (f64, f64), radius_px: f64) {
+    let r = radius_px.max(2.0);
+    let x0 = (center.0 - r - 2.0).floor().max(0.0) as i64;
+    let y0 = (center.1 - r - 2.0).floor().max(0.0) as i64;
+    let x1 = ((center.0 + r + 2.0).ceil() as i64).min(frame.width as i64);
+    let y1 = ((center.1 + r + 2.0).ceil() as i64).min(frame.height as i64);
+    for y in y0..y1 {
+        let dy = y as f64 + 0.5 - center.1;
+        for x in x0..x1 {
+            let dx = x as f64 + 0.5 - center.0;
+            let d = (dx * dx + dy * dy).sqrt();
+            let dist_white = (d - r).abs();
+            let dist_dark = (d - (r + 1.15)).abs();
+            if dist_white < 0.9 {
+                let a = ((1.0 - dist_white / 0.9) * 235.0).round() as u8;
+                blend_px(frame, x, y, [255, 255, 255], a);
+            } else if dist_dark < 0.95 {
+                let a = ((1.0 - dist_dark / 0.95) * 200.0).round() as u8;
+                blend_px(frame, x, y, [0, 0, 0], a);
             }
         }
     }
@@ -845,8 +988,8 @@ mod tests {
     fn crops_and_turns_match_the_saved_pixels() {
         let img = coords(9, 7);
         let crop = Op::Crop(Rect { x: 2, y: 1, width: 4, height: 5 });
-        assert_matches_saved(&img, &[crop], Orientation::Normal);
-        assert_matches_saved(&img, &[Op::rotate_cw(), crop, Op::flip_h()], Orientation::Rotate90);
+        assert_matches_saved(&img, std::slice::from_ref(&crop), Orientation::Normal);
+        assert_matches_saved(&img, &[Op::rotate_cw(), crop.clone(), Op::flip_h()], Orientation::Rotate90);
         assert_matches_saved(
             &img,
             &[crop, Op::rotate_ccw(), Op::Crop(Rect { x: 1, y: 1, width: 2, height: 2 })],
@@ -857,14 +1000,16 @@ mod tests {
     #[test]
     fn adjustments_match_the_saved_pixels() {
         let img = coords(6, 4);
-        let adjust = Op::Adjust(Adjust { brightness: 0.1, contrast: 0.3, gamma: 1.7, saturation: -0.4 });
-        assert_matches_saved(&img, &[adjust], Orientation::Normal);
+        let adjust =
+            Op::Adjust(Adjust { brightness: 0.1, contrast: 0.3, gamma: 1.7, saturation: -0.4, temperature: 0.15 });
+        assert_matches_saved(&img, std::slice::from_ref(&adjust), Orientation::Normal);
         assert_matches_saved(
             &img,
             &[Op::rotate_cw(), adjust, Op::Adjust(Adjust { saturation: 0.8, ..Default::default() })],
             Orientation::Normal,
         );
-        let tone_only = Op::Adjust(Adjust { brightness: -0.1, contrast: 0.4, gamma: 0.8, saturation: 0.0 });
+        let tone_only =
+            Op::Adjust(Adjust { brightness: -0.1, contrast: 0.4, gamma: 0.8, saturation: 0.0, temperature: 0.0 });
         assert_matches_saved(&img, &[tone_only, Op::flip_v()], Orientation::Normal);
     }
 

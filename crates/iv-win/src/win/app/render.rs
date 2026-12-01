@@ -240,14 +240,31 @@ impl App {
         self.dirty = false;
         frame.resize(self.viewport.0, self.viewport.1);
         // redraws that change only the selection (a Shift+drag), the tones (edit panel sliders),
-        // the background (settings) or HUD hover reuse the resampled image; otherwise nothing is kept
-        frame.keep_resampled(self.select_from.is_some() || self.panel.open || self.settings_open || self.hud_active());
+        // the background (settings), brush cursor or HUD hover reuse the resampled image
+        frame.keep_resampled(
+            self.select_from.is_some()
+                || self.crop_drag.is_some()
+                || self.panel.open
+                || self.panel.tool != CanvasTool::Pan
+                || self.settings_open
+                || self.hud_active(),
+        );
         let t = Instant::now();
         let editing = self.current.as_ref().zip(self.display.as_ref()).is_some_and(|(c, d)| c.path == d.path);
-        let live: &[Op] = if editing { self.edits.active() } else { &[] };
+        let live: &[Op] = if editing && !self.panel.compare_original { self.edits.active() } else { &[] };
+        let mut selection_screen: Option<ScreenRect> = None;
+        let mut brush_screen_radius: Option<f64> = None;
         match &self.display {
             None => raster::render(frame, &[], None, &self.style),
             Some(d) => {
+                let dest = d.view.dest_rect();
+                let mut pages = Vec::with_capacity(2);
+                let live_brush = self.brush_live.as_ref().filter(|_| editing && !self.panel.compare_original);
+                let cached_edit = self
+                    .edited_cache
+                    .as_ref()
+                    .filter(|c| editing && !self.panel.compare_original && c.path == d.path && d.second.is_none());
+                let mut trailing_adjusts_buf: Vec<iv_ops::Adjust> = Vec::new();
                 let main_g = match &d.saved_edits {
                     // the old pixels of a file just saved in place: the saved edits, then any
                     // made since (they apply to the saved file, which is those pixels edited)
@@ -257,15 +274,36 @@ impl App {
                     }
                     None => Geometry::new(d.stored, d.orientation, live),
                 };
-                let dest = d.view.dest_rect();
-                let mut pages = Vec::with_capacity(2);
                 match &d.second {
-                    None => pages.push(Page {
-                        picture: &d.picture,
-                        uv: main_g.display_to_stored_uv(),
-                        adjusts: &main_g.adjusts,
-                        dest,
-                    }),
+                    None => {
+                        if let Some(brush) = live_brush {
+                            let id_uv = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+                            pages.push(Page { picture: &brush.picture, uv: id_uv, adjusts: &[], dest });
+                        } else if let Some(cache) = cached_edit {
+                            let (_, trailing) = super::editing::split_pixel_prefix(live);
+                            for op in trailing {
+                                if let Op::Adjust(a) = op
+                                    && !a.is_identity()
+                                {
+                                    trailing_adjusts_buf.push(*a);
+                                }
+                            }
+                            let id_uv = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+                            pages.push(Page {
+                                picture: &cache.picture,
+                                uv: id_uv,
+                                adjusts: &trailing_adjusts_buf,
+                                dest,
+                            });
+                        } else {
+                            pages.push(Page {
+                                picture: &d.picture,
+                                uv: main_g.display_to_stored_uv(),
+                                adjusts: &main_g.adjusts,
+                                dest,
+                            });
+                        }
+                    }
                     Some(s) => {
                         // a whole number of screen pixels, so both pages start on whole pixels too
                         let main_w = (dest.width * s.fraction).round();
@@ -288,9 +326,27 @@ impl App {
                         });
                     }
                 }
-                let selection = self.selection.map(|r| selection_on_screen(&d.view, r));
-                raster::render(frame, &pages, selection, &self.style);
+                selection_screen = self.selection.map(|r| selection_on_screen(&d.view, r));
+                if editing && self.panel.tool == CanvasTool::Brush && self.mouse_tracked {
+                    let (p0, p1) = (
+                        d.view.image_to_screen((0.0, 0.0)),
+                        d.view.image_to_screen((self.panel.brush_radius as f64, 0.0)),
+                    );
+                    brush_screen_radius = Some((p1.0 - p0.0).abs());
+                }
+                raster::render(frame, &pages, selection_screen, &self.style);
             }
+        }
+        if let (Some(sel_px), Some(sel_screen)) = (self.selection, selection_screen) {
+            let dpi = self.dpi();
+            let text = format!("{} × {}", sel_px.width, sel_px.height);
+            if self.crop_label.as_ref().is_none_or(|(t, d, _)| *t != text || *d != dpi) {
+                self.crop_label = super::super::label::rasterise_smooth(&text, dpi).map(|l| (text, dpi, l));
+            }
+            raster::draw_crop_overlay(frame, sel_screen, dpi, self.crop_label.as_ref().map(|(_, _, l)| l));
+        }
+        if let Some(radius_px) = brush_screen_radius {
+            raster::draw_brush_cursor(frame, self.cursor, radius_px);
         }
         if let Some(text) = self.frame_counter_text() {
             let dpi = self.dpi();
@@ -491,16 +547,47 @@ impl App {
                     self.invalidate();
                     return Some(LRESULT(0));
                 }
+                let shift = wp.0 as u32 & MK_SHIFT.0 != 0;
+                // 1. Magic wand: single click erases clicked colour region
+                if self.panel.tool == CanvasTool::MagicWand && !shift {
+                    if let Some(d) = self.display.as_ref().filter(|_| self.current_shown()) {
+                        let img_pt = d.view.screen_to_image(p);
+                        self.magic_wand_at(img_pt);
+                    }
+                    return Some(LRESULT(0));
+                }
                 unsafe {
                     SetCapture(hwnd);
                 }
-                if wp.0 as u32 & MK_SHIFT.0 != 0 {
-                    // only on the current image: one still loading would be cropped to a
-                    // rectangle drawn on the image before it
+                // 2. Brush tool: live stroke painting
+                if self.panel.tool == CanvasTool::Brush && !shift {
+                    if let Some(d) = self.display.as_ref().filter(|_| self.current_shown()) {
+                        let img_pt = d.view.screen_to_image(p);
+                        self.begin_brush(img_pt);
+                    }
+                    return Some(LRESULT(0));
+                }
+                // 3. Existing crop selection handles / move (in Crop mode OR after Shift+drag)
+                let hit_px = f64::from(super::super::controls::scale(10, self.dpi()));
+                if !shift
+                    && let (Some(sel), Some(d)) =
+                        (self.selection, self.display.as_ref().filter(|_| self.current_shown()))
+                    && let Some(handle) = hit_test_crop(&d.view, sel, p, hit_px)
+                {
+                    self.crop_drag = Some((handle, sel, d.view.screen_to_image(p)));
+                    self.crop_hover = Some(handle);
+                    self.hud_hover = None;
+                    self.invalidate();
+                    return Some(LRESULT(0));
+                }
+                // 4. Start a new crop drag (Shift+drag anytime, or plain drag in Crop mode)
+                if shift || self.panel.tool == CanvasTool::Crop {
                     self.select_from =
                         self.display.as_ref().filter(|_| self.current_shown()).map(|d| d.view.screen_to_image(p));
                     self.selection = None;
+                    self.crop_drag = None;
                     self.hud_hover = None;
+                    self.sync_panel();
                     self.invalidate();
                 } else {
                     self.drag_from = Some(p);
@@ -520,17 +607,48 @@ impl App {
                     }
                     return Some(LRESULT(0));
                 }
+                if self.panel.tool == CanvasTool::Crop && self.selection.is_some() {
+                    self.crop_to_selection();
+                    return Some(LRESULT(0));
+                }
+                if self.panel.tool != CanvasTool::Pan {
+                    return Some(LRESULT(0));
+                }
                 self.with_view(|v| if v.is_fitted() { v.actual_size_at(p) } else { v.fit() });
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
                 let p = point();
+                self.cursor = p;
+                if self.brush_live.is_some() {
+                    if let Some(d) = self.display.as_ref().filter(|_| self.current_shown()) {
+                        let img_pt = d.view.screen_to_image(p);
+                        self.move_brush(img_pt);
+                    }
+                    return Some(LRESULT(0));
+                }
+                if let (Some((handle, start_rect, start_img)), Some(d)) =
+                    (self.crop_drag, self.display.as_ref().filter(|_| self.current_shown()))
+                {
+                    let cur_img = d.view.screen_to_image(p);
+                    let (w, h) = d.view.image_size();
+                    let size = (w.round().max(1.0) as u32, h.round().max(1.0) as u32);
+                    let ratio = self.panel.aspect.ratio(size);
+                    let next = drag_crop(start_rect, handle, start_img, cur_img, size, ratio);
+                    if Some(next) != self.selection {
+                        self.selection = Some(next);
+                        self.invalidate();
+                    }
+                    return Some(LRESULT(0));
+                }
                 if let (Some(from), Some(d)) =
                     (self.select_from, self.display.as_ref().filter(|_| self.current_shown()))
                 {
                     let to = d.view.screen_to_image(p);
                     let (w, h) = d.view.image_size();
-                    let selection = selection_rect(from, to, (w, h));
+                    let size = (w.round().max(1.0) as u32, h.round().max(1.0) as u32);
+                    let ratio = if self.panel.tool == CanvasTool::Crop { self.panel.aspect.ratio(size) } else { None };
+                    let selection = selection_rect_with_aspect(from, to, (w, h), ratio);
                     if selection != self.selection {
                         self.selection = selection;
                         self.invalidate();
@@ -540,8 +658,17 @@ impl App {
                     self.drag_from = Some(p);
                     self.with_view(|v| v.pan_by(p.0 - from.0, p.1 - from.1));
                 }
-                self.cursor = p;
-                if self.hud_active() {
+                // Track crop handle hover for dynamic resize cursors
+                let hit_px = f64::from(super::super::controls::scale(10, self.dpi()));
+                self.crop_hover = self
+                    .selection
+                    .zip(self.display.as_ref().filter(|_| self.current_shown()))
+                    .and_then(|(sel, d)| hit_test_crop(&d.view, sel, p, hit_px));
+                // Live circular brush cursor follows pointer
+                if self.panel.tool == CanvasTool::Brush {
+                    self.invalidate();
+                }
+                if self.hud_active() || self.panel.tool == CanvasTool::Brush {
                     if !self.mouse_tracked {
                         // Only arm TME_LEAVE when the physical pointer is actually inside the
                         // client rect; otherwise Windows posts WM_MOUSELEAVE immediately (e.g.
@@ -568,16 +695,46 @@ impl App {
                             }
                         }
                     }
-                    let hover = self.hud_layout.hit_test(p.0, p.1);
-                    if hover != self.hud_hover {
-                        self.hud_hover = hover;
-                        self.invalidate();
+                    if self.hud_active() {
+                        let hover = self.hud_layout.hit_test(p.0, p.1);
+                        if hover != self.hud_hover {
+                            self.hud_hover = hover;
+                            self.invalidate();
+                        }
                     }
                 }
                 Some(LRESULT(0))
             }
+            WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+                let cursor_id = if let Some(handle) = self.crop_drag.map(|(h, _, _)| h).or(self.crop_hover) {
+                    Some(match handle {
+                        CropHandle::NW | CropHandle::SE => IDC_SIZENWSE,
+                        CropHandle::NE | CropHandle::SW => IDC_SIZENESW,
+                        CropHandle::N | CropHandle::S => IDC_SIZENS,
+                        CropHandle::E | CropHandle::W => IDC_SIZEWE,
+                        CropHandle::Move => IDC_SIZEALL,
+                    })
+                } else if matches!(self.panel.tool, CanvasTool::Crop | CanvasTool::MagicWand | CanvasTool::Brush) {
+                    Some(IDC_CROSS)
+                } else {
+                    None
+                };
+                if let Some(id) = cursor_id {
+                    unsafe {
+                        if let Ok(cur) = LoadCursorW(None, id) {
+                            SetCursor(Some(cur));
+                        }
+                    }
+                    Some(LRESULT(1))
+                } else {
+                    None
+                }
+            }
             WM_MOUSELEAVE => {
                 self.mouse_tracked = false;
+                if self.panel.tool == CanvasTool::Brush {
+                    self.invalidate();
+                }
                 // the HUD stays up (Tab hides it); only the hover highlight goes
                 if self.hud_pressed.is_none() {
                     self.clear_hud_hover();
@@ -596,11 +753,22 @@ impl App {
                     }
                     return Some(LRESULT(0));
                 }
-                let hud_back = self.hud_visible && (self.drag_from.is_some() || self.select_from.is_some());
+                if self.brush_live.is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    self.finish_brush();
+                    return Some(LRESULT(0));
+                }
+                let had_crop = self.crop_drag.take().is_some();
+                let hud_back = self.hud_visible && (self.drag_from.is_some() || self.select_from.is_some() || had_crop);
                 self.drag_from = None;
-                self.select_from = None;
+                let ended_select = self.select_from.take().is_some();
                 unsafe {
                     let _ = ReleaseCapture();
+                }
+                if ended_select || had_crop {
+                    self.sync_panel();
                 }
                 if hud_back {
                     // the HUD hidden while dragging or selecting comes back
@@ -609,11 +777,17 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
-                if self.hud_visible && (self.drag_from.is_some() || self.select_from.is_some()) {
+                if self.brush_live.is_some() {
+                    self.finish_brush();
+                }
+                if self.hud_visible
+                    && (self.drag_from.is_some() || self.select_from.is_some() || self.crop_drag.is_some())
+                {
                     self.invalidate();
                 }
                 self.drag_from = None;
                 self.select_from = None;
+                self.crop_drag = None;
                 if self.hud_pressed.take().is_some() {
                     self.invalidate();
                 }

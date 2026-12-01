@@ -9,7 +9,8 @@ use iv_core::{Error, ImageBuf, Orientation, PixelFormat, Result};
 use rayon::prelude::*;
 
 use crate::geometry::Geometry;
-use crate::op::{Adjust, Rect, ToneTable};
+use crate::op::{Adjust, BrushKind, Op, Rect, ToneTable, has_pixel_ops};
+use crate::{brush, cutout, filters};
 
 fn crop(img: &ImageBuf, r: Rect) -> Result<ImageBuf> {
     if r == (Rect { x: 0, y: 0, width: img.width(), height: img.height() }) {
@@ -159,6 +160,91 @@ pub fn render(img: &ImageBuf, g: &Geometry) -> Result<ImageBuf> {
     adjust_owned(out, &g.adjusts)
 }
 
+/// Applies an arbitrary sequence of [`Op`]s (geometry, tone, filters, free rotation, alpha trim,
+/// background removal, and brush strokes) to `img` in exact order.
+///
+/// Pure geometry/tone stacks take the fast [`render`] path and keep 16-bit/float bit depth.
+/// Returns `(edited, restore_base)` where `restore_base` is the pre-erase snapshot aligned with
+/// the current image size (for [`BrushKind::Restore`] live painting).
+pub fn apply_ops_with_restore(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> Result<(ImageBuf, Option<ImageBuf>)> {
+    if !has_pixel_ops(ops) {
+        let g = Geometry::new((img.width(), img.height()), exif, ops);
+        return Ok((render(img, &g)?, None));
+    }
+    let mut cur = img.clone();
+    let mut pending_exif = exif;
+    let mut restore_base: Option<ImageBuf> = None;
+    let mut i = 0;
+
+    while i < ops.len() {
+        // Batch consecutive pure-geometry/tone ops into one fast `render` pass
+        let start = i;
+        while i < ops.len() && !ops[i].needs_pixels() {
+            i += 1;
+        }
+        if i > start || pending_exif != Orientation::Normal {
+            let chunk = &ops[start..i];
+            let g = Geometry::new((cur.width(), cur.height()), pending_exif, chunk);
+            cur = render(&cur, &g)?;
+            if let Some(base) = &restore_base {
+                let bg = Geometry::new((base.width(), base.height()), Orientation::Normal, chunk);
+                restore_base = Some(render(base, &bg)?);
+            }
+            pending_exif = Orientation::Normal;
+        }
+        if i >= ops.len() {
+            break;
+        }
+        match &ops[i] {
+            Op::RotateFree { degrees, auto_crop } => {
+                cur = filters::rotate_free(&cur, *degrees, *auto_crop)?;
+                if let Some(base) = &restore_base {
+                    restore_base = Some(filters::rotate_free(base, *degrees, *auto_crop)?);
+                }
+            }
+            Op::TrimAlpha { threshold } => {
+                let trimmed = filters::trim_alpha(&cur, *threshold)?;
+                if (trimmed.width(), trimmed.height()) != (cur.width(), cur.height()) {
+                    restore_base = None;
+                }
+                cur = trimmed;
+            }
+            Op::Sharpen { amount } => {
+                cur = filters::sharpen(&cur, *amount)?;
+            }
+            Op::Blur { radius } => {
+                cur = filters::gaussian_blur(&cur, *radius)?;
+            }
+            Op::RemoveBgBorder { tolerance, feather, decontaminate } => {
+                if restore_base.is_none() {
+                    restore_base = Some(filters::to_rgba8(&cur)?);
+                }
+                cur = cutout::remove_bg_border(&cur, *tolerance, *feather, *decontaminate)?;
+            }
+            Op::MagicWandErase { x, y, tolerance, contiguous, feather, decontaminate } => {
+                if restore_base.is_none() {
+                    restore_base = Some(filters::to_rgba8(&cur)?);
+                }
+                cur = cutout::magic_wand_erase(&cur, *x, *y, *tolerance, *contiguous, *feather, *decontaminate)?;
+            }
+            Op::Brush(stroke) => {
+                if stroke.kind == BrushKind::Erase && restore_base.is_none() {
+                    restore_base = Some(filters::to_rgba8(&cur)?);
+                }
+                cur = brush::apply_stroke(&cur, stroke, restore_base.as_ref())?;
+            }
+            Op::Orient(_) | Op::Crop(_) | Op::Resize { .. } | Op::Adjust(_) => unreachable!(),
+        }
+        i += 1;
+    }
+    Ok((cur, restore_base))
+}
+
+/// Applies `ops` to `img` in order (both geometry/tone and pixel operations).
+pub fn apply_ops(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> Result<ImageBuf> {
+    apply_ops_with_restore(img, exif, ops).map(|(img, _)| img)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,7 +346,7 @@ mod tests {
     /// over an unshared one, for every pixel format.
     #[test]
     fn adjust_is_the_per_pixel_arithmetic() {
-        let chain = [Adjust { brightness: 0.05, contrast: 0.3, gamma: 1.4, saturation: 0.5 }];
+        let chain = [Adjust { brightness: 0.05, contrast: 0.3, gamma: 1.4, saturation: 0.5, temperature: 0.2 }];
         let fold = |rgb: [f32; 3]| chain.iter().fold(rgb, |c, a| a.apply(c));
         let n = 70_000u32; // more than one parallel work item
         let data: Vec<u8> = (0..n).flat_map(|i| [(i % 251) as u8, (i % 256) as u8, (i / 300) as u8, 99]).collect();
@@ -299,5 +385,33 @@ mod tests {
     fn mismatched_geometry_is_rejected() {
         let g = Geometry::new((10, 10), Orientation::Normal, &[]);
         assert!(render(&coords(4, 3), &g).is_err());
+    }
+
+    #[test]
+    fn apply_ops_chains_cutout_restore_trim_and_filters() {
+        use std::sync::Arc;
+        let mut data = vec![255u8; 32 * 32 * 4];
+        for y in 8..24 {
+            for x in 8..24 {
+                let o = (y * 32 + x) * 4;
+                data[o..o + 4].copy_from_slice(&[200, 40, 60, 255]);
+            }
+        }
+        let img = ImageBuf::new(32, 32, PixelFormat::Rgba8, data).unwrap();
+        let ops = vec![
+            Op::RemoveBgBorder { tolerance: 20, feather: 0, decontaminate: true },
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Restore,
+                radius: 2.0,
+                hardness: 1.0,
+                points: vec![(1.0, 1.0)],
+            })),
+            Op::Sharpen { amount: 0.4 },
+            Op::TrimAlpha { threshold: 0 },
+        ];
+        let out = apply_ops(&img, Orientation::Normal, &ops).unwrap();
+        // Restoring (1,1) keeps top-left corner opaque while right/bottom margins are trimmed!
+        assert!(out.width() < 32 && out.height() < 32, "trimmed margins: {}x{}", out.width(), out.height());
+        assert_eq!(out.data()[3], 255, "restored pixel survived trim");
     }
 }

@@ -12,21 +12,284 @@ use iv_core::{FormatId, ImageInfo};
 use iv_ops::{Op, Rect};
 use iv_pipeline::export::ExportRequest;
 
+/// Aspect-ratio preset for interactive cropping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AspectPreset {
+    #[default]
+    Free,
+    Original,
+    Square,
+    R4_3,
+    R3_2,
+    R16_9,
+    R9_16,
+}
+
+impl AspectPreset {
+    pub const ALL: [AspectPreset; 7] = [
+        AspectPreset::Free,
+        AspectPreset::Original,
+        AspectPreset::Square,
+        AspectPreset::R4_3,
+        AspectPreset::R3_2,
+        AspectPreset::R16_9,
+        AspectPreset::R9_16,
+    ];
+
+    /// Target width / height ratio, or `None` for freeform cropping.
+    pub fn ratio(self, image: (u32, u32)) -> Option<f64> {
+        match self {
+            AspectPreset::Free => None,
+            AspectPreset::Original => Some(image.0.max(1) as f64 / image.1.max(1) as f64),
+            AspectPreset::Square => Some(1.0),
+            AspectPreset::R4_3 => Some(4.0 / 3.0),
+            AspectPreset::R3_2 => Some(3.0 / 2.0),
+            AspectPreset::R16_9 => Some(16.0 / 9.0),
+            AspectPreset::R9_16 => Some(9.0 / 16.0),
+        }
+    }
+}
+
+/// Which handle (or interior) of a crop rectangle is being hovered or dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CropHandle {
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+    Move,
+}
+
 /// The whole image pixels between two drag corners given in image space (any order), clamped to
 /// an image of `image` size. This is what [`Op::Crop`] expects. `None` when the drag misses the
 /// image or covers less than a pixel.
 pub fn selection_rect(a: (f64, f64), b: (f64, f64), image: (f64, f64)) -> Option<Rect> {
+    selection_rect_with_aspect(a, b, image, None)
+}
+
+/// Like [`selection_rect`], optionally constraining the rectangle to `ratio` (`width / height`)
+/// anchored at `a`.
+pub fn selection_rect_with_aspect(a: (f64, f64), b: (f64, f64), image: (f64, f64), ratio: Option<f64>) -> Option<Rect> {
     let (iw, ih) = image;
-    let x0 = a.0.min(b.0).clamp(0.0, iw).round();
-    let y0 = a.1.min(b.1).clamp(0.0, ih).round();
-    let x1 = a.0.max(b.0).clamp(0.0, iw).round();
-    let y1 = a.1.max(b.1).clamp(0.0, ih).round();
+    let ax = a.0.clamp(0.0, iw);
+    let ay = a.1.clamp(0.0, ih);
+    let mut bx = b.0.clamp(0.0, iw);
+    let mut by = b.1.clamp(0.0, ih);
+    if let Some(r) = ratio
+        && r > 0.0
+    {
+        let dx = bx - ax;
+        let dy = by - ay;
+        let sx = if dx >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if dy >= 0.0 { 1.0 } else { -1.0 };
+        let max_w = if sx > 0.0 { iw - ax } else { ax };
+        let max_h = if sy > 0.0 { ih - ay } else { ay };
+        let mut w = dx.abs();
+        let mut h = dy.abs();
+        if w / r > h {
+            h = w / r;
+        } else {
+            w = h * r;
+        }
+        if w > max_w {
+            w = max_w;
+            h = w / r;
+        }
+        if h > max_h {
+            h = max_h;
+            w = h * r;
+        }
+        bx = ax + sx * w;
+        by = ay + sy * h;
+    }
+    let x0 = ax.min(bx).clamp(0.0, iw).round();
+    let y0 = ay.min(by).clamp(0.0, ih).round();
+    let x1 = ax.max(bx).clamp(0.0, iw).round();
+    let y1 = ay.max(by).clamp(0.0, ih).round();
     (x1 - x0 >= 1.0 && y1 - y0 >= 1.0).then_some(Rect {
         x: x0 as u32,
         y: y0 as u32,
         width: (x1 - x0) as u32,
         height: (y1 - y0) as u32,
     })
+}
+
+/// Centred sub-rectangle of `bounds` fitting `ratio` (`width / height`).
+pub fn fit_aspect_rect(bounds: Rect, image: (u32, u32), ratio: f64) -> Rect {
+    if ratio <= 0.0 {
+        return bounds;
+    }
+    let bw = bounds.width.max(1) as f64;
+    let bh = bounds.height.max(1) as f64;
+    let (w, h) = if bw / bh > ratio { (bh * ratio, bh) } else { (bw, bw / ratio) };
+    let w = (w.round() as u32).clamp(1, image.0.max(1));
+    let h = (h.round() as u32).clamp(1, image.1.max(1));
+    let cx = bounds.x as f64 + bw * 0.5;
+    let cy = bounds.y as f64 + bh * 0.5;
+    let x = ((cx - w as f64 * 0.5).round() as i64).clamp(0, image.0.saturating_sub(w) as i64) as u32;
+    let y = ((cy - h as f64 * 0.5).round() as i64).clamp(0, image.1.saturating_sub(h) as i64) as u32;
+    Rect { x, y, width: w, height: h }
+}
+
+/// Hit-tests `screen_pt` against the 8 handles and interior of `rect` drawn via `view`.
+pub fn hit_test_crop(view: &ViewState, rect: Rect, screen_pt: (f64, f64), hit_px: f64) -> Option<CropHandle> {
+    let s = selection_on_screen(view, rect);
+    let (x0, y0, x1, y1) = (s.x, s.y, s.x + s.width, s.y + s.height);
+    let (px, py) = screen_pt;
+    let near = |a: f64, b: f64| (a - b).abs() <= hit_px;
+    let near_pt = |cx: f64, cy: f64| near(px, cx) && near(py, cy);
+
+    // Corners take precedence over edges so tiny boxes stay corner-resizable
+    if near_pt(x0, y0) {
+        return Some(CropHandle::NW);
+    }
+    if near_pt(x1, y0) {
+        return Some(CropHandle::NE);
+    }
+    if near_pt(x0, y1) {
+        return Some(CropHandle::SW);
+    }
+    if near_pt(x1, y1) {
+        return Some(CropHandle::SE);
+    }
+    if px >= x0 - hit_px && px <= x1 + hit_px {
+        if near(py, y0) {
+            return Some(CropHandle::N);
+        }
+        if near(py, y1) {
+            return Some(CropHandle::S);
+        }
+    }
+    if py >= y0 - hit_px && py <= y1 + hit_px {
+        if near(px, x0) {
+            return Some(CropHandle::W);
+        }
+        if near(px, x1) {
+            return Some(CropHandle::E);
+        }
+    }
+    if px > x0 && px < x1 && py > y0 && py < y1 {
+        return Some(CropHandle::Move);
+    }
+    None
+}
+
+/// Updates `start` after dragging `handle` from `start_img` to `cur_img` in image pixels,
+/// clamped to `image` and optionally locked to `ratio` (`width / height`).
+pub fn drag_crop(
+    start: Rect,
+    handle: CropHandle,
+    start_img: (f64, f64),
+    cur_img: (f64, f64),
+    image: (u32, u32),
+    ratio: Option<f64>,
+) -> Rect {
+    let (iw, ih) = (image.0.max(1) as f64, image.1.max(1) as f64);
+    let dx = cur_img.0 - start_img.0;
+    let dy = cur_img.1 - start_img.1;
+    let (mut l, mut t, mut r, mut b) =
+        (start.x as f64, start.y as f64, (start.x + start.width) as f64, (start.y + start.height) as f64);
+    if handle == CropHandle::Move {
+        let w = r - l;
+        let h = b - t;
+        let nl = (l + dx).clamp(0.0, (iw - w).max(0.0));
+        let nt = (t + dy).clamp(0.0, (ih - h).max(0.0));
+        return Rect {
+            x: nl.round() as u32,
+            y: nt.round() as u32,
+            width: start.width.min(image.0.max(1)),
+            height: start.height.min(image.1.max(1)),
+        };
+    }
+
+    match handle {
+        CropHandle::NW => {
+            l = (l + dx).clamp(0.0, r - 1.0);
+            t = (t + dy).clamp(0.0, b - 1.0);
+        }
+        CropHandle::NE => {
+            r = (r + dx).clamp(l + 1.0, iw);
+            t = (t + dy).clamp(0.0, b - 1.0);
+        }
+        CropHandle::SW => {
+            l = (l + dx).clamp(0.0, r - 1.0);
+            b = (b + dy).clamp(t + 1.0, ih);
+        }
+        CropHandle::SE => {
+            r = (r + dx).clamp(l + 1.0, iw);
+            b = (b + dy).clamp(t + 1.0, ih);
+        }
+        CropHandle::N => t = (t + dy).clamp(0.0, b - 1.0),
+        CropHandle::S => b = (b + dy).clamp(t + 1.0, ih),
+        CropHandle::W => l = (l + dx).clamp(0.0, r - 1.0),
+        CropHandle::E => r = (r + dx).clamp(l + 1.0, iw),
+        CropHandle::Move => unreachable!(),
+    }
+
+    if let Some(ar) = ratio
+        && ar > 0.0
+    {
+        match handle {
+            CropHandle::NW | CropHandle::NE | CropHandle::SW | CropHandle::SE => {
+                // Anchor opposite corner and fit within available span
+                let (ax, ay) = match handle {
+                    CropHandle::NW => (r, b),
+                    CropHandle::NE => (l, b),
+                    CropHandle::SW => (r, t),
+                    CropHandle::SE => (l, t),
+                    _ => unreachable!(),
+                };
+                if let Some(fitted) = selection_rect_with_aspect((ax, ay), cur_img, (iw, ih), Some(ar)) {
+                    return fitted;
+                }
+            }
+            CropHandle::N | CropHandle::S => {
+                let h = (b - t).max(1.0);
+                let cx = 0.5 * (l + r);
+                let mut w = h * ar;
+                let max_w = (cx.min(iw - cx) * 2.0).max(1.0);
+                if w > max_w {
+                    w = max_w;
+                    let nh = (w / ar).max(1.0);
+                    if handle == CropHandle::N {
+                        t = b - nh;
+                    } else {
+                        b = t + nh;
+                    }
+                }
+                l = (cx - w * 0.5).clamp(0.0, iw - 1.0);
+                r = (l + w).clamp(l + 1.0, iw);
+            }
+            CropHandle::W | CropHandle::E => {
+                let w = (r - l).max(1.0);
+                let cy = 0.5 * (t + b);
+                let mut h = w / ar;
+                let max_h = (cy.min(ih - cy) * 2.0).max(1.0);
+                if h > max_h {
+                    h = max_h;
+                    let nw = (h * ar).max(1.0);
+                    if handle == CropHandle::W {
+                        l = r - nw;
+                    } else {
+                        r = l + nw;
+                    }
+                }
+                t = (cy - h * 0.5).clamp(0.0, ih - 1.0);
+                b = (t + h).clamp(t + 1.0, ih);
+            }
+            CropHandle::Move => unreachable!(),
+        }
+    }
+
+    let x0 = l.round().clamp(0.0, iw - 1.0) as u32;
+    let y0 = t.round().clamp(0.0, ih - 1.0) as u32;
+    let x1 = r.round().clamp(x0 as f64 + 1.0, iw) as u32;
+    let y1 = b.round().clamp(y0 as f64 + 1.0, ih) as u32;
+    Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
 }
 
 /// The selection from a drag between two screen points, through `view`.
@@ -548,5 +811,39 @@ mod tests {
         assert!(after.abs_diff(before) < 64, "{before} -> {after} bytes");
         let shown = iv_codec::jxl_orientation(&std::fs::read(&jxl).unwrap()).unwrap();
         assert_eq!(shown, iv_core::Orientation::Rotate180, "turned twice");
+    }
+
+    #[test]
+    fn crop_handles_hit_test_resize_move_and_lock_aspect() {
+        let mut v = ViewState::new((400, 300), (400, 300));
+        v.set_zoom_at(1.0, (200.0, 150.0));
+        let sel = Rect { x: 100, y: 50, width: 200, height: 150 };
+        assert_eq!(hit_test_crop(&v, sel, (100.0, 50.0), 10.0), Some(CropHandle::NW));
+        assert_eq!(hit_test_crop(&v, sel, (300.0, 200.0), 10.0), Some(CropHandle::SE));
+        assert_eq!(hit_test_crop(&v, sel, (200.0, 50.0), 10.0), Some(CropHandle::N));
+        assert_eq!(hit_test_crop(&v, sel, (100.0, 125.0), 10.0), Some(CropHandle::W));
+        assert_eq!(hit_test_crop(&v, sel, (200.0, 125.0), 10.0), Some(CropHandle::Move));
+        assert_eq!(hit_test_crop(&v, sel, (10.0, 10.0), 10.0), None);
+
+        // Move clamps cleanly inside image bounds
+        let moved = drag_crop(sel, CropHandle::Move, (200.0, 125.0), (500.0, 400.0), (400, 300), None);
+        assert_eq!(moved, Rect { x: 200, y: 150, width: 200, height: 150 });
+
+        // Corner drag with 1:1 aspect lock keeps square proportions
+        let sq = drag_crop(
+            sel,
+            CropHandle::SE,
+            (300.0, 200.0),
+            (260.0, 140.0),
+            (400, 300),
+            AspectPreset::Square.ratio((400, 300)),
+        );
+        assert_eq!(sq.width, sq.height);
+        assert_eq!((sq.x, sq.y), (100, 50));
+
+        // Fit 16:9 inside a 400x300 box
+        let wide = fit_aspect_rect(Rect { x: 0, y: 0, width: 400, height: 300 }, (400, 300), 16.0 / 9.0);
+        assert_eq!(wide.width, 400);
+        assert_eq!(wide.height, 225);
     }
 }
