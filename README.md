@@ -25,7 +25,7 @@ zip 안에 포함된 [`install.ps1`](scripts/install.ps1)을 실행하면 관리
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1                  # 푼 zip 설치 또는 최신 버전 업그레이드
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.5.0  # 특정 버전 설치
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.5.1  # 특정 버전 설치
 powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall       # 제거
 ```
 
