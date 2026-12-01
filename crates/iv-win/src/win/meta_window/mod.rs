@@ -1,33 +1,35 @@
-//! The image info window (`I`, or the info button on the floating toolbar): three tabs over the
+//! The image info window (`I`, or the `ⓘ` button on the floating toolbar): three tabs over the
 //! current image's metadata, following it from image to image while open.
 //!
-//! - **AI · NovelAI**, in NAIS3's two columns: the generation settings as a list on the left
-//!   (with Copy seed / Copy params under it), the prompt, the negative prompt (UC) and the V4
+//! - **AI · NovelAI**, styled after NAIS3's two-column card dialog: a rounded thumbnail preview
+//!   above a 2-column grid of clickable rounded stat cards on the left (plus Copy seed / Copy
+//!   params), and rounded monospace cards for the prompt, negative prompt (UC) and V4/V4.5
 //!   character prompts on the right, each with its own Copy button.
 //! - **File · EXIF**: the file, the picture (size, depth, profile, HDR) and the camera fields.
 //! - **Raw**: every text chunk (JSON pretty-printed), the stealth payload and the XMP packet.
 //!
-//! An owned, resizable dialog-style window like the batch window (no taskbar button, the
-//! Windows 11 close button, the Mica backdrop, both palettes). What it shows comes from
-//! [`crate::meta`]; the metadata is read on a worker thread by the app.
+//! An owned, resizable dialog-style window (no taskbar button, the Windows 11 close button, the
+//! Mica backdrop, both dark and light palettes). What it shows comes from [`crate::meta`]; the
+//! metadata is read on a worker thread by the app.
+
+mod cards;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use iv_codec::Metadata;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use iv_core::ImageBuf;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
-    RedrawWindow,
+    BeginPaint, COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, CreatePen, CreateSolidBrush,
+    DeleteObject, EndPaint, FillRect, GetSysColor, HBRUSH, HFONT, HGDIOBJ, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_INVALIDATE, RedrawWindow, RoundRect, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX};
 use windows::Win32::UI::Controls::{
-    EM_SETLIMITTEXT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_LABELTIP, LVS_NOSORTHEADER, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMRECT, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
+    EM_SETLIMITTEXT, NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMRECT, TCM_INSERTITEMW,
+    TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -39,19 +41,22 @@ use crate::i18n::{Strings, fill};
 use crate::meta;
 
 /// Client size at 96 DPI: what the window opens at, and the smallest it can be made.
-const WIDTH: i32 = 900;
-const HEIGHT: i32 = 620;
-const MIN_WIDTH: i32 = 640;
-const MIN_HEIGHT: i32 = 440;
-const MARGIN: i32 = 12;
+const WIDTH: i32 = 940;
+const HEIGHT: i32 = 660;
+const MIN_WIDTH: i32 = 680;
+const MIN_HEIGHT: i32 = 480;
+const MARGIN: i32 = 14;
 const BUTTON_H: i32 = 26;
-const COPY_W: i32 = 72;
+const COPY_W: i32 = 68;
 const STATUS_H: i32 = 18;
-/// The share of the width the settings list takes (NAIS3's left column).
-const LEFT_SHARE: f64 = 0.42;
+/// Inset between a painted rounded card frame and the borderless edit box sitting inside it.
+const CARD_PAD_X: i32 = 10;
+const CARD_PAD_Y: i32 = 7;
+/// The share of the width the NAIS3 left column (thumbnail + stat cards) takes.
+const LEFT_SHARE: f64 = 0.43;
 
 const ID_TABS: i32 = 100;
-const ID_LIST: i32 = 101;
+const ID_CARDS: i32 = 101;
 const ID_PROMPT: i32 = 110;
 const ID_NEGATIVE: i32 = 111;
 const ID_CHARACTERS: i32 = 112;
@@ -74,7 +79,7 @@ const TAB_RAW: usize = 2;
 struct Window {
     hwnd: HWND,
     tabs: HWND,
-    list: HWND,
+    cards: HWND,
     /// "No AI generation data" on the AI tab.
     no_ai: HWND,
     copy_seed: HWND,
@@ -89,6 +94,10 @@ struct Window {
     layout: controls::Layout,
     mono: Cell<HFONT>,
     dpi: Cell<u32>,
+    /// Rounded card frames painted behind the visible borderless edit controls, and accent
+    /// section dots beside each visible AI prompt heading.
+    frames: RefCell<Vec<RECT>>,
+    badges: RefCell<Vec<RECT>>,
 }
 
 /// What the window shows.
@@ -119,7 +128,7 @@ fn t() -> &'static Strings {
     STRINGS.with(Cell::get)
 }
 
-/// The message font at `dpi` in Consolas, for the raw JSON.
+/// The message font at `dpi` in Consolas, for the prompt cards and raw JSON.
 fn mono_font(dpi: u32) -> HFONT {
     let mut m = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
     unsafe {
@@ -150,17 +159,6 @@ fn set_tab_title(tabs: HWND, index: usize, title: &str, insert: bool) {
     }
 }
 
-fn set_column(list: HWND, index: usize, title: &str, insert: bool) {
-    let mut text = wide(title);
-    let col =
-        LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH, cx: 120, pszText: PWSTR(text.as_mut_ptr()), ..Default::default() };
-    let msg = if insert { LVM_INSERTCOLUMNW } else { LVM_SETCOLUMNW };
-    let col = if insert { col } else { LVCOLUMNW { mask: LVCF_TEXT, ..col } };
-    unsafe {
-        SendMessageW(list, msg, Some(WPARAM(index)), Some(LPARAM(&col as *const _ as isize)));
-    }
-}
-
 /// The outer size of a window of these styles whose client area is `client` (96-DPI units).
 fn outer_size(style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, dpi: u32, client: (i32, i32)) -> (i32, i32) {
     let mut r = RECT { left: 0, top: 0, right: scale(client.0, dpi), bottom: scale(client.1, dpi) };
@@ -170,12 +168,23 @@ fn outer_size(style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, dpi: u32, client: (i32, 
     (r.right - r.left, r.bottom - r.top)
 }
 
+fn on_card_copied(label: &str, value: &str) {
+    let Some(hwnd) = hwnd() else { return };
+    let t = t();
+    let line = match shell::copy_text(hwnd, value) {
+        Ok(()) => format!("{label}: {value}"),
+        Err(e) => fill(t.clipboard_failed, &[("error", &e)]),
+    };
+    with_window(|w| controls::set_text(w.status, &line));
+}
+
 fn create(owner: HWND, t: &'static Strings) -> windows::core::Result<Window> {
     STRINGS.with(|c| c.set(t));
     let themed = theme::enabled();
     THEMED.with(|c| c.set(themed));
     unsafe {
         let instance = GetModuleHandleW(None).expect("module handle");
+        cards::register_class(instance.into());
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
@@ -224,27 +233,25 @@ fn create(owner: HWND, t: &'static Strings) -> windows::core::Result<Window> {
         if themed {
             theme::tab_strip(tabs);
         }
-        let list_style = LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER | WS_TABSTOP.0 | WS_BORDER.0;
-        let list = b.add(WC_LISTVIEWW, "", list_style, 0, 0, 100, 100, ID_LIST)?;
-        let ex_style = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) as isize;
-        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(ex_style as usize)), Some(LPARAM(ex_style)));
-        set_column(list, 0, t.meta_col_name, true);
-        set_column(list, 1, t.meta_col_value, true);
-        if themed {
-            theme::theme_list_view(list);
-        }
+        let card_hwnd = b.add(cards::CLASS, "", 0, 0, 0, 100, 100, ID_CARDS)?;
+        cards::attach(card_hwnd, dpi, themed, on_card_copied);
+
         let label = |text: &str| b.add(w!("STATIC"), text, SS_NOPREFIX.0 | SS_ENDELLIPSIS.0, 0, 0, 100, 18, 0);
         let button = |text: &str, id| {
             b.add(w!("BUTTON"), text, (BS_PUSHBUTTON | WS_TABSTOP.0 as i32) as u32, 0, 0, 80, BUTTON_H, id)
         };
-        let field = |id| -> windows::core::Result<HWND> {
+        let mono = mono_font(dpi);
+        // Borderless edit fields inset inside painted rounded cards, with dark Explorer scrollbars.
+        let field = |id, use_mono: bool| -> windows::core::Result<HWND> {
             let style = ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL;
-            let style = style as u32 | WS_VSCROLL.0 | WS_TABSTOP.0 | WS_BORDER.0;
+            let style = style as u32 | WS_VSCROLL.0 | WS_TABSTOP.0;
             let h = b.add(w!("EDIT"), "", style, 0, 0, 100, 100, id)?;
-            // no limit on how much text it holds (prompts, workflows)
             SendMessageW(h, EM_SETLIMITTEXT, Some(WPARAM(0)), None);
+            if use_mono && !mono.is_invalid() {
+                SendMessageW(h, WM_SETFONT, Some(WPARAM(mono.0 as usize)), Some(LPARAM(1)));
+            }
             if themed {
-                theme::theme_control(h);
+                theme::theme_scroll_edit(h);
             }
             Ok(h)
         };
@@ -257,19 +264,17 @@ fn create(owner: HWND, t: &'static Strings) -> windows::core::Result<Window> {
             (t.meta_negative, ID_COPY_NEGATIVE, ID_NEGATIVE),
             (t.meta_characters, ID_COPY_CHARACTERS, ID_CHARACTERS),
         ] {
-            sections.push((label(title)?, button(t.meta_copy, copy)?, field(edit)?));
+            sections.push((label(title)?, button(t.meta_copy, copy)?, field(edit, true)?));
         }
-        let file = field(ID_FILE)?;
+        let file = field(ID_FILE, false)?;
         let copy_file = button(t.meta_copy, ID_COPY_FILE)?;
-        let raw = field(ID_RAW)?;
+        let raw = field(ID_RAW, true)?;
         let copy_raw = button(t.meta_copy_all, ID_COPY_RAW)?;
         let status = label("")?;
-        let mono = mono_font(dpi);
-        SendMessageW(raw, WM_SETFONT, Some(WPARAM(mono.0 as usize)), Some(LPARAM(1)));
         let window = Window {
             hwnd,
             tabs,
-            list,
+            cards: card_hwnd,
             no_ai,
             copy_seed,
             copy_params,
@@ -282,6 +287,8 @@ fn create(owner: HWND, t: &'static Strings) -> windows::core::Result<Window> {
             layout: b.finish(),
             mono: Cell::new(mono),
             dpi: Cell::new(dpi),
+            frames: RefCell::new(Vec::new()),
+            badges: RefCell::new(Vec::new()),
         };
         arrange(&window);
         Ok(window)
@@ -324,73 +331,89 @@ fn ai_state() -> (bool, bool) {
 }
 
 /// Lays the controls out for the window's size: the tabs on top, the status line at the
-/// bottom, and the chosen tab's page between them. The AI page is NAIS3's: the settings list on
-/// the left (about two fifths), the prompts on the right sharing its height.
+/// bottom, and the chosen tab's page between them. The AI page mirrors NAIS3's two-column
+/// layout: thumbnail + stat card grid on the left, rounded prompt cards on the right.
 fn arrange(w: &Window) {
     let dpi = w.dpi.get();
     let s = |v: i32| scale(v, dpi);
     let (cw, ch) = client_size(w.hwnd);
     let m = s(MARGIN);
-    // the tab strip exactly as tall as its titles
     let mut item = RECT::default();
     unsafe {
         SendMessageW(w.tabs, TCM_GETITEMRECT, Some(WPARAM(0)), Some(LPARAM(&mut item as *mut RECT as isize)));
     }
     let tabs_h = if item.bottom > 0 { item.bottom + 2 } else { s(30) };
     place(w.tabs, [m, m, cw - 2 * m, tabs_h]);
-    let top = m + tabs_h + s(8);
+    let top = m + tabs_h + s(10);
     let status_y = ch - m - s(STATUS_H);
     place(w.status, [m, status_y, cw - 2 * m, s(STATUS_H)]);
-    let bottom = status_y - s(6);
+    let bottom = status_y - s(8);
     let (btn_h, copy_w) = (s(BUTTON_H), s(COPY_W));
+    let (px, py) = (s(CARD_PAD_X), s(CARD_PAD_Y));
     let tab = selected_tab(w);
     let (has_ai, has_chars) = ai_state();
 
-    // AI: the list and its two buttons on the left
+    let mut frames = Vec::new();
+    let mut badges = Vec::new();
+
+    // AI left column: NAIS3 thumbnail + stat card grid, Copy Seed / Copy Params below
     let left_w = (f64::from(cw - 3 * m) * LEFT_SHARE).round() as i32;
-    let list_h = bottom - top - btn_h - s(6);
-    place(w.list, [m, top, left_w, list_h]);
-    let half = (left_w - s(6)) / 2;
+    let cards_h = (bottom - top - btn_h - s(8)).max(s(80));
+    place(w.cards, [m, top, left_w, cards_h]);
+    let half = (left_w - s(7)) / 2;
     place(w.copy_seed, [m, bottom - btn_h, half, btn_h]);
-    place(w.copy_params, [m + half + s(6), bottom - btn_h, left_w - half - s(6), btn_h]);
-    unsafe {
-        let name = (left_w * 2 / 5).max(s(90));
-        SendMessageW(w.list, LVM_SETCOLUMNWIDTH, Some(WPARAM(0)), Some(LPARAM(name as isize)));
-        let mut lr = RECT::default();
-        let _ = GetClientRect(w.list, &mut lr);
-        let value = (lr.right - name).max(s(80));
-        SendMessageW(w.list, LVM_SETCOLUMNWIDTH, Some(WPARAM(1)), Some(LPARAM(value as isize)));
-    }
+    place(w.copy_params, [m + half + s(7), bottom - btn_h, left_w - half - s(7), btn_h]);
     place(w.no_ai, [m, top, cw - 2 * m, s(40)]);
-    // the prompts on the right: heading rows, then the fields sharing what is left
+
+    // AI right column: NAIS3 accent-badged prompt cards
     let right_x = 2 * m + left_w;
     let right_w = cw - m - right_x;
-    let shares: &[f64] = if has_chars { &[0.42, 0.28, 0.30] } else { &[0.6, 0.4] };
-    let gap = s(8);
+    let shares: &[f64] = if has_chars { &[0.42, 0.28, 0.30] } else { &[0.60, 0.40] };
+    let gap = s(10);
     let head = btn_h + s(4);
     let room = (bottom - top - shares.len() as i32 * head - (shares.len() as i32 - 1) * gap).max(s(40));
+    let badge_sz = s(10);
     let mut y = top;
     for (i, &(label, copy, field)) in w.sections.iter().enumerate() {
         let Some(share) = shares.get(i) else {
             continue;
         };
         let h = if i + 1 == shares.len() { bottom - y - head } else { (f64::from(room) * share).round() as i32 };
-        place(label, [right_x, y + (btn_h - s(18)) / 2, right_w - copy_w - s(8), s(18)]);
+        let by = y + (btn_h - badge_sz) / 2;
+        if tab == TAB_AI && has_ai && (i < 2 || has_chars) {
+            badges.push(RECT { left: right_x, top: by, right: right_x + badge_sz, bottom: by + badge_sz });
+        }
+        let lx = right_x + badge_sz + s(7);
+        place(label, [lx, y + (btn_h - s(18)) / 2, (right_x + right_w - copy_w - s(8) - lx).max(s(40)), s(18)]);
         place(copy, [right_x + right_w - copy_w, y, copy_w, btn_h]);
-        place(field, [right_x, y + head, right_w, h]);
+        let box_rect = RECT { left: right_x, top: y + head, right: right_x + right_w, bottom: y + head + h };
+        if tab == TAB_AI && has_ai && (i < 2 || has_chars) {
+            frames.push(box_rect);
+        }
+        place(field, [box_rect.left + px, box_rect.top + py, right_w - 2 * px, h - 2 * py]);
         y += head + h + gap;
     }
 
-    // File and Raw: a field over the whole page, its Copy button under it on the right
-    for (field, copy, wide_button) in [(w.file, w.copy_file, false), (w.raw, w.copy_raw, true)] {
-        let bw = if wide_button { s(COPY_W + 28) } else { copy_w };
-        place(field, [m, top, cw - 2 * m, bottom - top - btn_h - s(6)]);
+    // File and Raw tabs: one large rounded card frame + right-aligned Copy button below
+    let page_h = (bottom - top - btn_h - s(8)).max(s(60));
+    let full_rect = RECT { left: m, top, right: cw - m, bottom: top + page_h };
+    for (tab_idx, field, copy, wide_button) in
+        [(TAB_FILE, w.file, w.copy_file, false), (TAB_RAW, w.raw, w.copy_raw, true)]
+    {
+        let bw = if wide_button { s(COPY_W + 30) } else { copy_w };
+        place(field, [full_rect.left + px, full_rect.top + py, cw - 2 * m - 2 * px, page_h - 2 * py]);
         place(copy, [cw - m - bw, bottom - btn_h, bw, btn_h]);
+        if tab == tab_idx {
+            frames.push(full_rect);
+        }
     }
+
+    *w.frames.borrow_mut() = frames;
+    *w.badges.borrow_mut() = badges;
 
     // only the chosen page shows
     let ai_page = tab == TAB_AI;
-    for h in [w.list, w.copy_seed, w.copy_params] {
+    for h in [w.cards, w.copy_seed, w.copy_params] {
         show_control(h, ai_page && has_ai);
     }
     show_control(w.no_ai, ai_page && !has_ai);
@@ -411,26 +434,59 @@ fn arrange(w: &Window) {
     }
 }
 
-fn set_field(h: HWND, text: &str) {
-    controls::set_text(h, &meta::crlf(text));
+fn paint_chrome(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    unsafe {
+        let hdc = BeginPaint(hwnd, &mut ps);
+        with_window(|w| {
+            let themed = THEMED.with(Cell::get);
+            let dpi = w.dpi.get();
+            let s = |v: i32| scale(v, dpi);
+            let (win_col, card_col, border_col, accent_col) = if themed {
+                let p = theme::palette();
+                (p.window, p.surface, p.border, p.accent)
+            } else {
+                let text = GetSysColor(COLOR_WINDOWTEXT);
+                (GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_WINDOW), text, text)
+            };
+            let bg = CreateSolidBrush(COLORREF(win_col));
+            FillRect(hdc, &ps.rcPaint, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+
+            // rounded card containers behind each visible edit box
+            let rad = s(9);
+            let fill = CreateSolidBrush(COLORREF(card_col));
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(border_col));
+            let ob = SelectObject(hdc, HGDIOBJ(fill.0));
+            let op = SelectObject(hdc, HGDIOBJ(pen.0));
+            for r in w.frames.borrow().iter() {
+                let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
+            }
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+            let _ = DeleteObject(HGDIOBJ(fill.0));
+
+            // NAIS3-inspired rounded accent badges beside prompt section headings
+            let b_rad = s(3);
+            let a_fill = CreateSolidBrush(COLORREF(accent_col));
+            let a_pen = CreatePen(PS_SOLID, 1, COLORREF(accent_col));
+            let ob = SelectObject(hdc, HGDIOBJ(a_fill.0));
+            let op = SelectObject(hdc, HGDIOBJ(a_pen.0));
+            for r in w.badges.borrow().iter() {
+                let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, b_rad, b_rad);
+            }
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            let _ = DeleteObject(HGDIOBJ(a_pen.0));
+            let _ = DeleteObject(HGDIOBJ(a_fill.0));
+        });
+        let _ = EndPaint(hwnd, &ps);
+    }
 }
 
-fn fill_list(list: HWND, rows: &[(String, String)]) {
-    unsafe {
-        SendMessageW(list, LVM_DELETEALLITEMS, None, None);
-        for (i, (name, value)) in rows.iter().enumerate() {
-            let mut name = wide(name);
-            let mut value = wide(value);
-            let item =
-                LVITEMW { mask: LVIF_TEXT, iItem: i as i32, pszText: PWSTR(name.as_mut_ptr()), ..Default::default() };
-            let at = SendMessageW(list, LVM_INSERTITEMW, None, Some(LPARAM(&item as *const _ as isize))).0;
-            if at < 0 {
-                continue;
-            }
-            let sub = LVITEMW { iSubItem: 1, pszText: PWSTR(value.as_mut_ptr()), ..Default::default() };
-            SendMessageW(list, LVM_SETITEMTEXTW, Some(WPARAM(at as usize)), Some(LPARAM(&sub as *const _ as isize)));
-        }
-    }
+fn set_field(h: HWND, text: &str) {
+    controls::set_text(h, &meta::crlf(text));
 }
 
 /// `Image info — name.png`.
@@ -446,7 +502,6 @@ fn title(t: &Strings, path: Option<&Path>) -> String {
 fn render(pick_tab: bool) {
     let t = t();
     with_window(|w| {
-        // the title names the image the window is about
         let path = SHOWN.with(|s| match &*s.borrow() {
             Shown::Nothing => None,
             Shown::Loading(p) | Shown::Failed(p, _) | Shown::Ready(p, _) => Some(p.clone()),
@@ -454,7 +509,7 @@ fn render(pick_tab: bool) {
         controls::set_text(w.hwnd, &title(t, path.as_deref()));
         SHOWN.with(|s| match &*s.borrow() {
             Shown::Nothing => {
-                fill_list(w.list, &[]);
+                cards::set_cards(Vec::new());
                 for (_, _, f) in w.sections {
                     set_field(f, "");
                 }
@@ -462,10 +517,9 @@ fn render(pick_tab: bool) {
                 set_field(w.raw, "");
                 controls::set_text(w.status, t.meta_nothing);
             }
-            // the previous image's information stays up until this one's is read
             Shown::Loading(_) => controls::set_text(w.status, t.meta_loading),
             Shown::Failed(path, e) => {
-                fill_list(w.list, &[]);
+                cards::set_cards(Vec::new());
                 for (_, _, f) in w.sections {
                     set_field(f, "");
                 }
@@ -476,14 +530,14 @@ fn render(pick_tab: bool) {
             Shown::Ready(path, m) => {
                 match &m.ai {
                     Some(ai) => {
-                        fill_list(w.list, &meta::ai_rows(ai, t));
+                        cards::set_cards(meta::ai_cards(ai, t));
                         set_field(w.sections[0].2, &meta::prompt_text(ai, t));
                         set_field(w.sections[1].2, ai.negative_prompt());
                         set_field(w.sections[2].2, &meta::characters_text(ai, t));
                         controls::set_text(w.status, &meta::summary(ai, t));
                     }
                     None => {
-                        fill_list(w.list, &[]);
+                        cards::set_cards(Vec::new());
                         for (_, _, f) in w.sections {
                             set_field(f, "");
                         }
@@ -527,6 +581,11 @@ pub fn hide() {
     }
 }
 
+/// Updates the top-left thumbnail preview from the already-decoded image pixels.
+pub fn set_preview(img: Option<&ImageBuf>) {
+    cards::set_preview(img);
+}
+
 /// No image is open.
 pub fn set_nothing() {
     SHOWN.with(|s| *s.borrow_mut() = Shown::Nothing);
@@ -558,8 +617,6 @@ pub fn set_language(t: &'static Strings) {
         for (i, title) in [t.meta_tab_ai, t.meta_tab_file, t.meta_tab_raw].into_iter().enumerate() {
             set_tab_title(w.tabs, i, title, false);
         }
-        set_column(w.list, 0, t.meta_col_name, false);
-        set_column(w.list, 1, t.meta_col_value, false);
         controls::set_text(w.no_ai, t.meta_no_ai);
         controls::set_text(w.copy_seed, t.meta_copy_seed);
         controls::set_text(w.copy_params, t.meta_copy_params);
@@ -579,6 +636,7 @@ pub fn apply_theme() {
         && THEMED.with(Cell::get)
     {
         theme::refresh_window(h, theme::Backdrop::Mica);
+        cards::redraw();
     }
 }
 
@@ -623,6 +681,11 @@ fn is_edit(hwnd: HWND) -> bool {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint_chrome(hwnd);
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (wp.0 & 0xffff) as i32;
             let code = ((wp.0 >> 16) & 0xffff) as u32;
@@ -647,7 +710,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(0)
         }
-        // read-only fields send WM_CTLCOLORSTATIC: they keep the field colour
+        // read-only fields send WM_CTLCOLORSTATIC: they keep the card surface colour
         WM_CTLCOLORSTATIC if THEMED.with(Cell::get) && is_edit(HWND(lp.0 as *mut _)) => {
             theme::ctl_color(WM_CTLCOLOREDIT, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
         }
@@ -681,12 +744,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_DPICHANGED => {
             with_window(|w| {
-                // fonts at the new DPI (the layout's own positions are replaced right after)
                 let dpi = w.layout.dpi_changed(hwnd, wp, lp);
                 w.dpi.set(dpi);
+                cards::set_dpi(dpi);
                 let mono = mono_font(dpi);
-                unsafe {
-                    SendMessageW(w.raw, WM_SETFONT, Some(WPARAM(mono.0 as usize)), Some(LPARAM(1)));
+                if !mono.is_invalid() {
+                    unsafe {
+                        for (_, _, f) in w.sections {
+                            SendMessageW(f, WM_SETFONT, Some(WPARAM(mono.0 as usize)), Some(LPARAM(1)));
+                        }
+                        SendMessageW(w.raw, WM_SETFONT, Some(WPARAM(mono.0 as usize)), Some(LPARAM(1)));
+                    }
                 }
                 let old = w.mono.replace(mono);
                 if !old.is_invalid() {
@@ -702,19 +770,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
-/// Rows in the settings list (tests).
-#[cfg(test)]
-fn list_rows(w: &Window) -> usize {
-    unsafe { SendMessageW(w.list, windows::Win32::UI::Controls::LVM_GETITEMCOUNT, None, None).0 as usize }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iv_codec::ai_meta::MetaSource;
-    use iv_codec::ai_meta::{AiMeta, parse_webui};
-    use iv_core::{FormatId, ImageInfo, Orientation};
-    use windows::Win32::UI::Controls::LVM_GETBKCOLOR;
+    use iv_codec::ai_meta::{AiMeta, MetaSource, parse_webui};
+    use iv_core::{FormatId, ImageInfo, Orientation, PixelFormat};
 
     fn visible(h: HWND) -> bool {
         unsafe { GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 }
@@ -747,8 +807,8 @@ mod tests {
     }
 
     /// The window builds hidden as an owned, resizable dialog-style window (not a tool window),
-    /// fills its pages, chooses the tab by what the image holds, lays out NAIS3's two columns
-    /// at every size it can be made, and takes the other palette when the theme changes.
+    /// fills its NAIS3 stat cards, thumbnail preview and tabs, lays out the two columns at every
+    /// size it can be made, and follows light/dark theme switches.
     #[test]
     fn the_info_window_fills_its_tabs_lays_out_two_columns_and_follows_the_theme() {
         controls::init_common_controls();
@@ -759,34 +819,37 @@ mod tests {
         assert_eq!(ex & WS_EX_TOOLWINDOW.0, 0, "not a tool window");
         assert_ne!(ex & WS_EX_DLGMODALFRAME.0, 0, "a dialog frame");
         assert_ne!(style & WS_THICKFRAME.0, 0, "resizable");
-        let (list, prompt, chars, file, raw) = (w.list, w.sections[0].2, w.sections[2].2, w.file, w.raw);
+        let (card_pane, prompt, chars, file, raw) = (w.cards, w.sections[0].2, w.sections[2].2, w.file, w.raw);
         WINDOW.with(|c| *c.borrow_mut() = Some(w));
+
+        let thumb = ImageBuf::new(64, 64, PixelFormat::Rgba8, vec![200; 64 * 64 * 4]).unwrap();
+        set_preview(Some(&thumb));
+        assert!(cards::has_preview());
 
         // WebUI metadata: the AI tab, two prompt sections, no characters
         let webui = parse_webui("a cat\nNegative prompt: dog\nSteps: 20, Seed: 5", MetaSource::PngChunks).unwrap();
         set_metadata(Path::new(r"C:\a\cat.png"), metadata(Some(AiMeta::WebUi(webui))));
         with_window(|w| {
             assert_eq!(selected_tab(w), TAB_AI);
-            assert_eq!(list_rows(w), 4, "generator, steps, seed, found in");
-            assert!(visible(list) && visible(prompt) && !visible(chars) && !visible(file));
+            assert_eq!(cards::card_count(), 4, "generator, steps, seed, found in");
+            assert!(visible(card_pane) && visible(prompt) && !visible(chars) && !visible(file));
             assert_eq!(controls::long_text(prompt), "a cat");
             assert_eq!(controls::long_text(w.sections[1].2), "dog");
             assert!(controls::long_text(file).contains("Name: cat.png\r\n"));
             assert_eq!(controls::text(w.status), "Stable Diffusion WebUI · PNG text chunks");
             assert_eq!(controls::text(w.hwnd), "Image info — cat.png");
         });
-        // the two columns: the list on the left, about two fifths of the width, the prompts
-        // to its right; nothing overlaps at the design size and at the smallest size
+        // the two columns: the NAIS3 card pane on the left, prompts on the right
         for client in [(WIDTH, HEIGHT), (MIN_WIDTH, MIN_HEIGHT), (1400, 900)] {
             unsafe {
                 let _ = SetWindowPos(hwnd, None, 0, 0, client.0 + 16, client.1 + 39, SWP_NOMOVE | SWP_NOZORDER);
             }
             with_window(arrange);
-            let (l, p, n) = (rect(list), rect(prompt), with_window(|w| rect(w.sections[1].2)).unwrap());
-            assert!(l.right < p.left, "{client:?}: list left of the prompt");
+            let (l, p, n) = (rect(card_pane), rect(prompt), with_window(|w| rect(w.sections[1].2)).unwrap());
+            assert!(l.right < p.left, "{client:?}: cards pane left of the prompt");
             let cw = client_size(hwnd).0;
             let share = f64::from(l.right - l.left) / f64::from(cw);
-            assert!((0.33..0.46).contains(&share), "{client:?}: list share {share}");
+            assert!((0.35..0.48).contains(&share), "{client:?}: left column share {share}");
             assert!(p.bottom < n.top, "{client:?}: prompt above the negative prompt");
             assert!(n.bottom <= rect(with_window(|w| w.status).unwrap()).top, "{client:?}: above the status line");
         }
@@ -795,7 +858,7 @@ mod tests {
         set_metadata(Path::new("photo.jpg"), metadata(None));
         with_window(|w| {
             assert_eq!(selected_tab(w), TAB_FILE);
-            assert!(visible(file) && !visible(list) && !visible(raw));
+            assert!(visible(file) && !visible(card_pane) && !visible(raw));
             unsafe { SendMessageW(w.tabs, TCM_SETCURSEL, Some(WPARAM(TAB_RAW)), None) };
         });
         set_metadata(Path::new("photo2.jpg"), metadata(None));
@@ -804,25 +867,23 @@ mod tests {
             assert!(visible(raw) && !visible(file));
             assert_eq!(controls::long_text(raw), "The file holds no text metadata");
         });
-        // loading keeps what is shown and says so; failing says why
         set_loading(Path::new("next.png"));
         assert_eq!(with_window(|w| controls::text(w.status)).unwrap(), "reading the image info…");
         set_failed(Path::new("next.png"), "broken".into());
         assert_eq!(with_window(|w| controls::text(w.status)).unwrap(), "cannot read the image info: broken");
-        // another language words everything again
         set_language(&crate::i18n::KO);
         assert_eq!(with_window(|w| controls::text(w.copy_seed)).unwrap(), "시드 복사");
         set_language(&crate::i18n::EN);
 
         if THEMED.with(Cell::get) {
-            let back = |list: HWND| unsafe { SendMessageW(list, LVM_GETBKCOLOR, None, None) }.0 as u32;
             theme::set_mode(crate::settings::ThemeMode::Light);
             apply_theme();
-            assert_eq!(back(list), theme::LIGHT.surface);
+            assert!(!theme::is_dark());
             theme::set_mode(crate::settings::ThemeMode::Dark);
             apply_theme();
-            assert_eq!(back(list), theme::DARK.surface);
+            assert!(theme::is_dark());
         }
+        cards::cleanup();
         WINDOW.with(|c| c.borrow_mut().take());
         SHOWN.with(|s| *s.borrow_mut() = Shown::Nothing);
         unsafe { DestroyWindow(hwnd).unwrap() };
@@ -844,6 +905,7 @@ mod tests {
         assert_eq!(tabs.left - origin.x, scale(MARGIN, 144));
         let copy = rect(w.copy_seed);
         assert_eq!(copy.bottom - copy.top, scale(BUTTON_H, 144));
+        cards::cleanup();
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 }

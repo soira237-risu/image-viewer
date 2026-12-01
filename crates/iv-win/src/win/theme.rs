@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GCLP_HBRBACKGROUND, GWL_STYLE, GetClassNameW, GetClientRect, GetWindowLongW, GetWindowTextW, SM_CXMENUCHECK,
     SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetClassLongPtrW, SystemParametersInfoW,
     WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETFONT, WM_NOTIFY,
-    WM_PAINT,
+    WM_PAINT, WS_HSCROLL, WS_VSCROLL,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR, w};
 
@@ -340,8 +340,8 @@ pub fn apply_menu_theme(mode: ThemeMode) {
     }
 }
 
-/// Gives a combo box (and its drop-down list) or an edit field the palette's theme: Windows'
-/// dark one in the dark palette, the standard one in the light palette.
+/// Gives a combo box (and its drop-down list) or a single-line edit field the palette's theme:
+/// Windows' dark one in the dark palette, the standard one in the light palette.
 pub fn theme_control(hwnd: HWND) {
     let dark = is_dark();
     unsafe {
@@ -351,6 +351,15 @@ pub fn theme_control(hwnd: HWND) {
             let list = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
             let _ = SetWindowTheme(info.hwndList, list, PCWSTR::null());
         }
+    }
+}
+
+/// Gives a scrollable multi-line edit field Windows' dark scroll bars in the dark palette and
+/// standard Explorer scroll bars in the light palette (`DarkMode_CFD` leaves scroll bars light).
+pub fn theme_scroll_edit(hwnd: HWND) {
+    let dark = is_dark();
+    unsafe {
+        let _ = SetWindowTheme(hwnd, if dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, PCWSTR::null());
     }
 }
 
@@ -391,7 +400,15 @@ fn class_of(hwnd: HWND) -> String {
 
 unsafe extern "system" fn retheme_child(child: HWND, _: LPARAM) -> BOOL {
     match class_of(child).to_ascii_lowercase().as_str() {
-        "edit" | "combobox" => theme_control(child),
+        "edit" => {
+            let style = unsafe { GetWindowLongW(child, GWL_STYLE) } as u32;
+            if style & (WS_VSCROLL.0 | WS_HSCROLL.0) != 0 {
+                theme_scroll_edit(child);
+            } else {
+                theme_control(child);
+            }
+        }
+        "combobox" => theme_control(child),
         "syslistview32" => theme_list_view(child),
         "msctls_progress32" => theme_progress(child),
         _ => {}

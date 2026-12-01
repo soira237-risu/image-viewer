@@ -410,3 +410,27 @@ fn a_pq_png_is_reported_as_hdr() {
     w.finish().unwrap();
     assert_eq!(meta("pq.png", out, None).hdr, Some(HdrKind::Pq));
 }
+
+#[test]
+fn lossy_webp_with_lossless_alph_chunk_keeps_stealth_metadata() {
+    // NovelAI / NAIS3 WebP converters store lossy VP8 colour + lossless ALPH chunk containing
+    // stealth_pngcomp in the alpha LSBs. `read_container` must treat ALPH as stealth-capable.
+    let json = stealth_json().replace("한국어 ", "");
+    let img = ImageBuf::new(W, H, PixelFormat::Rgba8, pixels()).unwrap();
+    let gz = gzip(&json);
+    let marked = embed_stealth(&img, "stealth_pngcomp", &gz, false).unwrap();
+    let lossy_bytes = webp::Encoder::from_rgba(marked.data(), W, H).encode(85.0).to_vec();
+    // Verify the encoded file actually uses VP8 + ALPH (lossy colour, lossless alpha).
+    assert!(lossy_bytes.windows(4).any(|w| w == b"ALPH"), "lossy RGBA webp carries ALPH chunk");
+    assert!(lossy_bytes.windows(4).any(|w| w == b"VP8 "), "lossy RGBA webp uses VP8 frame");
+
+    // Both decoded-from-file (None) and pre-decoded pixels (Some) must extract full NovelAI metadata.
+    for pre in [None, Some(&marked)] {
+        let m = meta("nai_lossy_alpha.webp", lossy_bytes.clone(), pre);
+        let n = novelai(&m);
+        assert_eq!(n.source_kind, MetaSource::StealthAlpha);
+        assert_eq!(n.seed, Some(3_141_592_653));
+        assert_eq!(n.steps, Some(28));
+        assert_eq!(n.character_prompts.len(), 2);
+    }
+}

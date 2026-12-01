@@ -94,6 +94,82 @@ fn novelai_rows(m: &NovelAiMeta, t: &Strings) -> Vec<(String, String)> {
     rows
 }
 
+/// One stat card in the NAIS3-style left column grid. `wide` cards span both columns (long
+/// strings like the model name or vibe transfer summary).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatCard {
+    pub label: String,
+    pub value: String,
+    pub wide: bool,
+}
+
+/// The settings arranged as NAIS3-style stat cards: compact 2-column parameters first (Seed,
+/// Steps, CFG, CFG Rescale, Sampler, Schedule, Resolution, Quality, UC Preset, Variety+ …), then
+/// full-width cards (Model, Vibes, Source) at the bottom.
+pub fn ai_cards(ai: &AiMeta, t: &Strings) -> Vec<StatCard> {
+    match ai {
+        AiMeta::NovelAi(m) => {
+            let mut compact = Vec::new();
+            let mut wide = Vec::new();
+            let add = |target: &mut Vec<StatCard>, name: &str, value: Option<String>, is_wide: bool| {
+                if let Some(v) = value.filter(|v| !v.is_empty()) {
+                    target.push(StatCard { label: name.to_string(), value: v, wide: is_wide });
+                }
+            };
+            add(&mut compact, t.meta_seed, m.seed.map(|v| v.to_string()), false);
+            add(&mut compact, t.meta_steps, m.steps.map(|v| v.to_string()), false);
+            add(&mut compact, t.meta_cfg, m.cfg_scale.map(decimal), false);
+            add(&mut compact, t.meta_cfg_rescale, m.cfg_rescale.map(decimal), false);
+            add(&mut compact, t.meta_sampler, m.sampler.clone(), false);
+            add(&mut compact, t.meta_schedule, m.noise_schedule.clone(), false);
+            add(&mut compact, t.meta_resolution, m.width.zip(m.height).map(|(w, h)| format!("{w} × {h}")), false);
+            add(&mut compact, t.meta_quality, m.quality_toggle.map(|v| on_off(v, t).to_string()), false);
+            add(&mut compact, t.meta_uc_preset, m.uc_preset.map(|v| uc_preset(v, t)), false);
+            if m.variety {
+                add(&mut compact, t.meta_variety, Some(on_off(true, t).to_string()), false);
+            }
+            if let (Some(s), Some(d)) = (m.smea, m.smea_dyn)
+                && (s || d)
+            {
+                add(&mut compact, t.meta_smea, Some(format!("{} / {}", on_off(s, t), on_off(d, t))), false);
+            }
+            if m.transparent_bg == Some(true) {
+                add(&mut compact, t.meta_transparent, Some(on_off(true, t).to_string()), false);
+            }
+            add(&mut wide, t.meta_model, m.model.clone(), true);
+            if !m.vibes.is_empty() {
+                let opt = |v: Option<f64>| v.map_or_else(|| "–".to_string(), decimal);
+                let vibes = m
+                    .vibes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        fill(
+                            t.meta_vibe_entry,
+                            &[
+                                ("n", &(i + 1).to_string()),
+                                ("strength", &opt(v.strength)),
+                                ("info", &opt(v.info_extracted)),
+                            ],
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                add(&mut wide, t.meta_vibes, Some(vibes), true);
+            }
+            compact.extend(wide);
+            compact
+        }
+        _ => ai_rows(ai, t)
+            .into_iter()
+            .map(|(label, value)| {
+                let wide = value.len() > 24 || label == t.meta_model;
+                StatCard { label, value, wide }
+            })
+            .collect(),
+    }
+}
+
 /// The settings as name / value rows for the list on the left of the AI tab.
 pub fn ai_rows(ai: &AiMeta, t: &Strings) -> Vec<(String, String)> {
     match ai {
