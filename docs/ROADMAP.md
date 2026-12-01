@@ -10,12 +10,13 @@
 - [x] GitHub Actions `actions/upload-artifact`를 Node 24 지원 버전(`v7`)으로 갱신
 - [x] 병합 완료된 구 브랜치 및 깨끗한 워크트리 정리
 
-## 2단계: `iv-win` UI 구조 리팩터링 · Win11 다크/Mica·Acrylic 통일 (진행 완료 / 일부 후속)
+## 2단계: `iv-win` UI 구조 리팩터링 · Win11 다크/Mica·Acrylic 통일 (완료)
 
 - [x] `crates/iv-win/src/win/app.rs`(3,212줄)를 5개 서브모듈(`mod`, `aux_windows`, `editing`, `actions`, `render`)로 분할
+- [x] `crates/iv-win/src/win/batch_window.rs`(2,070줄)를 7개 서브모듈(`mod`, `create`, `layout`, `list`, `preview`, `form`, `wndproc` + `tests/`)로 분할
 - [x] Win11 DWM 창 장식 통합(`theme::style_window`: Mica/Acrylic 백드롭, 둥근 모서리, 메인 창 제목 표시줄 배경색 실시간 연동, 다크 컨텍스트 메뉴)
 - [x] 편집 패널(`panel.rs`) · 단축키 도움말(`help.rs`) 다크 룩 통일 및 WinUI 3 스타일 커스텀 트랙바(슬라이더) 적용
-- [ ] (후속) `crates/iv-win/src/win/batch_window.rs` 모듈 분리 및 메인 뷰어 CPU 플로팅 HUD(`tiny-skia`) 검토
+- [x] 메인 뷰어 반투명 Acrylic 스타일 CPU 플로팅 HUD(`hud.rs`, 하단 캡슐 바·좌우 화살표·HDR 배지·`floating_hud` 설정 토글)
 
 ## 3단계: 실생활 HDR · 광색역 완성 (`v0.5.0` 목표)
 
