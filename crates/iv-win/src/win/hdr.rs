@@ -180,14 +180,26 @@ impl Output {
     }
 }
 
-/// What `monitor` reports when it is in HDR mode (not merely colour-managed SDR).
-fn hdr_monitor(monitor: HMONITOR) -> Option<HdrMonitor> {
+/// The GDI device name of `monitor` (`\\.\DISPLAY1`), without the terminating nul.
+pub fn device_name(monitor: HMONITOR) -> Option<Vec<u16>> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
         return None;
     }
-    let device = &info.szDevice[..info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len())];
+    let d = &info.szDevice;
+    Some(d[..d.iter().position(|&c| c == 0).unwrap_or(d.len())].to_vec())
+}
+
+/// Advanced colour bit: on (HDR, or automatic colour management of an SDR monitor).
+const ADVANCED_COLOUR_ENABLED: u32 = 0b10;
+/// Advanced colour bit: wide colour enforced (an SDR monitor with automatic colour management,
+/// not HDR).
+const WIDE_COLOUR_ENFORCED: u32 = 0b100;
+
+/// The display configuration path of the monitor whose GDI device is `device`, and its advanced
+/// colour bits.
+fn advanced_colour_bits(device: &[u16]) -> Option<(DISPLAYCONFIG_PATH_INFO, u32)> {
     let path = active_paths().into_iter().find(|p| source_name(p).is_some_and(|n| n == device))?;
     let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
         header: header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(
@@ -199,10 +211,20 @@ fn hdr_monitor(monitor: HMONITOR) -> Option<HdrMonitor> {
     if unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } != 0 {
         return None;
     }
-    // bit 1: advanced colour enabled; bit 2: wide colour enforced (an SDR monitor with automatic
-    // colour management, not HDR)
-    let bits = unsafe { color.Anonymous.value };
-    if bits & 0b10 == 0 || bits & 0b100 != 0 {
+    Some((path, unsafe { color.Anonymous.value }))
+}
+
+/// Whether Windows composes the monitor whose GDI device is `device` in advanced colour: HDR
+/// mode, or automatic colour management of an SDR monitor. Windows then converts what the window
+/// shows from sRGB to the monitor itself, so pixels must stay sRGB.
+pub fn advanced_colour(device: &[u16]) -> bool {
+    advanced_colour_bits(device).is_some_and(|(_, bits)| bits & ADVANCED_COLOUR_ENABLED != 0)
+}
+
+/// What `monitor` reports when it is in HDR mode (not merely colour-managed SDR).
+fn hdr_monitor(monitor: HMONITOR) -> Option<HdrMonitor> {
+    let (path, bits) = advanced_colour_bits(&device_name(monitor)?)?;
+    if bits & ADVANCED_COLOUR_ENABLED == 0 || bits & WIDE_COLOUR_ENFORCED != 0 {
         return None;
     }
     let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {

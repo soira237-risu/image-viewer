@@ -18,11 +18,11 @@
 - [x] 편집 패널(`panel.rs`) · 단축키 도움말(`help.rs`) 다크 룩 통일 및 WinUI 3 스타일 커스텀 트랙바(슬라이더) 적용
 - [x] 메인 뷰어 반투명 Acrylic 스타일 CPU 플로팅 HUD(`hud.rs`, 하단 캡슐 바·좌우 화살표·HDR 배지·`floating_hud` 설정 토글)
 
-## 3단계: 실생활 HDR · 광색역 완성 (`v0.5.0` 목표)
+## 3단계: 실생활 HDR · 광색역 완성 (완료)
 
 - [x] **3-1**: 10/12-bit PQ · HLG AVIF(`colr`/`nclx`) 및 PNG `cICP` HDR 출력 지원 (`iv-codec/src/cicp.rs`, 광색역 SDR 코드 포인트는 만든 ICC로 색 관리)
 - [x] **3-2**: Ultra HDR JPEG (ISO 21496-1 Gain Map) 파싱 및 `HdrGain` 경로 연동 (`iv-codec/src/ultrahdr.rs`, MPF·XMP `hdrgm`·ISO 이진, 잘못된 게인맵은 SDR JPEG 그대로)
-- [ ] **3-3**: Windows 모니터 ICC 프로필 기반 광색역(Display P3 · Adobe RGB) 색 관리
+- [x] **3-3**: Windows 모니터 ICC 프로필 기반 광색역(Display P3 · Adobe RGB) 색 관리 (`iv-codec` `DisplayProfile`·`to_display`, `iv-win/src/win/monitor_icc.rs`, 화면 전용: 저장·변환·썸네일은 sRGB 그대로, 모니터가 HDR·자동 색 관리면 Windows에 맡김)
 
 ## 4단계: 배포 경량화 · 편의 기능 고도화 (선택)
 

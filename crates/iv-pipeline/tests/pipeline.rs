@@ -984,3 +984,95 @@ fn an_image_too_large_to_open_says_so() {
         }
     }
 }
+
+/// A 64×64 PNG of one colour, tagged with `icc` when given.
+fn write_tagged_png(path: &Path, px: [u8; 3], icc: Option<Vec<u8>>) {
+    use image::ImageEncoder;
+    let data: Vec<u8> = std::iter::repeat_n(px, (SIDE * SIDE) as usize).flatten().collect();
+    let mut out = Vec::new();
+    let mut enc = image::codecs::png::PngEncoder::new(&mut out);
+    if let Some(icc) = icc {
+        enc.set_icc_profile(icc).unwrap();
+    }
+    enc.write_image(&data, SIDE, SIDE, image::ExtendedColorType::Rgb8).unwrap();
+    std::fs::write(path, out).unwrap();
+}
+
+fn display(profile: moxcms::ColorProfile) -> Option<Arc<iv_codec::DisplayProfile>> {
+    Some(Arc::new(iv_codec::DisplayProfile::from_icc(&profile.encode().unwrap()).unwrap()))
+}
+
+fn near(a: &[u8], b: [u8; 4], tol: i32) -> bool {
+    a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= tol)
+}
+
+#[test]
+fn a_new_monitor_profile_converts_the_pixels_and_drops_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let untagged = dir.path().join("untagged.png");
+    let p3_file = dir.path().join("p3.png");
+    write_tagged_png(&untagged, [255, 0, 0], None);
+    write_tagged_png(&p3_file, [255, 0, 0], Some(moxcms::ColorProfile::new_display_p3().encode().unwrap()));
+    let (p, rx) = pipeline(u64::MAX, 1);
+
+    // an sRGB monitor (no profile): sRGB red as it is, P3 red clipped to sRGB red
+    assert!(p.display_profile().is_none());
+    p.request(&untagged, &[]);
+    assert_eq!(&ready_for(&rx, &untagged).image.data()[..4], &[255, 0, 0, 255]);
+    p.request(&p3_file, &[]);
+    assert!(near(&ready_for(&rx, &p3_file).image.data()[..4], [255, 0, 0, 255], 1));
+    settle(&p);
+    assert_eq!(p.stats().cached, 2);
+
+    // the window moved onto a Display P3 monitor
+    assert!(p.set_display_profile(display(moxcms::ColorProfile::new_display_p3())));
+    assert_eq!(p.stats().cached, 0, "pixels converted for the old monitor are dropped");
+    assert_eq!(p.stats().used_bytes, 0);
+    assert!(p.cached(&untagged).is_none());
+    // the same profile again (read anew, same bytes) is no change
+    assert!(!p.set_display_profile(display(moxcms::ColorProfile::new_display_p3())));
+
+    assert!(p.request(&untagged, &[]).is_none(), "decoded again for the new monitor");
+    let shown = ready_for(&rx, &untagged);
+    assert!(near(&shown.image.data()[..4], [234, 51, 35, 255], 3), "sRGB red on P3: {:?}", &shown.image.data()[..4]);
+    assert!(shown.color_managed);
+    p.request(&p3_file, &[]);
+    assert_eq!(&ready_for(&rx, &p3_file).image.data()[..4], &[255, 0, 0, 255], "P3 red keeps its full gamut");
+
+    // back onto an sRGB monitor: its profile counts as none
+    assert!(p.set_display_profile(display(moxcms::ColorProfile::new_srgb())));
+    assert!(p.display_profile().is_none());
+    assert!(!p.set_display_profile(None));
+    p.request(&untagged, &[]);
+    assert_eq!(&ready_for(&rx, &untagged).image.data()[..4], &[255, 0, 0, 255]);
+}
+
+/// A decode running for the old monitor when the profile changes is dropped: the image is
+/// decoded again for the new one, and the old pixels are never announced or cached.
+#[test]
+fn a_decode_for_the_old_monitor_is_never_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("held-red.png");
+    write_tagged_png(&file, [255, 0, 0], None);
+    let (p, rx, gate) = gated_pipeline("held", u64::MAX, 1);
+
+    p.request(&file, &[]);
+    gate.wait_for(1);
+    assert!(p.set_display_profile(display(moxcms::ColorProfile::new_display_p3())));
+    // the viewer asks for the image on screen again: a decode for the new monitor starts
+    assert!(p.request(&file, &[]).is_none());
+    gate.wait_for(2);
+    gate.open();
+    let shown = ready_for(&rx, &file);
+    assert!(near(&shown.image.data()[..4], [234, 51, 35, 255], 3), "{:?}", &shown.image.data()[..4]);
+    settle(&p);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while p.stats().reserved_bytes != 0 {
+        assert!(Instant::now() < deadline, "{:?}", p.stats());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(readies(&rx).is_empty(), "the decode for the old monitor is not announced");
+    let cached = p.cached(&file).expect("the new decode is cached");
+    assert!(near(&cached.image.data()[..4], [234, 51, 35, 255], 3), "the cache holds the new monitor's pixels");
+}

@@ -33,6 +33,7 @@ pub use builtin::jxl::{JxlOxideDecoder, header_orientation as jxl_orientation, r
 pub use builtin::svg::SvgDecoder;
 #[cfg(windows)]
 pub use builtin::wic::WicDecoder;
+pub use color::DisplayProfile;
 pub use decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo};
 pub use registry::{Identified, Registry};
 

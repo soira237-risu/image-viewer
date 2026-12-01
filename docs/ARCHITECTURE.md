@@ -558,13 +558,23 @@ GPU를 쓰는 순간 드라이버(AMD `amdxc64.dll` 등)가 100 MB대 바닥을 
 - 실패하지 않음: 게인맵이 없음·잘림(EOI 없음)·JPEG이 아님·메타데이터가 없음/말이 안 됨·`BaseRenditionIsHDR` 참이면 게인 없이 SDR JPEG 그대로. 파이프라인은 이미 8비트인 그림에 디코더가 준 게인을 크기가 맞으면 그대로 둠(전에는 `None`으로 덮였음 — 이 수정 없이는 파이프라인 시험이 실패함을 확인)
 - 시험: 단위(PQ 0 → 0, 0.5807 → 1.0, 1.0 → 49.26, 100·1000 nits 표값, 왕복; HLG 0.75 → 1.0, 1.0 → 4.93, 단조; BT.2020·P3 → 709 행렬과 휘도 계수; 좁은 범위; 시퀀스 헤더 읽기와 잘림; `rematrix` 왕복; `nclx` 읽기; ISO·XMP 파싱과 잘못된 값; MPF 항목; JPEG 끝 찾기; 보간·오프셋·최대 밝기). 통합(`iv-codec/tests/hdr.rs`, 시험 중에 만든 파일): 16비트 PQ·HLG PNG(probe 32비트, SDR 흰색 1.0·1000 nits·BT.2020 빨강 → 709, SDR 곡선의 게인 > 4), sRGB·P3 `cICP`, rav1e로 만든 10비트 4:4:4 PQ·HLG AVIF(시퀀스 헤더와 `nclx`가 같음 / 시퀀스는 지정 없음 + `nclx` / `nclx` 없음 / `nclx`가 sRGB), Ultra HDR(XMP + MPF, ISO만 + MPF 없음, 37×21에 10×6 게인맵, 잘림·MPF가 밖/안을 가리킴·메타데이터 없음/모순·HDR 기본·쓰레기 게인맵). 파이프라인: Ultra HDR은 픽셀이 평범한 디코드와 바이트 동일 + 게인 4배, PQ PNG는 8비트 + 게인(빛 왕복 3% 안)
 
+### 모니터 ICC 프로필 (2026-12-01, 로드맵 3-3)
+
+- 변환 (`iv-codec/src/color.rs`): `DisplayProfile::from_icc`가 모니터 프로필을 moxcms로 읽음 — RGB가 아니거나 읽을 수 없거나 그쪽으로 변환을 만들 수 없으면 `None`(sRGB). sRGB와 대표색 125개가 ±1 안이면 `is_srgb`로 표시해 없는 것과 같게 취급. `to_display(decoded, target)`: 대상이 없거나 sRGB면 `to_srgb`와 똑같음. 있으면 파일의 RGB 프로필(없거나 못 쓰면 sRGB로 간주)에서 모니터 프로필로 8/16비트 **한 번에**(sRGB를 거치지 않아 P3 → Adobe RGB에서 sRGB 밖의 초록이 잘리지 않음, 시험), 둘이 항등이면 변환 없음(P3 사진 + P3 모니터는 버퍼 그대로). 부동소수 픽셀은 건너뛰고 파이프라인이 톤매핑한 sRGB 8비트를 `image_to_display`로 모니터 공간에. 빠른 미리 보기도 probe의 프로필로 같은 변환
+- 디코드 경로: `Registry::decode_for_display(src, cancel, Option<&DisplayProfile>)`(`decode`는 `None`으로 부름). 저장·변환·일괄 변환은 `decode_unmanaged`(+ 필요하면 `image_to_srgb`), 탐색기 썸네일·`iv bench`는 `decode` → 모니터 프로필은 화면에만 닿음
+- 파이프라인: `set_display_profile(Option<Arc<DisplayProfile>>) -> bool`. sRGB 프로필은 `None`으로, ICC 바이트가 같으면 아무 일 없음(`false`). 바뀌면 세대 번호 증가, 캐시 비움, 진행 중 디코드 토큰을 취소하고 `in_flight`에서 뺌(다시 요청하면 새 디코드가 시작). 작업은 시작할 때 프로필과 세대를 가져가고, 끝났을 때 세대가 다르면 알리지도 캐시하지도 않음
+- 모니터 조회 (`iv-win/src/win/monitor_icc.rs`): `GetMonitorInfoW`(`MONITORINFOEXW`)로 GDI 장치 이름 → `hdr::advanced_colour`(디스플레이 구성의 advanced color 켜짐 = HDR 모드 또는 SDR 자동 색 관리)면 Windows가 창의 sRGB 출력을 모니터에 맞추므로 sRGB(이중 색 관리 방지) → 아니면 `CreateDCW(장치)` + `GetICMProfileW` + `DeleteDC`로 프로필 경로. `GetICMProfileW`는 `windows` 크레이트의 `Win32_UI_ColorSystem` 기능에 있어 기능을 켜지 않고 gdi32.dll(System32만)에서 `GetProcAddress`로 찾음(Cargo.toml·Cargo.lock 그대로). 파일은 16 MiB까지 읽고 (장치, 경로)별로 기억. 조회 0.1 ms 안팎(이 PC, HDR 모드)
+- 연결: 시작 시 창을 만들기 전, 창이 놓일 직사각형의 모니터로 조회한 뒤 첫 디코드 시작(디코드를 다시 하지 않도록). 창을 만든 뒤 실제 모니터로 다시 확인(같으면 아무 일 없음), `WM_MOVE`에서 모니터가 바뀌었을 때, `WM_DISPLAYCHANGE`(모니터·HDR·색 관리 변경)에서는 기억을 지우고 다시. 프로필이 바뀌면 `--trace`에 남기고 지금 이미지를 다시 요청: 화면의 픽셀은 낡은 것으로 표시한 채 그대로(깜박임 없음, 배율·편집 유지), 두 쪽 보기의 옆 쪽도 새 디코드가 오면 바꿈
+- 시험: `iv-codec/tests/color.rs`(P3 사진 + P3 모니터 = 항등, 프로필 없는 빨강 → P3 (234,51,35), P3 → Adobe RGB 한 번 = moxcms 기준 ±1이고 sRGB 경유와 다름, 16비트, 못 쓰는 프로필(빈·쓰레기·잘림·흑백) → sRGB, `image_to_srgb`·`decode`는 sRGB 그대로, 미리 보기 변환), `iv-pipeline/tests/pipeline.rs`(프로필 변경 → 캐시 비움·변환된 픽셀·같은 바이트는 변경 없음·sRGB 프로필 = 없음, 진행 중이던 옛 모니터 디코드는 알리지 않고 새 디코드가 캐시됨), `iv-win`(주 모니터 조회 — 패닉 없음·같은 모니터 다시는 아무 일 없음·`forget` 뒤 다시, 쓰레기·없는 파일·Windows의 sRGB·CMYK 프로필 → sRGB, 없는 장치, App에서 직접 만든 P3 원색 프로필로 바꾸면 화면 유지 + 다시 디코드 + 빨강이 좁아짐 + sRGB로 돌아오기)
+- 실제 실행(`--no-activate --trace --settings 임시`): 시작 4 ms에 `monitor colour: \\.\DISPLAY1 in advanced colour (HDR or automatic), Windows manages it (looked up in 0.1 ms)`, 창을 만든 뒤 같은 모니터 확인은 줄 없음. 이 PC의 주 모니터는 HDR 모드라 광색역 변환 경로는 실제 모니터로는 확인하지 못함(`GetICMProfileW`는 `sRGB Color Space Profile.icm`을 돌려줌 — 시험 출력)
+
 ### 남은 일 (다음 단계 후보)
 
 - 폴더 감시: 보고 있는 폴더에 다른 프로그램이 파일을 넣거나 지우면 목록 갱신 (지금은 폴더를 다시 열어야 반영)
 - AVIF `clap` 자르기
 - 실제 카메라 RAW 파일로 WIC 경로 검증 (샘플 필요)
 - RAR/CBR (unRAR 라이선스 확인 후)
-- 모니터 ICC 프로파일
+- 모니터 ICC: 일괄 변환 창의 미리 보기·목록 썸네일은 아직 sRGB 그대로, 색 프로필만 바꾸고 디스플레이 구성은 그대로인 경우(Windows가 `WM_DISPLAYCHANGE`를 보내지 않음)는 창을 옮기거나 다시 열어야 반영, 창이 두 모니터에 걸치면 더 많이 겹친 쪽 기준
 - HDR: HEIC의 PQ/HLG와 게인맵(WIC 경로), 실제 휴대폰 Ultra HDR·HDR AVIF 표본으로 확인(지금은 합성 파일만), 게인맵 가중치(`HDRCapacityMin/Max`)를 따르는 화면 맞춤, 게인맵 JPEG을 편집해 저장하면 게인맵은 빠짐, 부동소수 애니메이션의 HDR 출력, 처음 스왑 체인을 만드는 동안(수십 ms, 새 실행 파일의 첫 실행에서는 드라이버 준비로 약 3 초) UI 스레드가 기다림
 - 애니메이션 WebP/AVIF/JPEG XL로 변환
 - 절반보다 덜 줄이는 맞춤(3840×2400을 4K 화면에)은 여전히 원본에서 리샘플: 22 ms. 리샘플러 임시 버퍼를 대기 중에도 두면 빨라지지만 화면 크기의 두 배 메모리

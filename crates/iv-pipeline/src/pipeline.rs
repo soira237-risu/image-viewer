@@ -11,6 +11,10 @@
 //! opaque (an opaque RGBA file is drawn without alpha blending). Saving decodes the file again
 //! at full precision, so nothing is lost.
 //!
+//! The pixels are for the screen: with a monitor colour profile set
+//! ([`Pipeline::set_display_profile`]) they are converted to the monitor's colour space, which
+//! nothing saved ever is (saving decodes the file itself, unmanaged).
+//!
 //! Prefetching only starts the neighbours that fit in the budget together with the current
 //! image (sizes of decoded images are remembered; unknown ones are estimated from the last
 //! decode), and a neighbour whose result would only push out nearer images is not kept: no
@@ -22,7 +26,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use iv_codec::{Decoded, Registry};
+use iv_codec::color::image_to_display;
+use iv_codec::{Decoded, DisplayProfile, Registry};
 use iv_core::{CancelToken, Error, FormatId, HdrGain, ImageBuf, ImageInfo, PixelFormat, ToneCurve};
 use rayon::prelude::*;
 
@@ -97,6 +102,16 @@ enum Kind {
 struct Job {
     path: PathBuf,
     kind: Kind,
+    /// The monitor profile the pixels are converted for and its generation, taken when the job
+    /// starts (see [`State::display`]).
+    display: Option<Arc<DisplayProfile>>,
+    generation: u64,
+}
+
+impl Job {
+    fn new(path: PathBuf, kind: Kind) -> Self {
+        Self { path, kind, display: None, generation: 0 }
+    }
 }
 
 struct Entry {
@@ -142,6 +157,11 @@ struct State {
     sizes: HashMap<PathBuf, u64>,
     /// Cached size of the last image decoded: the estimate for neighbours not decoded yet.
     typical_bytes: u64,
+    /// The colour space of the monitor the pixels are shown on; `None` for sRGB.
+    display: Option<Arc<DisplayProfile>>,
+    /// Bumped whenever `display` changes: a decode started for an older profile is dropped, never
+    /// cached or announced.
+    display_generation: u64,
 }
 
 /// Snapshot for tests, benchmarks and diagnostics.
@@ -251,7 +271,7 @@ impl State {
             && !self.running(&path)
             && !self.foreground.iter().any(|j| j.path == path);
         if requeue {
-            self.foreground.push_back(Job { path: path.clone(), kind: Kind::Foreground });
+            self.foreground.push_back(Job::new(path.clone(), Kind::Foreground));
         }
         self.too_big_to_prefetch.insert(path);
         requeue
@@ -287,7 +307,9 @@ impl Shared {
                 Kind::Foreground => foreground,
                 Kind::Prefetch => foreground.or_else(|| st.background.pop_front()),
             };
-            if let Some(job) = job {
+            if let Some(mut job) = job {
+                job.display = st.display.clone();
+                job.generation = st.display_generation;
                 let token = CancelToken::new();
                 st.in_flight.insert(job.path.clone(), token.clone());
                 if job.kind == Kind::Foreground {
@@ -335,6 +357,8 @@ impl Shared {
             let src = crate::archive::source_for_cancellable(&job.path, &cancel)?;
             let info = self.registry.probe(&src)?;
             let bytes = expected_bytes(&info);
+            // what a quick preview's pixels are taken to be in
+            let icc = info.icc_profile.clone();
             // a header read just before the file was written over is not announced
             cancel.check()?;
             // A prefetch of the image the user has meanwhile moved onto is that image's load:
@@ -357,13 +381,14 @@ impl Shared {
                 }
                 // a broken or missing preview is not an error: the decode follows
                 if let Ok(Some(image)) = self.registry.preview(&src, PREVIEW_TARGET, &cancel) {
-                    (self.sink)(PipelineEvent::Preview { path: job.path.clone(), image: to_display(image) });
+                    let image = image_to_display(to_display(image), icc.as_deref(), job.display.as_deref());
+                    (self.sink)(PipelineEvent::Preview { path: job.path.clone(), image });
                 }
             }
-            let decoded = self.registry.decode(&src, &cancel)?;
+            let decoded = self.registry.decode_for_display(&src, &cancel, job.display.as_deref())?;
             drop(src);
             cancel.check()?;
-            Ok(Some(display_ready(decoded)))
+            Ok(Some(display_ready(decoded, job.display.as_deref())))
         });
 
         let mut requeued = false;
@@ -381,6 +406,8 @@ impl Shared {
                     st.stale.swap_remove(i);
                     Err(Error::Cancelled)
                 }
+                // converted for the monitor the window was on before
+                None if job.generation != st.display_generation => Err(Error::Cancelled),
                 None => result,
             };
             // a quick-browse frame the user has already passed is still worth showing
@@ -511,12 +538,16 @@ fn is_opaque(img: &ImageBuf) -> bool {
 
 /// What the cache keeps of a decode: the pixels (every frame) as 8-bit RGBA, and `has_alpha`
 /// cleared when no pixel of any frame is transparent. A decoder's own gains for 8-bit pixels (a
-/// JPEG's gain map) are kept as they are; float pixels get theirs from the tone mapping.
-fn display_ready(mut d: Decoded) -> Decoded {
+/// JPEG's gain map) are kept as they are; float pixels get theirs from the tone mapping. Float
+/// pixels, which tone mapping brings to sRGB, are then converted to the monitor's colour space
+/// `display` (the decode converted the others already).
+fn display_ready(mut d: Decoded, display: Option<&DisplayProfile>) -> Decoded {
+    let float = d.image.format() == PixelFormat::RgbaF32;
+    let for_display = |img: ImageBuf| if float { image_to_display(img, None, display) } else { img };
     match &mut d.animation {
         Some(anim) => {
             for f in &mut anim.frames {
-                f.image = to_display(f.image.clone());
+                f.image = for_display(to_display(f.image.clone()));
             }
             // the first frame is the still image: keep sharing it
             d.image = anim.frames[0].image.clone();
@@ -525,7 +556,10 @@ fn display_ready(mut d: Decoded) -> Decoded {
             // gains only make sense over the pixels they were made for
             d.hdr = d.hdr.take().filter(|g| (g.width(), g.height()) == (d.image.width(), d.image.height()));
         }
-        None => (d.image, d.hdr) = to_display_hdr(d.image.clone(), true),
+        None => {
+            let (image, hdr) = to_display_hdr(d.image.clone(), true);
+            (d.image, d.hdr) = (for_display(image), hdr);
+        }
     }
     if d.info.has_alpha {
         let opaque = match &d.animation {
@@ -618,7 +652,7 @@ impl Pipeline {
         if hit.is_none() && !st.running(current) {
             // an explicit request retries a file that failed before
             st.failed.remove(current);
-            st.foreground.push_back(Job { path: current.to_path_buf(), kind: Kind::Foreground });
+            st.foreground.push_back(Job::new(current.to_path_buf(), Kind::Foreground));
         }
         // remembered sizes are only needed for what may be asked for or evicted next
         let State { sizes, plan, cache, .. } = &mut *st;
@@ -641,7 +675,7 @@ impl Pipeline {
                 todo.push(p.clone());
             }
         }
-        st.background.extend(todo.into_iter().map(|path| Job { path, kind: Kind::Prefetch }));
+        st.background.extend(todo.into_iter().map(|path| Job::new(path, Kind::Prefetch)));
         st.enforce_budget(self.shared.config.budget_bytes, Some(current));
         drop(st);
         self.shared.wake.notify_all();
@@ -663,6 +697,36 @@ impl Pipeline {
         st.failed.remove(path);
         st.too_big_to_prefetch.remove(path);
         st.sizes.remove(path);
+    }
+
+    /// Shows pixels in the colour space of the monitor described by `profile` (`None`, or an
+    /// sRGB profile: sRGB). Returns whether that changed anything (compared by the profile's
+    /// bytes): then every cached image is dropped (its pixels were converted for the old
+    /// monitor), decodes running for the old one are cancelled and their results dropped, and
+    /// the caller should request the image on screen again.
+    pub fn set_display_profile(&self, profile: Option<Arc<DisplayProfile>>) -> bool {
+        let profile = profile.filter(|p| !p.is_srgb());
+        let mut st = self.shared.lock();
+        if st.display.as_ref().map(|p| p.icc()) == profile.as_ref().map(|p| p.icc()) {
+            return false;
+        }
+        st.display = profile;
+        st.display_generation += 1;
+        st.cache.clear();
+        st.used_bytes = 0;
+        // a running decode for the old monitor no longer counts as the image's load: asking for
+        // it again starts one for the new monitor (and the old one's result is dropped)
+        for (_, token) in st.in_flight.drain() {
+            token.cancel();
+        }
+        drop(st);
+        self.shared.wake.notify_all();
+        true
+    }
+
+    /// The monitor profile pixels are converted to (`None`: sRGB).
+    pub fn display_profile(&self) -> Option<Arc<DisplayProfile>> {
+        self.shared.lock().display.clone()
     }
 
     pub fn cached(&self, path: &Path) -> Option<Arc<Decoded>> {

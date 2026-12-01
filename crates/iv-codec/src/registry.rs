@@ -3,6 +3,7 @@ use std::sync::Arc;
 use iv_core::panic::catch;
 use iv_core::{CancelToken, Error, FormatId, ImageBuf, ImageInfo, Result, Source};
 
+use crate::color::DisplayProfile;
 use crate::decoder::{Decoded, Decoder};
 use crate::sniff::{SNIFF_LEN, sniff};
 
@@ -89,9 +90,6 @@ impl Registry {
         self.try_each(src, id.format, |d| d.probe(src, id.format))
     }
 
-    /// Decodes with the first decoder that succeeds. Pixels with an embedded RGB ICC profile come
-    /// back converted to sRGB (`Decoded::color_managed`); `info.icc_profile` still describes the
-    /// file.
     /// Decodes without colour management: pixels stay in the file's colour space, described by
     /// `info.icc_profile`. Used when saving, so a wide-gamut photo keeps its gamut.
     pub fn decode_unmanaged(&self, src: &Source, cancel: &CancelToken) -> Result<Decoded> {
@@ -99,11 +97,28 @@ impl Registry {
         self.try_each(src, id.format, |d| d.decode(src, id.format, cancel))
     }
 
+    /// Decodes with the first decoder that succeeds. Pixels with an embedded RGB ICC profile come
+    /// back converted to sRGB (`Decoded::color_managed`); `info.icc_profile` still describes the
+    /// file.
     pub fn decode(&self, src: &Source, cancel: &CancelToken) -> Result<Decoded> {
+        self.decode_for_display(src, cancel, None)
+    }
+
+    /// [`Self::decode`] for showing on a monitor whose colour space is `display`: pixels come back
+    /// converted from the file's profile (sRGB when it has none) straight to the monitor's
+    /// ([`crate::color::to_display`]). With no display profile, or an sRGB one, the same as
+    /// [`Self::decode`]. For the screen only: never for pixels that are saved.
+    pub fn decode_for_display(
+        &self,
+        src: &Source,
+        cancel: &CancelToken,
+        display: Option<&DisplayProfile>,
+    ) -> Result<Decoded> {
         let id = self.identify(src)?;
         let mut decoded = self.try_each(src, id.format, |d| d.decode(src, id.format, cancel))?;
         cancel.check()?;
-        decoded.color_managed = catch("colour management", || Ok(crate::color::to_srgb(&mut decoded).is_ok()))?;
+        decoded.color_managed =
+            catch("colour management", || Ok(crate::color::to_display(&mut decoded, display).is_ok()))?;
         Ok(decoded)
     }
 

@@ -14,8 +14,9 @@ use std::path::PathBuf;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONULL,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromRect, PAINTSTRUCT, SetDIBitsToDevice,
+    BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, GetMonitorInfoW, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect, PAINTSTRUCT, SetDIBitsToDevice,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -201,17 +202,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         // every pixel is painted from the frame
         WM_ERASEBKGND => LRESULT(1),
-        // HDR switched on or off, the SDR white level or the monitors changed: look again
+        // HDR switched on or off, the SDR white level or the monitors changed: look again, at
+        // the monitor's colour profile too
         WM_DISPLAYCHANGE => {
             OUTPUT.with(|o| o.borrow_mut().forget());
-            with_app(App::redraw);
+            with_app(|app| {
+                app.display_changed(hwnd);
+                app.redraw();
+            });
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
-        // onto another monitor, which may or may not be in HDR mode
+        // onto another monitor, which may or may not be in HDR mode and may have another colour
+        // profile
         WM_MOVE => {
             if OUTPUT.with(|o| o.borrow_mut().moved(hwnd)) {
                 with_app(App::redraw);
             }
+            with_app(|app| app.window_moved(hwnd));
             match with_app(|app| app.on_message(hwnd, msg, wp, lp)).flatten() {
                 Some(r) => r,
                 None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -339,6 +346,19 @@ fn visible_placement(p: WindowPlacement) -> Option<RECT> {
     }
 }
 
+/// The monitor a window of the rectangle `r` (workspace coordinates, see [`visible_placement`])
+/// opens on: the nearest one, so its colour profile is known before the first decode starts.
+fn startup_monitor(r: (i32, i32, i32, i32)) -> HMONITOR {
+    let (dx, dy) = workspace_offset();
+    let (x, y, w, h) = r;
+    // `CW_USEDEFAULT`: Windows places the window on the primary monitor
+    if x == CW_USEDEFAULT {
+        return unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    }
+    let screen = RECT { left: x + dx, top: y + dy, right: x + dx + w, bottom: y + dy + h };
+    unsafe { MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST) }
+}
+
 /// Screen position of the workspace origin: the primary monitor's work area minus the monitor.
 fn workspace_offset() -> (i32, i32) {
     unsafe {
@@ -387,14 +407,20 @@ pub fn run(opts: Options) -> i32 {
     // without a console these would go unseen: the title bar says them until the first command
     app.startup_warnings(opts.settings_warning, &opts.keymap_warnings);
     APP.with(|a| *a.borrow_mut() = Some(app));
-    // decoding starts now and overlaps window creation
-    if let Some(file) = opts.file {
-        with_app(|app| app.open(file));
-    }
 
     // born where it was last time (so it starts at that monitor's DPI), else centred on the
     // primary monitor at 1280×800 logical pixels
     let restore = saved_place.and_then(visible_placement);
+    let (x, y, w, h) = match restore {
+        Some(r) => (r.left, r.top, r.right - r.left, r.bottom - r.top),
+        None => default_rect(WS_OVERLAPPEDWINDOW),
+    };
+    // pictures are decoded for that monitor's colour profile from the start
+    with_app(|app| app.watch_monitor(startup_monitor((x, y, w, h))));
+    // decoding starts now and overlaps window creation
+    if let Some(file) = opts.file {
+        with_app(|app| app.open(file));
+    }
     let was_maximized = saved_place.is_some_and(|p| p.maximized) && restore.is_some();
     let start = startup_window.start_state(was_maximized, opts.no_activate);
     let hwnd = unsafe {
@@ -411,10 +437,6 @@ pub fn run(opts: Options) -> i32 {
             ..Default::default()
         };
         RegisterClassExW(&class);
-        let (x, y, w, h) = match restore {
-            Some(r) => (r.left, r.top, r.right - r.left, r.bottom - r.top),
-            None => default_rect(WS_OVERLAPPEDWINDOW),
-        };
         match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("iv-viewer"),
@@ -444,6 +466,8 @@ pub fn run(opts: Options) -> i32 {
     with_app(|app| {
         app.trace("window created");
         app.attach(hwnd);
+        // where Windows actually put it (a no-op when that is the monitor guessed above)
+        app.window_moved(hwnd);
     });
     unsafe {
         // No input method on the viewer itself: in Hangul mode the Korean IME would swallow

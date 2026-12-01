@@ -10,6 +10,7 @@ pub mod help;
 pub mod keys;
 pub mod label;
 pub mod menu;
+pub mod monitor_icc;
 pub mod panel;
 pub mod session;
 pub mod settings_window;
