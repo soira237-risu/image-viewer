@@ -108,6 +108,7 @@
 | 보기 | 두 쪽 보기를 오른쪽에서 왼쪽으로 | `spread_right_to_left = true` |
 | 보기 | 움직이는 이미지의 프레임 번호 표시 | `frame_counter = true` |
 | 보기 | HDR 모니터에서 HDR 이미지 하이라이트 표시 | `hdr_output = true` |
+| 보기 | 마우스를 움직이면 하단에 플로팅 도구 모음 표시 | `floating_hud = true` |
 | 탐색 | 정렬 기준 / 거꾸로 정렬 | `sort = "name"` / `"modified"` / `"size"`, `sort_descending = false` |
 | 탐색 | 폴더 끝에서 | `at_end = "wrap"` / `"stop"` / `"next_folder"` |
 | 탐색 | 미리 읽을 장수 / 캐시 메모리 (MiB, 재시작 후 적용) | `prefetch_count = 6` (0–32), `cache_mib = 1024` (64–65536) |

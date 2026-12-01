@@ -11,6 +11,9 @@ repository.workspace = true
 [[bin]]
 name = "image-viewer"
 path = "src/main.rs"
+# all tests live in the library and tests/; building an empty test harness for main.rs links
+# /DELAYLOAD:winhttp.dll without importing winhttp and emits LNK4199
+test = false
 
 [dependencies]
 iv-core.workspace = true

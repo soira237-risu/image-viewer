@@ -12,6 +12,7 @@ pub mod commands;
 pub mod diag;
 pub mod edit;
 pub mod help;
+pub mod hud;
 pub mod i18n;
 pub mod keymap;
 pub mod panel;

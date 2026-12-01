@@ -769,10 +769,12 @@ dependencies = [
 name = "iv-cli"
 version = "0.4.0"
 dependencies = [
+ "image",
  "iv-codec",
  "iv-core",
  "iv-ops",
  "iv-pipeline",
+ "tempfile",
 ]
 
 [[package]]

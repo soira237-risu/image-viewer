@@ -11,17 +11,22 @@
 use std::cell::Cell;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, HBRUSH, HDC, HGDIOBJ, NULL_BRUSH, PAINTSTRUCT,
-    PS_SOLID, Polyline, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject, HBRUSH, HDC, HGDIOBJ, NULL_BRUSH,
+    PAINTSTRUCT, PS_SOLID, Polyline, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::UI::Controls::{
     BST_CHECKED, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT,
     CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, COMBOBOXINFO, GetComboBoxInfo, LVM_GETHEADER, LVM_SETBKCOLOR,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, SetWindowTheme, TCIF_TEXT, TCITEMW,
-    TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW,
+    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, SetWindowTheme, TBCD_CHANNEL, TBCD_THUMB,
+    TBCD_TICS, TBM_GETRANGEMAX, TBM_GETRANGEMIN, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT,
+    TCM_GETITEMW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
@@ -32,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SystemParametersInfoW, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETFONT, WM_NOTIFY, WM_PAINT,
 };
-use windows::core::{PWSTR, w};
+use windows::core::{PCSTR, PWSTR, w};
 
 use super::controls;
 
@@ -54,6 +59,10 @@ pub mod colour {
     pub const TEXT_DIM: u32 = rgb(138, 138, 144);
     /// The chosen tab's underline, a ticked box, and the frame of the focused control.
     pub const ACCENT: u32 = rgb(42, 120, 214);
+    /// Lighter accent for hovered/active slider thumbs.
+    pub const ACCENT_LIGHT: u32 = rgb(96, 165, 250);
+    /// Unfilled slider rail.
+    pub const TRACK: u32 = rgb(70, 70, 78);
 }
 
 thread_local! {
@@ -103,11 +112,68 @@ pub fn enabled() -> bool {
     !(ok.is_ok() && hc.flags & 1 != 0)
 }
 
-/// A dark title bar, like the viewer's.
-pub fn dark_title_bar(hwnd: HWND) {
+/// Windows 11 DWM backdrop requested for a window's frame and title bar. Ignored silently on
+/// Windows 10, which falls back to the plain dark title bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+    /// Main image window: dark chrome, rounded corners, caption tinted by [`set_caption_colour`].
+    Main,
+    /// Persistent auxiliary windows (settings, batch conversion): Mica title/frame backdrop.
+    Mica,
+    /// Transient floating tool windows (edit panel, shortcut help): Acrylic title/frame backdrop.
+    Acrylic,
+}
+
+/// Applies the viewer's dark Windows 11 chrome (dark mode, rounded corners, subtle border and
+/// optional Mica/Acrylic backdrop) to `hwnd`. Safe on Windows 10: unsupported DWM attributes
+/// return an error that is ignored.
+pub fn style_window(hwnd: HWND, backdrop: Backdrop) {
     let dark: i32 = 1;
+    let round = DWMWCP_ROUND.0;
+    let border = colour::BORDER;
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast(), 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&round as *const i32).cast(), 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&border as *const u32).cast(), 4);
+        let kind = match backdrop {
+            Backdrop::Main => None,
+            Backdrop::Mica => Some(DWMSBT_MAINWINDOW.0),
+            Backdrop::Acrylic => Some(DWMSBT_TRANSIENTWINDOW.0),
+        };
+        if let Some(kind) = kind {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&kind as *const i32).cast(), 4);
+        }
+    }
+}
+
+/// Tints `hwnd`'s title bar to match an sRGB `[r, g, b]` colour (Windows 11; ignored on Windows 10).
+pub fn set_caption_colour(hwnd: HWND, rgb: [u8; 3]) {
+    let c: u32 = u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&c as *const u32).cast(), 4);
+    }
+}
+
+/// Opts the process into dark Win32 context menus on Windows 10 1903+ / Windows 11 using
+/// uxtheme's `SetPreferredAppMode(AllowDark)` + `FlushMenuThemes`. Loaded from System32 only
+/// and silently ignored on older builds or in high contrast mode.
+pub fn enable_dark_menus() {
+    if !enabled() {
+        return;
+    }
+    unsafe {
+        let Ok(module) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            return;
+        };
+        if let Some(p) = GetProcAddress(module, PCSTR(135usize as *const u8)) {
+            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(p);
+            // 1 = AllowDark
+            let _ = set_mode(1);
+        }
+        if let Some(p) = GetProcAddress(module, PCSTR(136usize as *const u8)) {
+            let flush: unsafe extern "system" fn() = std::mem::transmute(p);
+            flush();
+        }
     }
 }
 
@@ -171,6 +237,13 @@ pub fn is_button(hwnd: HWND) -> bool {
     let mut class = [0u16; 16];
     let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
     String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("button")
+}
+
+/// Whether `hwnd` is a trackbar (slider): the children [`custom_draw_trackbar`] draws.
+pub fn is_trackbar(hwnd: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("msctls_trackbar32")
 }
 
 /// The answer to a `WM_CTLCOLOR*` message from a child: light text on the window's background
@@ -319,6 +392,86 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
     Some(LRESULT(CDRF_SKIPDEFAULT as isize))
 }
 
+/// Draws a trackbar (slider) in the dark WinUI-inspired look: a thin rounded rail with an accent
+/// fill (from zero on signed ranges like -100..100, or from the left end on positive ranges) and
+/// a circular thumb.
+///
+/// # Safety
+/// `lp` is the `NMCUSTOMDRAW` of an `NM_CUSTOMDRAW` notification from a trackbar.
+pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
+    let cd = unsafe { &*(lp.0 as *const NMCUSTOMDRAW) };
+    let hwnd = cd.hdr.hwndFrom;
+    let hdc = cd.hdc;
+    match cd.dwDrawStage {
+        CDDS_PREPAINT => {
+            unsafe { FillRect(hdc, &cd.rc, window_brush()) };
+            Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize))
+        }
+        CDDS_ITEMPREPAINT => {
+            let enabled = unsafe { IsWindowEnabled(hwnd) }.as_bool();
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            let px = |v: i32| controls::scale(v, dpi);
+            match cd.dwItemSpec as u32 {
+                TBCD_TICS => Some(LRESULT(CDRF_SKIPDEFAULT as isize)),
+                TBCD_CHANNEL => {
+                    let rc = cd.rc;
+                    let cy = (rc.top + rc.bottom) / 2;
+                    let half = px(2).max(2);
+                    let rail = RECT { left: rc.left, top: cy - half, right: rc.right, bottom: cy + half };
+                    rounded(hdc, &rail, Some(colour::TRACK), colour::TRACK, half * 2, 1);
+
+                    let min = unsafe { SendMessageW(hwnd, TBM_GETRANGEMIN, None, None) }.0 as i32;
+                    let max = unsafe { SendMessageW(hwnd, TBM_GETRANGEMAX, None, None) }.0 as i32;
+                    let pos = controls::trackbar_get(hwnd);
+                    if max > min && rail.right > rail.left {
+                        let span = (max - min) as f64;
+                        let width = (rail.right - rail.left) as f64;
+                        let x_of =
+                            |v: i32| rail.left + (((v.clamp(min, max) - min) as f64 / span) * width).round() as i32;
+                        let anchor = if min < 0 && max > 0 { x_of(0) } else { rail.left };
+                        let cur = x_of(pos);
+                        let (l, r) = (anchor.min(cur), anchor.max(cur));
+                        if r > l {
+                            let fill = if enabled { colour::ACCENT } else { colour::TEXT_DIM };
+                            let active = RECT { left: l, top: rail.top, right: r, bottom: rail.bottom };
+                            rounded(hdc, &active, Some(fill), fill, half * 2, 1);
+                        }
+                    }
+                    Some(LRESULT(CDRF_SKIPDEFAULT as isize))
+                }
+                TBCD_THUMB => {
+                    let rc = cd.rc;
+                    let cx = (rc.left + rc.right) / 2;
+                    let cy = (rc.top + rc.bottom) / 2;
+                    let radius = px(7).max(5);
+                    let state = cd.uItemState;
+                    let active = state.contains(CDIS_HOT) || state.contains(CDIS_SELECTED);
+                    let fill = match () {
+                        _ if !enabled => colour::SURFACE,
+                        _ if active => colour::ACCENT_LIGHT,
+                        _ => colour::ACCENT,
+                    };
+                    let ring = if enabled { colour::TEXT } else { colour::TEXT_DIM };
+                    unsafe {
+                        let pen = CreatePen(PS_SOLID, px(2).max(1), COLORREF(ring));
+                        let brush = CreateSolidBrush(COLORREF(fill));
+                        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+                        let _ = Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
+                        SelectObject(hdc, old_pen);
+                        SelectObject(hdc, old_brush);
+                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                        let _ = DeleteObject(HGDIOBJ(brush.0));
+                    }
+                    Some(LRESULT(CDRF_SKIPDEFAULT as isize))
+                }
+                _ => Some(LRESULT(CDRF_DODEFAULT as isize)),
+            }
+        }
+        _ => Some(LRESULT(CDRF_DODEFAULT as isize)),
+    }
+}
+
 /// Paints a tab control's strip in the dark look from then on: every title on the window's
 /// background, the chosen one on the field colour with an accent line under it.
 pub fn dark_tabs(tabs: HWND) {
@@ -418,6 +571,8 @@ mod tests {
         }
         assert!(contrast(colour::TEXT, colour::ACCENT) >= 3.0, "the tick on a ticked box");
         assert!(contrast(colour::ACCENT, colour::WINDOW) >= 3.0, "the accent line on the window");
+        assert!(contrast(colour::ACCENT_LIGHT, colour::WINDOW) >= 4.5, "the hovered slider thumb");
+        assert!(luminance(colour::TRACK) > luminance(colour::WINDOW), "slider rail stands out from the window");
         // the window stays apart from the viewer's default background behind it
         let viewer = 26 | 26 << 8 | 28 << 16;
         assert!(luminance(colour::WINDOW) > luminance(viewer));

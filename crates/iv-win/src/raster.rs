@@ -172,6 +172,12 @@ impl Frame {
         &self.pixels
     }
 
+    /// Mutable access to the 8-bit frame pixels and (when active) the HDR scRGB overlay layer,
+    /// for CPU overlays drawn on top of the rendered image.
+    pub fn buffers_mut(&mut self) -> (&mut [u32], Option<&mut [[u16; 4]]>) {
+        (&mut self.pixels, self.hdr.as_mut().map(|l| l.pixels.as_mut_slice()))
+    }
+
     /// The sRGB colour at (x, y).
     pub fn rgb(&self, x: u32, y: u32) -> [u8; 3] {
         let p = self.pixels[(y * self.width + x) as usize];
