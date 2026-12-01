@@ -146,6 +146,78 @@ impl App {
         self.invalidate();
     }
 
+    /// Whether the floating Acrylic HUD should be drawn over the current image.
+    pub(super) fn hud_active(&self) -> bool {
+        self.settings.floating_hud
+            && self.hud_visible
+            && self.display.is_some()
+            && !self.quick_browsing
+            && self.drag_from.is_none()
+            && self.select_from.is_none()
+    }
+
+    pub(super) fn hud_can_navigate(&self) -> bool {
+        self.index.is_some()
+            && self
+                .folder
+                .as_ref()
+                .is_some_and(|f| f.len() > 1 || self.settings.at_end == AtEnd::NextFolder && !f.is_empty())
+    }
+
+    pub(super) fn hud_status_text(&self) -> Option<String> {
+        let d = self.display.as_ref()?;
+        let (w, h) = d.view.image_size();
+        let pct = (d.view.zoom() * 100.0).round().max(1.0) as u32;
+        match (self.index, self.folder.as_ref()) {
+            (Some(i), Some(f)) if !f.is_empty() => Some(format!("{} / {}  ·  {w}×{h}  ·  {pct}%", i + 1, f.len())),
+            _ => Some(format!("{w}×{h}  ·  {pct}%")),
+        }
+    }
+
+    pub(super) fn show_hud(&mut self) {
+        if !self.settings.floating_hud || self.display.is_none() {
+            return;
+        }
+        if !self.hud_visible {
+            self.hud_visible = true;
+            self.invalidate();
+        }
+        if let Some(h) = self.hwnd {
+            unsafe {
+                SetTimer(Some(h), HUD_HIDE_TIMER, HUD_HIDE_MS, None);
+            }
+        }
+    }
+
+    pub(super) fn hide_hud(&mut self) {
+        if let Some(h) = self.hwnd {
+            unsafe {
+                let _ = KillTimer(Some(h), HUD_HIDE_TIMER);
+            }
+        }
+        if self.hud_visible || self.hud_hover.is_some() || self.hud_pressed.is_some() {
+            self.hud_visible = false;
+            self.hud_hover = None;
+            self.hud_pressed = None;
+            self.hud_layout = HudLayout::default();
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn on_hud_action(&mut self, action: HudAction) {
+        match action {
+            HudAction::Prev => self.run_command(Command::NavPrev, false),
+            HudAction::Next => self.run_command(Command::NavNext, false),
+            HudAction::RotateCw => self.run_command(Command::EditRotateCw, false),
+            HudAction::ToggleFit => {
+                let fitted = self.display.as_ref().is_some_and(|d| d.view.is_fitted());
+                self.run_command(if fitted { Command::ViewActualSize } else { Command::ViewFit }, false);
+            }
+            HudAction::ToggleEditPanel => self.run_command(Command::ViewToggleEditPanel, false),
+            HudAction::Settings => self.run_command(Command::AppSettings, false),
+        }
+    }
+
     /// Redraws the frame if the state changed since the last paint. `hdr` tells how an HDR
     /// monitor under the window shows light; it is asked only while a picture with highlights
     /// is on screen.
@@ -166,9 +238,9 @@ impl App {
         }
         self.dirty = false;
         frame.resize(self.viewport.0, self.viewport.1);
-        // redraws that change only the selection (a Shift+drag), the tones (edit panel sliders)
-        // or the background (settings) reuse the resampled image; otherwise nothing is kept
-        frame.keep_resampled(self.select_from.is_some() || self.panel.open || self.settings_open);
+        // redraws that change only the selection (a Shift+drag), the tones (edit panel sliders),
+        // the background (settings) or HUD hover reuse the resampled image; otherwise nothing is kept
+        frame.keep_resampled(self.select_from.is_some() || self.panel.open || self.settings_open || self.hud_active());
         let t = Instant::now();
         let editing = self.current.as_ref().zip(self.display.as_ref()).is_some_and(|(c, d)| c.path == d.path);
         let live: &[Op] = if editing { self.edits.active() } else { &[] };
@@ -228,6 +300,31 @@ impl App {
                 let px = |v: i32| super::super::controls::scale(v, dpi) as u32;
                 raster::draw_label(frame, label, px(12), (px(8), px(3)));
             }
+        }
+        if self.hud_active() {
+            let dpi = self.dpi();
+            if let Some(text) = self.hud_status_text()
+                && self.hud_label.as_ref().is_none_or(|(t, d, _)| *t != text || *d != dpi)
+            {
+                self.hud_label = self.hud_label_pieces.label(&text, dpi).map(|l| (text, dpi, l));
+            }
+            let mut input = HudInput {
+                viewport: (frame.width(), frame.height()),
+                dpi,
+                label: self.hud_label.as_ref().map(|(_, _, l)| l),
+                hdr_active: frame.hdr().is_some(),
+                can_navigate: self.hud_can_navigate(),
+                is_fitted: self.display.as_ref().is_some_and(|d| d.view.is_fitted()),
+                hovered: self.hud_hover,
+                pressed: self.hud_pressed,
+            };
+            let lay = hud::layout(&input);
+            self.hud_hover = lay.hit_test(self.cursor.0, self.cursor.1);
+            input.hovered = self.hud_hover;
+            hud::draw(frame, &lay, &input);
+            self.hud_layout = lay;
+        } else {
+            self.hud_layout = HudLayout::default();
         }
         if !self.first_frame_logged {
             self.first_frame_logged = true;
@@ -380,6 +477,14 @@ impl App {
             }
             WM_LBUTTONDOWN => {
                 let p = point();
+                if self.hud_active() && self.hud_layout.hits_any(p.0, p.1) {
+                    self.hud_pressed = self.hud_layout.hit_test(p.0, p.1);
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    self.invalidate();
+                    return Some(LRESULT(0));
+                }
                 unsafe {
                     SetCapture(hwnd);
                 }
@@ -389,14 +494,22 @@ impl App {
                     self.select_from =
                         self.display.as_ref().filter(|_| self.current_shown()).map(|d| d.view.screen_to_image(p));
                     self.selection = None;
+                    self.hide_hud();
                     self.invalidate();
                 } else {
                     self.drag_from = Some(p);
+                    self.hide_hud();
                 }
                 Some(LRESULT(0))
             }
             WM_LBUTTONDBLCLK => {
                 let p = point();
+                if self.hud_active() && self.hud_layout.hits_any(p.0, p.1) {
+                    if let Some(action @ (HudAction::Prev | HudAction::Next)) = self.hud_layout.hit_test(p.0, p.1) {
+                        self.on_hud_action(action);
+                    }
+                    return Some(LRESULT(0));
+                }
                 self.with_view(|v| if v.is_fitted() { v.actual_size_at(p) } else { v.fit() });
                 Some(LRESULT(0))
             }
@@ -418,9 +531,61 @@ impl App {
                     self.with_view(|v| v.pan_by(p.0 - from.0, p.1 - from.1));
                 }
                 self.cursor = p;
+                if self.drag_from.is_none() && self.select_from.is_none() && self.settings.floating_hud {
+                    if !self.mouse_tracked {
+                        // Only arm TME_LEAVE when the physical pointer is actually inside the
+                        // client rect; otherwise Windows posts WM_MOUSELEAVE immediately (e.g.
+                        // for touch or synthesized WM_MOUSEMOVE) and hides the HUD before paint.
+                        let mut cur = POINT::default();
+                        let mut rc = RECT::default();
+                        let inside = unsafe {
+                            GetCursorPos(&mut cur).is_ok()
+                                && ScreenToClient(hwnd, &mut cur).as_bool()
+                                && GetClientRect(hwnd, &mut rc).is_ok()
+                        } && cur.x >= rc.left
+                            && cur.x < rc.right
+                            && cur.y >= rc.top
+                            && cur.y < rc.bottom;
+                        if inside {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                                self.mouse_tracked = true;
+                            }
+                        }
+                    }
+                    self.show_hud();
+                    let hover = self.hud_layout.hit_test(p.0, p.1);
+                    if hover != self.hud_hover {
+                        self.hud_hover = hover;
+                        self.invalidate();
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                self.mouse_tracked = false;
+                if self.hud_pressed.is_none() {
+                    self.hide_hud();
+                }
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
+                let p = point();
+                if let Some(pressed) = self.hud_pressed.take() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    self.invalidate();
+                    if self.hud_layout.hit_test(p.0, p.1) == Some(pressed) {
+                        self.on_hud_action(pressed);
+                    }
+                    return Some(LRESULT(0));
+                }
                 self.drag_from = None;
                 self.select_from = None;
                 unsafe {
@@ -431,6 +596,9 @@ impl App {
             WM_CAPTURECHANGED => {
                 self.drag_from = None;
                 self.select_from = None;
+                if self.hud_pressed.take().is_some() {
+                    self.invalidate();
+                }
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
@@ -502,6 +670,16 @@ impl App {
             }
             WM_TIMER if wp.0 == NOTICE_TIMER => {
                 self.clear_notice();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == HUD_HIDE_TIMER => {
+                if self.hud_layout.hits_any(self.cursor.0, self.cursor.1) || self.hud_pressed.is_some() {
+                    unsafe {
+                        SetTimer(Some(hwnd), HUD_HIDE_TIMER, HUD_HIDE_MS, None);
+                    }
+                } else {
+                    self.hide_hud();
+                }
                 Some(LRESULT(0))
             }
             // WM_CLOSE, WM_QUERYENDSESSION and WM_ENDSESSION are handled by the window procedure

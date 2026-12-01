@@ -23,11 +23,13 @@ use iv_pipeline::{
     AtEnd, FolderList, Move, Pipeline, PipelineConfig, PipelineEvent, SortKey, SortOrder, entry_index, prefetch_order,
     siblings, step_or_cross,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL,
+    VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -43,6 +45,7 @@ use crate::diag;
 use crate::edit::{
     InPlace, extension_mismatch, frames, in_place, save_request, save_request_as, selection_on_screen, selection_rect,
 };
+use crate::hud::{self, HudAction, HudInput, HudLayout};
 use crate::i18n::{Strings, fill};
 use crate::keymap::{Chord, Keymap};
 use crate::panel::{PanelAction, PanelContext, PanelState, typed_resize};
@@ -58,6 +61,9 @@ const ANIMATION_TIMER: usize = 1;
 /// Clears a notice from the title bar.
 const NOTICE_TIMER: usize = 2;
 const NOTICE_TIME_MS: u32 = 6000;
+/// Auto-hides the floating HUD after the mouse stays still.
+const HUD_HIDE_TIMER: usize = 3;
+const HUD_HIDE_MS: u32 = 2000;
 /// One scroll step (an arrow key, a wheel notch) as a share of the window's height.
 const SCROLL_STEP: f64 = 0.125;
 
@@ -362,6 +368,14 @@ pub struct App {
     /// The pieces frame counters are put together from: a playing animation changes its counter
     /// on every frame, and only digits not drawn before at this DPI are rasterised.
     frame_label_pieces: super::label::LabelCache,
+    /// Floating Acrylic HUD visibility, hit layout and pointer interaction state.
+    hud_visible: bool,
+    hud_hover: Option<HudAction>,
+    hud_pressed: Option<HudAction>,
+    hud_layout: HudLayout,
+    hud_label: Option<(String, u32, raster::Label)>,
+    hud_label_pieces: super::label::LabelCache,
+    mouse_tracked: bool,
 }
 
 fn file_name(p: &Path) -> String {
@@ -461,6 +475,13 @@ impl App {
             menu_bar_shown: false,
             frame_label: None,
             frame_label_pieces: Default::default(),
+            hud_visible: false,
+            hud_hover: None,
+            hud_pressed: None,
+            hud_layout: HudLayout::default(),
+            hud_label: None,
+            hud_label_pieces: Default::default(),
+            mouse_tracked: false,
         }
     }
 

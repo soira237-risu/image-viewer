@@ -561,6 +561,9 @@ impl App {
         {
             theme::set_caption_colour(hwnd, self.settings.background);
         }
+        if !self.settings.floating_hud {
+            self.hide_hud();
+        }
         self.sync_panel();
         self.invalidate();
     }
