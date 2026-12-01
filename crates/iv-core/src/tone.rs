@@ -99,29 +99,72 @@ fn clean(c: f32) -> f32 {
 /// least 1): the brightest channel of the brightest pixels, leaving out the brightest
 /// [`PEAK_OUTLIERS`] of the visible pixels. Fully transparent pixels do not count.
 pub fn hdr_peak(samples: &[f32]) -> f32 {
-    const BINS: usize = (MAX_STOPS * BINS_PER_STOP) as usize;
-    let mut bins = [0u64; BINS];
-    let mut visible = 0u64;
+    let mut h = PeakHistogram::default();
     for p in samples.as_chunks::<4>().0 {
         if p[3].is_nan() || p[3] <= 0.0 {
             continue;
         }
-        visible += 1;
-        let m = clean(p[0]).max(clean(p[1])).max(clean(p[2]));
+        h.add(p[0].max(p[1]).max(p[2]));
+    }
+    h.peak()
+}
+
+const PEAK_BINS: usize = (MAX_STOPS * BINS_PER_STOP) as usize;
+
+/// What [`hdr_peak`] counts, for images whose light is worked out pixel by pixel (a gain map
+/// applied to an SDR picture) rather than held as float samples: add the brightest channel of
+/// every visible pixel, in multiples of SDR white, then ask for the [`Self::peak`]. Histograms
+/// filled in parallel are [`Self::merge`]d.
+#[derive(Clone)]
+pub struct PeakHistogram {
+    bins: [u64; PEAK_BINS],
+    visible: u64,
+}
+
+impl Default for PeakHistogram {
+    fn default() -> Self {
+        Self { bins: [0; PEAK_BINS], visible: 0 }
+    }
+}
+
+impl PeakHistogram {
+    /// One visible pixel whose brightest channel is `m` (NaN and negative count as black).
+    pub fn add(&mut self, m: f32) {
+        self.visible += 1;
+        let m = clean(m);
         if m > 1.0 {
-            bins[((m.log2() * BINS_PER_STOP) as usize).min(BINS - 1)] += 1;
+            self.bins[((m.log2() * BINS_PER_STOP) as usize).min(PEAK_BINS - 1)] += 1;
         }
     }
-    let allowed = (visible as f64 * PEAK_OUTLIERS) as u64;
-    let mut above = 0u64;
-    for (i, &n) in bins.iter().enumerate().rev() {
-        above += n;
-        if above > allowed {
-            // the top of this bin: the pixels in it stay below the peak
-            return ((i + 1) as f32 / BINS_PER_STOP).exp2();
+
+    /// Both histograms' pixels in one.
+    pub fn merge(mut self, other: &Self) -> Self {
+        for (a, b) in self.bins.iter_mut().zip(&other.bins) {
+            *a += b;
         }
+        self.visible += other.visible;
+        self
     }
-    1.0
+
+    /// [`hdr_peak`] of the pixels added.
+    pub fn peak(&self) -> f32 {
+        let allowed = (self.visible as f64 * PEAK_OUTLIERS) as u64;
+        let mut above = 0u64;
+        for (i, &n) in self.bins.iter().enumerate().rev() {
+            above += n;
+            if above > allowed {
+                // the top of this bin: the pixels in it stay below the peak
+                return ((i + 1) as f32 / BINS_PER_STOP).exp2();
+            }
+        }
+        1.0
+    }
+}
+
+impl std::fmt::Debug for PeakHistogram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeakHistogram").field("visible", &self.visible).field("peak", &self.peak()).finish()
+    }
 }
 
 /// Per-pixel brightening that turns float pixels mapped for an SDR screen back into the light
@@ -264,5 +307,18 @@ mod tests {
         assert_eq!(hdr_peak(&[]), 1.0);
         // brighter than the histogram reaches: its top
         assert_eq!(hdr_peak(&[1e30, 0.0, 0.0, 1.0]), 65536.0);
+    }
+
+    #[test]
+    fn a_histogram_filled_in_parts_gives_the_same_peak() {
+        let mut img: Vec<[f32; 4]> = vec![[0.18, 0.18, 0.18, 1.0]; 10_000];
+        img[..100].fill([6.0, 3.0, 0.0, 1.0]);
+        let (mut a, mut b) = (PeakHistogram::default(), PeakHistogram::default());
+        for (i, p) in img.iter().enumerate() {
+            let h = if i % 2 == 0 { &mut a } else { &mut b };
+            h.add(p[0].max(p[1]).max(p[2]));
+        }
+        assert_eq!(a.merge(&b).peak(), hdr_peak(img.as_flattened()));
+        assert_eq!(PeakHistogram::default().peak(), 1.0);
     }
 }

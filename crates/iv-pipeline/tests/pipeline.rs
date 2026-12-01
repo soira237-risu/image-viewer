@@ -107,6 +107,79 @@ fn float_images_are_kept_tone_mapped_with_their_hdr_gain() {
     }
 }
 
+#[path = "../../iv-codec/tests/support/gain_map.rs"]
+mod gain_map;
+
+/// An Ultra HDR JPEG is already the 8-bit SDR picture: the pipeline keeps it as decoded (no tone
+/// mapping) and passes the decoder's gain map on for an HDR screen.
+#[test]
+fn an_ultra_hdr_jpeg_keeps_its_pixels_and_its_gain_map() {
+    let (w, h) = (32u32, 16u32);
+    let base: Vec<u8> = (0..h).flat_map(|_| (0..w).flat_map(|x| [if x < w / 2 { 90 } else { 235 }; 3])).collect();
+    let map: Vec<u8> = (0..h / 2).flat_map(|_| (0..w / 2).map(|x| if x < w / 4 { 0 } else { 255 })).collect();
+    let base = gain_map::jpeg(&base, w, h, false);
+    let map = gain_map::jpeg(&map, w / 2, h / 2, true);
+    let map = gain_map::with_segments(&map, &[gain_map::gain_map_xmp(0.0, 2.0, 0.0, false)]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ultrahdr.jpg");
+    std::fs::write(&path, gain_map::ultra_hdr(&base, &map, true)).unwrap();
+
+    let (p, rx) = pipeline(u64::MAX, 1);
+    assert!(p.request(&path, &[]).is_none());
+    let d = ready_for(&rx, &path);
+    assert_eq!(d.image.format(), iv_core::PixelFormat::Rgba8);
+    let plain =
+        iv_codec::default_registry().decode(&Source::from_bytes("sdr.jpg", base), &CancelToken::never()).unwrap();
+    assert_eq!(d.image.data(), plain.image.data(), "the SDR picture as the camera made it");
+    let gain = d.hdr.as_ref().expect("the gain map reaches the viewer");
+    assert_eq!((gain.width(), gain.height()), (w, h));
+    let at = |x: u32, y: u32| iv_core::HdrGain::decode(gain.data()[(y * w + x) as usize]);
+    assert!((at(2, 3) - 1.0).abs() < 0.01, "{}", at(2, 3));
+    assert!((at(30, 12) / 4.0 - 1.0).abs() < 0.03, "{}", at(30, 12));
+    assert!(gain.peak() > 3.0, "{}", gain.peak());
+    assert_eq!(d.memory_size(), (w * h * 4 + w * h * 2) as usize);
+}
+
+/// A 16-bit PQ PNG (`cICP`) is a float image to the pipeline: tone-mapped to 8 bits with its
+/// highlights' gains kept.
+#[test]
+fn a_pq_png_is_tone_mapped_with_its_hdr_gain() {
+    let pq = |light: f64| (iv_codec::cicp::pq_inverse_eotf(light) * 65535.0).round() as u16;
+    let (white, bright) = (pq(1.0), pq(8.0));
+    let px: Vec<u16> = (0..16).flat_map(|i| if i < 8 { [white, white, white, 65535] } else { [bright; 4] }).collect();
+    let mut png = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(&mut png),
+        &px.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+        4,
+        4,
+        image::ExtendedColorType::Rgba16,
+    )
+    .unwrap();
+    // cICP (BT.2020, PQ, RGB, full range) right after IHDR
+    let mut chunk = 4u32.to_be_bytes().to_vec();
+    chunk.extend_from_slice(b"cICP\x09\x10\x00\x01");
+    chunk.extend_from_slice(&crc32(&chunk[4..]).to_be_bytes());
+    png.splice(33..33, chunk);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pq.png");
+    std::fs::write(&path, png).unwrap();
+
+    let (p, rx) = pipeline(u64::MAX, 1);
+    assert!(p.request(&path, &[]).is_none());
+    let d = ready_for(&rx, &path);
+    assert_eq!(d.image.format(), iv_core::PixelFormat::Rgba8);
+    assert_eq!(d.info.bits_per_channel, 32);
+    let gain = d.hdr.as_ref().expect("highlights above SDR white leave a gain");
+    assert!(gain.peak() >= 8.0 && gain.peak() < 9.0, "{}", gain.peak());
+    let lin = |v: u8| iv_core::srgb_decode(v as f32 / 255.0);
+    // the 8-bit pixel's light times its gain is the light the file holds
+    for (i, want) in [(0, 1.0), (12, 8.0)] {
+        let back = lin(d.image.data()[i * 4]) * iv_core::HdrGain::decode(gain.data()[i]);
+        assert!((back / want - 1.0).abs() < 0.03, "pixel {i}: {back}");
+    }
+}
+
 #[test]
 fn neighbours_are_prefetched_and_then_served_instantly() {
     let dir = tempfile::tempdir().unwrap();

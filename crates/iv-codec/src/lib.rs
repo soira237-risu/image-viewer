@@ -13,6 +13,7 @@ mod builtin {
     pub mod wic;
 }
 mod avif_encode;
+pub mod cicp;
 pub mod color;
 mod decoder;
 pub mod encode;
@@ -20,6 +21,7 @@ pub mod exif_edit;
 mod jxl_encode;
 mod registry;
 pub mod sniff;
+pub(crate) mod ultrahdr;
 mod webp_container;
 
 use std::sync::Arc;

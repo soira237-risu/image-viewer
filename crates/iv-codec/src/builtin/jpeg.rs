@@ -1,4 +1,7 @@
 //! JPEG via `zune-jpeg`: SIMD-accelerated, pure Rust, decodes straight to RGBA.
+//!
+//! A JPEG with a gain map (Ultra HDR, ISO 21496-1) is decoded as the SDR picture it is, with
+//! the gain map as its [`Decoded::hdr`] ([`crate::ultrahdr`]).
 
 use std::sync::Arc;
 
@@ -96,6 +99,9 @@ impl Decoder for ZuneJpegDecoder {
         cancel.check()?;
         let (info, image) = decode_bytes(&bytes)?;
         cancel.check()?;
-        Ok(Decoded::still(info, image))
+        // never fails the JPEG: a gain map that cannot be used is left out
+        let hdr = crate::ultrahdr::hdr_gain(&bytes, &image, cancel);
+        cancel.check()?;
+        Ok(Decoded { hdr, ..Decoded::still(info, image) })
     }
 }

@@ -20,8 +20,8 @@
 
 ## 3단계: 실생활 HDR · 광색역 완성 (`v0.5.0` 목표)
 
-- [ ] **3-1**: 10/12-bit PQ · HLG AVIF(`colr`/`nclx`) 및 PNG `cICP` HDR 출력 지원
-- [ ] **3-2**: Ultra HDR JPEG (ISO 21496-1 Gain Map) 파싱 및 `HdrGain` 경로 연동
+- [x] **3-1**: 10/12-bit PQ · HLG AVIF(`colr`/`nclx`) 및 PNG `cICP` HDR 출력 지원 (`iv-codec/src/cicp.rs`, 광색역 SDR 코드 포인트는 만든 ICC로 색 관리)
+- [x] **3-2**: Ultra HDR JPEG (ISO 21496-1 Gain Map) 파싱 및 `HdrGain` 경로 연동 (`iv-codec/src/ultrahdr.rs`, MPF·XMP `hdrgm`·ISO 이진, 잘못된 게인맵은 SDR JPEG 그대로)
 - [ ] **3-3**: Windows 모니터 ICC 프로필 기반 광색역(Display P3 · Adobe RGB) 색 관리
 
 ## 4단계: 배포 경량화 · 편의 기능 고도화 (선택)

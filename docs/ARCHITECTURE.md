@@ -358,7 +358,7 @@ export(source, edits, target_codec, options, dest):
 - 읽기(`iv-codec/src/builtin/heif.rs`): avif-parse 2.1은 `irot`·`imir`·`colr`을 내놓지 않으므로 `meta` 상자(`pitm`, `iprp`의 `ipco`·`ipma`)를 직접 읽음. 32/64비트·끝까지(크기 0) 상자, `ipma` 버전 0/1과 7/15비트 속성 번호, `pitm` 버전 0/1. 모든 읽기는 경계 검사, 읽지 못한 속성은 건너뜀(깨진 EXIF 방향 태그와 같은 취급: 파일 구조는 avif-parse가 이미 받아들임)
 - 방향: `irot`는 반시계 90°×n → 1 = `Rotate270`, 2 = `Rotate180`, 3 = `Rotate90`. `imir`의 axis 0은 위아래를 바꿈(`FlipV`, EXIF 4), 1은 좌우를 바꿈(`FlipH`, EXIF 2) — ISO/IEC 23008-12:2022 6.5.12. 변환 속성은 `ipma`에 적힌 순서대로 합성(HEIF 규칙, MIAF가 그 순서를 clap → irot → imir로 고정). 회전 뒤 뒤집기 조합은 libavif의 EXIF 대응표와 같음(irot 1 + axis 0 = EXIF 5, + axis 1 = EXIF 7 …)
 - 보고 방식은 JPEG EXIF와 같음: `width`·`height`는 저장된(부호화된) 크기, `orientation`이 보여 줄 때의 변환, 표시 크기는 `display_size()`. probe와 decode가 같은 함수(`header`)로 읽으므로 크기·방향·프로필이 항상 같음. 화면(`raster`의 UV 변환)과 저장(`Geometry` → `apply::render`)은 손대지 않고 그대로 따름
-- ICC: 첫 `colr`의 `prof`/`rICC` 프로필을 `icc_profile`로 넘겨 다른 형식과 같은 색 관리(moxcms → sRGB). `nclx`는 프로필이 아님: YUV 행렬·범위는 avif-decode가 AV1 시퀀스 헤더에서 가져오고(지정 없으면 BT.601) 컨테이너의 `nclx`는 보지 않음, 원색·전달 함수(P3·BT.2020·PQ 등)는 색 관리하지 않아 sRGB로 간주. 깨끗한 조리개(`clap`) 자르기도 적용하지 않음(부호화된 전체를 보여 줌)
+- ICC: 첫 `colr`의 `prof`/`rICC` 프로필을 `icc_profile`로 넘겨 다른 형식과 같은 색 관리(moxcms → sRGB). `nclx`는 프로필이 아님: 코드 포인트로 읽어 HDR(PQ·HLG)과 광색역 SDR에 씀 — 아래 "실생활 HDR" 참고(이 항목을 쓸 때는 보지 않고 sRGB로 간주했음). 깨끗한 조리개(`clap`) 자르기도 적용하지 않음(부호화된 전체를 보여 줌)
 - WIC 대체 디코더(rav1d가 실패할 때만): Windows AV1 코덱은 `irot`/`imir`를 스스로 적용해 똑바른 크기와 `Normal`을 보고 → 12가지 조합 모두 rav1d 경로와 네 모서리 배치가 같음(테스트). ICC는 보고하지 않지만 프로필을 무시하는 것도 아님: 코덱이 스스로 프로필에 반응하는데 색 변환이라 볼 수 없는 결과를 냄. 48×32 사분면 AVIF에서 프로필 없음·`nclx`·sRGB 프로필은 같은 결과(빨강 (213,73,37), 흰색 (228,228,228)), Display P3 프로필(moxcms, `cicp` 태그 유무 무관)이면 빨강 (200,94,100)·흰색 (128,128,228)(같은 D65 흰색이 파랗게), BT.2020 프로필이면 모든 색이 밝아짐(흰색 (243,243,243))과 함께 채널당 16비트로 보고. 그래서 컨테이너의 프로필을 대신 넘기면 코덱 결과 위에 한 번 더 적용될 뿐이라 넘기지 않음(검토 후 시도해 보고 되돌림; 프로필을 보고하지 않음은 `the_wic_fallback_reports_no_profile_of_its_own`이 고정). sRGB가 아닌 프로필이 든 AVIF가 rav1d에서 실패하면 색이 틀린 채 보임 → 대체 경로의 한계로 남김
 - 독립 확인: 같은 12개 파일을 ffmpeg 9.0.2로 디코드(자동 회전)해도 네 모서리 배치가 모두 같음
 - 저장: 내보내기는 방향을 픽셀에 굽고 AVIF 인코더는 `irot`/`imir`를 쓰지 않으므로 결과는 `Normal`. 이번에 드러난 문제: AVIF 인코더(ravif/avif-serialize)는 ICC를 담지 못해, 프로필은 버려지고 픽셀은 원래 색 공간 그대로 저장돼 색이 바뀌었음(P3 JPEG → AVIF도 같음). `EncoderInfo::embeds_icc`(JPEG·PNG·WebP·JPEG XL·TIFF 참, AVIF·BMP·QOI·GIF 거짓 — 테스트가 인코더마다 실제 왕복으로 확인)가 거짓이고 메타데이터를 유지하면 `color::image_to_srgb`로 sRGB로 바꿔 저장. `--no-metadata`는 종전대로 프로필만 뺌
@@ -548,14 +548,24 @@ GPU를 쓰는 순간 드라이버(AMD `amdxc64.dll` 등)가 100 MB대 바닥을 
   - 조사 결과만 "HDR 80/320 nits"로 바꾼 임시 빌드(커밋 안 함): 스왑 체인 만들기 38~48 ms(그 exe의 첫 실행만 2975 ms), PNG로 넘기면 "HDR swap chain released", 돌아오면 다시 만듦. `PrintWindow`가 DirectComposition 내용을 그대로 잡음: 같은 위치에 scRGB 값(SDR 모니터라 1.0 위는 잘림, 주황 (255, 255, 158))
 - 테스트: 곡선(항등·무릎·단조·최대 일치·색상 유지·NaN/음수), 게인 왕복(곡선 × 게인 = 원래, 16비트 저장 오차 < 0.02%), 최대 밝기(이상치 0.1%·투명 픽셀 무시), 부동소수 JPEG XL(최대 12): 캐시는 8비트 + 게인, 8비트 선형광 × 게인 ≈ 디코더 값, 반정밀도 변환(반올림·비정규·포화), HDR 층(하이라이트 4배·여유 2배로 줄임·선택 어둡게·글자판이 덮음·층 없으면 1.0), 1/2 단계 게인, 줄 단위 scRGB, 숨긴 창에서 실제 스왑 체인: 보낸 프레임을 GPU에서 다시 읽어 비트 일치(크기 바뀜, 한 줄 묶음보다 높은 프레임 포함)
 
+### 실생활 HDR: PQ·HLG AVIF와 PNG `cICP`, Ultra HDR JPEG (2026-12-01, 로드맵 3-1·3-2)
+
+- 코드 포인트 (`iv-codec/src/cicp.rs`, 새 의존성 없음): H.273 `Cicp`(원색·전달·행렬·전체 범위). 기준 흰색은 BT.2408의 203 nits = 1.0. PQ(16)는 ST 2084 EOTF ÷ 203(10 000 nits ≈ 49.26), HLG(18)는 역 OETF + BT.2100 기준 1000 nits 디스플레이 OOTF(시스템 감마 1.2, 휘도는 그 원색의 Y 행): 신호 0.75 ≈ 1.0, 1.0 ≈ 4.93. 원색은 색도 좌표에서 RGB→XYZ를 계산해 BT.709로 (1·4·5·6·7·8·9·10·11·12·22, 흰색이 D65가 아니면 Bradford 적응; BT.2020→709는 BT.2087 값과 일치). HDR인데 원색이 지정 없음·모름이면 BT.2020. 변환(`to_scrgb`)은 8/16비트 R'G'B'를 코드별 표(PQ는 빛, HLG는 장면광)로 바꾸고 HLG는 픽셀마다 OOTF, 이어 3×3 원색 행렬 → `RgbaF32`(직선 알파 유지, 좁은 범위면 먼저 펼침). 그 뒤는 다른 부동소수 이미지와 같음: 파이프라인이 SDR 곡선으로 8비트 + `HdrGain`, HDR 화면에서 하이라이트. SDR인데 광색역 원색(P3·BT.2020 …)이고 ICC가 없으면 `Cicp::sdr_icc`가 moxcms로 프로필을 만들어 `icc_profile`로 → 기존 색 관리가 sRGB로 바꿈(카메라 전달 1·6·14·15와 지정 없음은 sRGB로 간주, 4·5·8은 그대로)
+- AVIF: 컨테이너의 첫 `nclx`(`heif.rs`)가 AV1 시퀀스 헤더(직접 읽음: OBU를 따라가 `color_config`까지, 경계 검사)보다 우선(MIAF). HDR `nclx`는 ICC 프로필보다도 우선, 그 밖에는 프로필 → 코드 포인트 순. avif-decode는 시퀀스 헤더의 행렬·범위로 YCbCr를 풀므로(지정 없으면 BT.601) 컨테이너가 다른 Kr/Kb 행렬·범위를 말하면 R'G'B'를 YCbCr로 되돌려 그 행렬로 다시 풂(`rematrix`, 항등·YCgCo는 그대로). 10/12비트는 avif-decode의 16비트 출력에서 바로 EOTF로 — 8비트를 거치지 않음(테스트: 모든 픽셀 = 디코더 16비트 표본의 PQ EOTF, 상대 오차 1e-4)
+- PNG: `cICP`는 IDAT 전까지 청크 머리만 건너뛰며 읽음(정지 이미지만, 애니메이션은 8비트 합성이라 적용 안 함). PNG 3판대로 `iCCP`보다 우선: sRGB 원색이면 프로필을 버리고, 광색역이면 만든 프로필로. 행렬이 0이 아닌 `cICP`는 png 크레이트가 파일째 거부함(종전과 같음)
+- HDR로 풀린 AVIF·PNG는 `bits_per_channel = 32`(probe도 같음): 예산 계산이 부동소수 크기로, 제자리 저장은 `TooDeep` → 다른 이름으로(HDR 값을 8/16비트로 덮어쓰지 않음), `icc_profile`은 없음
+- Ultra HDR JPEG (`iv-codec/src/ultrahdr.rs`): 기본 JPEG은 그대로(사진가의 SDR 그림), 게인맵을 `Decoded::hdr`로. 게인맵 위치는 MPF(`APP2 MPF\0`, TIFF 머리 기준 오프셋, 리틀·빅 엔디안)의 JPEG인 첫 항목, 없거나 틀리면 기본 JPEG 끝(엔트로피 데이터의 채움·RST 처리) 뒤 4 KB 안의 SOI. 메타데이터는 게인맵 JPEG의 ISO 21496-1 이진(`APP2 urn:iso:std:iso:ts:21496:-1\0`, 공통 분모 유무·1/3채널·역방향) → XMP `hdrgm:`(속성·요소·`rdf:Seq`, 접두사는 `xmlns`에서 찾음, 기본값은 Adobe 명세) 순, 없으면 기본 JPEG의 것. 적용: HDR = (SDR 선형광 + offset_sdr) · 2^(min + (max − min) · g^(1/γ)) − offset_hdr(가중치 1 = 완전한 HDR 표현), 작은 게인맵은 스톱 단위 쌍선형 보간, 픽셀 게인은 가장 밝은 채널의 비(부동소수 경로와 같은 규칙), 최대 밝기는 `PeakHistogram`(`hdr_peak`와 같은 히스토그램)으로. 화면 여유에 맞추기는 `HDRCapacityMin/Max` 가중치 대신 다른 HDR과 같은 `ToneCurve`. 저장된 픽셀 격자 그대로라 EXIF 방향은 렌더러가 그림·게인에 함께 적용
+- 실패하지 않음: 게인맵이 없음·잘림(EOI 없음)·JPEG이 아님·메타데이터가 없음/말이 안 됨·`BaseRenditionIsHDR` 참이면 게인 없이 SDR JPEG 그대로. 파이프라인은 이미 8비트인 그림에 디코더가 준 게인을 크기가 맞으면 그대로 둠(전에는 `None`으로 덮였음 — 이 수정 없이는 파이프라인 시험이 실패함을 확인)
+- 시험: 단위(PQ 0 → 0, 0.5807 → 1.0, 1.0 → 49.26, 100·1000 nits 표값, 왕복; HLG 0.75 → 1.0, 1.0 → 4.93, 단조; BT.2020·P3 → 709 행렬과 휘도 계수; 좁은 범위; 시퀀스 헤더 읽기와 잘림; `rematrix` 왕복; `nclx` 읽기; ISO·XMP 파싱과 잘못된 값; MPF 항목; JPEG 끝 찾기; 보간·오프셋·최대 밝기). 통합(`iv-codec/tests/hdr.rs`, 시험 중에 만든 파일): 16비트 PQ·HLG PNG(probe 32비트, SDR 흰색 1.0·1000 nits·BT.2020 빨강 → 709, SDR 곡선의 게인 > 4), sRGB·P3 `cICP`, rav1e로 만든 10비트 4:4:4 PQ·HLG AVIF(시퀀스 헤더와 `nclx`가 같음 / 시퀀스는 지정 없음 + `nclx` / `nclx` 없음 / `nclx`가 sRGB), Ultra HDR(XMP + MPF, ISO만 + MPF 없음, 37×21에 10×6 게인맵, 잘림·MPF가 밖/안을 가리킴·메타데이터 없음/모순·HDR 기본·쓰레기 게인맵). 파이프라인: Ultra HDR은 픽셀이 평범한 디코드와 바이트 동일 + 게인 4배, PQ PNG는 8비트 + 게인(빛 왕복 3% 안)
+
 ### 남은 일 (다음 단계 후보)
 
 - 폴더 감시: 보고 있는 폴더에 다른 프로그램이 파일을 넣거나 지우면 목록 갱신 (지금은 폴더를 다시 열어야 반영)
-- AVIF `nclx`의 원색·전달 함수 색 관리(P3·BT.2020·PQ/HLG를 sRGB로), `clap` 자르기
+- AVIF `clap` 자르기
 - 실제 카메라 RAW 파일로 WIC 경로 검증 (샘플 필요)
 - RAR/CBR (unRAR 라이선스 확인 후)
 - 모니터 ICC 프로파일
-- HDR: AVIF·HEIC의 PQ/HLG(지금은 sRGB로 간주), Ultra HDR 게인맵 JPEG(`HdrGain` 경로에 그대로 얹을 수 있음), 부동소수 애니메이션의 HDR 출력, 처음 스왑 체인을 만드는 동안(수십 ms, 새 실행 파일의 첫 실행에서는 드라이버 준비로 약 3 초) UI 스레드가 기다림
+- HDR: HEIC의 PQ/HLG와 게인맵(WIC 경로), 실제 휴대폰 Ultra HDR·HDR AVIF 표본으로 확인(지금은 합성 파일만), 게인맵 가중치(`HDRCapacityMin/Max`)를 따르는 화면 맞춤, 게인맵 JPEG을 편집해 저장하면 게인맵은 빠짐, 부동소수 애니메이션의 HDR 출력, 처음 스왑 체인을 만드는 동안(수십 ms, 새 실행 파일의 첫 실행에서는 드라이버 준비로 약 3 초) UI 스레드가 기다림
 - 애니메이션 WebP/AVIF/JPEG XL로 변환
 - 절반보다 덜 줄이는 맞춤(3840×2400을 4K 화면에)은 여전히 원본에서 리샘플: 22 ms. 리샘플러 임시 버퍼를 대기 중에도 두면 빨라지지만 화면 크기의 두 배 메모리
 - 7z 페이지 캐시(최대 128 MiB)는 디코드 예산 밖

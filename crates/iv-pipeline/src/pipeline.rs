@@ -510,7 +510,8 @@ fn is_opaque(img: &ImageBuf) -> bool {
 }
 
 /// What the cache keeps of a decode: the pixels (every frame) as 8-bit RGBA, and `has_alpha`
-/// cleared when no pixel of any frame is transparent.
+/// cleared when no pixel of any frame is transparent. A decoder's own gains for 8-bit pixels (a
+/// JPEG's gain map) are kept as they are; float pixels get theirs from the tone mapping.
 fn display_ready(mut d: Decoded) -> Decoded {
     match &mut d.animation {
         Some(anim) => {
@@ -519,6 +520,10 @@ fn display_ready(mut d: Decoded) -> Decoded {
             }
             // the first frame is the still image: keep sharing it
             d.image = anim.frames[0].image.clone();
+        }
+        None if d.image.format() == PixelFormat::Rgba8 => {
+            // gains only make sense over the pixels they were made for
+            d.hdr = d.hdr.take().filter(|g| (g.width(), g.height()) == (d.image.width(), d.image.height()));
         }
         None => (d.image, d.hdr) = to_display_hdr(d.image.clone(), true),
     }
