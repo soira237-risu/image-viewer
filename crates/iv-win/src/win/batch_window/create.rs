@@ -1,5 +1,5 @@
 //! Building the window: its class, and its controls in the order Tab goes through them, each in
-//! the viewer's dark look unless high contrast asks for the user's own colours.
+//! the viewer's look unless high contrast asks for the user's own colours.
 
 use std::cell::{Cell, RefCell};
 
@@ -9,8 +9,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX};
 use windows::Win32::UI::Controls::{
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_OWNERDATA,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, PBM_SETBARCOLOR, PBM_SETBKCOLOR, PROGRESS_CLASSW, SetWindowTheme,
-    WC_LISTVIEWW,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, PROGRESS_CLASSW, SetWindowTheme, WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW,
@@ -46,7 +45,7 @@ pub(super) fn create(
     choices: Vec<FormatChoice>,
 ) -> windows::core::Result<Window> {
     STRINGS.with(|c| c.set(s));
-    // the viewer's dark look, unless high contrast asks for the user's own colours
+    // the viewer's look, unless high contrast asks for the user's own colours
     let themed = theme::enabled();
     THEMED.with(|t| t.set(themed));
     unsafe {
@@ -114,7 +113,7 @@ pub(super) fn create(
             }
             let h = b.add(w!("EDIT"), "", style as u32, x, y, w, 24, id)?;
             if themed {
-                theme::dark_control(h);
+                theme::theme_control(h);
             }
             Ok(h)
         };
@@ -132,7 +131,7 @@ pub(super) fn create(
         let drop_down = |x, y, w, height, id| -> windows::core::Result<HWND> {
             let h = b.add(w!("COMBOBOX"), "", combo_style, x, y, w, height, id)?;
             if themed {
-                theme::dark_control(h);
+                theme::theme_control(h);
             }
             Ok(h)
         };
@@ -157,7 +156,7 @@ pub(super) fn create(
             set_column(list, i, title(s), Some(controls::scale(width, dpi)), true);
         }
         if themed {
-            theme::dark_list_view(list);
+            theme::theme_list_view(list);
         }
         label(|s| s.batch_output, MARGIN, OUT_Y, LEFT_LABEL_W)?;
         let out = in_form(field(LEFT_FIELD_X, OUT_Y, PATH_W, ID_OUT, false)?);
@@ -182,8 +181,7 @@ pub(super) fn create(
         if themed {
             // the classic bar takes colours; the themed one is always green on white
             let _ = SetWindowTheme(progress, w!(""), w!(""));
-            SendMessageW(progress, PBM_SETBARCOLOR, None, Some(LPARAM(theme::colour::ACCENT as isize)));
-            SendMessageW(progress, PBM_SETBKCOLOR, None, Some(LPARAM(theme::colour::SURFACE as isize)));
+            theme::theme_progress(progress);
         }
         let status = line(MARGIN, PROGRESS_Y + 20, LEFT_W)?;
 

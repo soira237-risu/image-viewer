@@ -29,7 +29,7 @@ use super::theme;
 use super::{UiEvent, dialogs, post_ui, wide};
 use crate::assoc::Check;
 use crate::i18n::{Language, Strings};
-use crate::settings::{Choice, Settings, StartupWindow};
+use crate::settings::{Choice, Settings, StartupWindow, ThemeMode};
 use crate::update::{self, Outcome, State};
 use crate::view::ZoomOnOpen;
 use iv_pipeline::{AtEnd, SortBy};
@@ -61,6 +61,7 @@ const ID_THUMBNAILS_OFF: i32 = 123;
 const ID_FRAME_COUNTER: i32 = 124;
 const ID_HDR_OUTPUT: i32 = 125;
 const ID_FLOATING_HUD: i32 = 126;
+const ID_THEME: i32 = 127;
 /// The dialog manager's OK (Enter) and Cancel (Esc); Cancel is also the Cancel button's id.
 const ID_OK: i32 = 1;
 const ID_CANCEL: i32 = 2;
@@ -155,6 +156,17 @@ fn startup_items(s: &Strings) -> Vec<&'static str> {
         .collect()
 }
 
+fn theme_items(s: &Strings) -> Vec<&'static str> {
+    ThemeMode::ALL
+        .iter()
+        .map(|t| match t {
+            ThemeMode::System => s.theme_system,
+            ThemeMode::Dark => s.theme_dark,
+            ThemeMode::Light => s.theme_light,
+        })
+        .collect()
+}
+
 /// Language names are the same in every language.
 fn language_items(_: &Strings) -> Vec<&'static str> {
     Language::ALL.iter().map(|l| l.native_name()).collect()
@@ -201,6 +213,7 @@ struct Window {
     frame_counter: HWND,
     hdr_output: HWND,
     floating_hud: HWND,
+    theme: HWND,
     sort: HWND,
     descending: HWND,
     at_end: HWND,
@@ -300,7 +313,7 @@ fn fit_tabs(tabs: HWND) {
 
 /// The window (hidden) over `owner`, laid out for `dpi` and labelled in `s`'s language.
 fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
-    // the viewer's dark look, unless high contrast asks for the user's own colours
+    // the viewer's look, unless high contrast asks for the user's own colours
     let themed = theme::enabled();
     THEMED.with(|t| t.set(themed));
     unsafe {
@@ -370,7 +383,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
             }
             let h = on_page(b.add(w!("EDIT"), "", style as u32, VALUE_X, y, 100, 24, id)?);
             if themed {
-                theme::dark_control(h);
+                theme::theme_control(h);
             }
             Ok(h)
         };
@@ -387,7 +400,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
             // the height is the open list's: room for every item
             let h = on_page(b.add(w!("COMBOBOX"), "", style, VALUE_X, y, VALUE_W, 160, id)?);
             if themed {
-                theme::dark_control(h);
+                theme::theme_control(h);
             }
             set_items(h, &items(s), 0);
             combos.borrow_mut().push((h, items));
@@ -398,7 +411,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
         let tab_style = WS_TABSTOP.0 | WS_CLIPSIBLINGS.0;
         let tabs = b.add(WC_TABCONTROLW, "", tab_style, 8, 8, WIDTH - 16, 30, ID_TABS)?;
         if themed {
-            theme::dark_tabs(tabs);
+            theme::tab_strip(tabs);
         }
         for (i, title) in TABS.iter().enumerate() {
             set_tab_title(tabs, i, title(s), true);
@@ -445,6 +458,8 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
         let frame_counter = check(|s| s.frame_counter_setting, top + 124, ID_FRAME_COUNTER)?;
         let hdr_output = check(|s| s.hdr_output_setting, top + 150, ID_HDR_OUTPUT)?;
         let floating_hud = check(|s| s.floating_hud_setting, top + 176, ID_FLOATING_HUD)?;
+        label(|s| s.theme, top + 208)?;
+        let theme = combo(top + 208, ID_THEME, theme_items)?;
 
         page.set(NAVIGATION);
         label(|s| s.sort_by, top)?;
@@ -489,6 +504,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
             frame_counter,
             hdr_output,
             floating_hud,
+            theme,
             sort,
             descending,
             at_end,
@@ -593,6 +609,7 @@ fn fill(s: &Settings) {
         select(w.sort, s.sort.index());
         select(w.at_end, s.at_end.index());
         select(w.startup, s.startup_window.index());
+        select(w.theme, s.theme.index());
         SYNCING.with(|c| c.set(false));
     });
     set_swatch(s.background);
@@ -713,6 +730,15 @@ pub fn set_language(s: &Strings) {
     show_status(s);
 }
 
+/// Brings the window (if it exists) into the theme's palette in use.
+pub fn apply_theme() {
+    if let Some(h) = hwnd()
+        && THEMED.with(Cell::get)
+    {
+        theme::refresh_window(h, theme::Backdrop::Mica);
+    }
+}
+
 pub fn hide() {
     if let Some(h) = hwnd() {
         unsafe {
@@ -820,6 +846,7 @@ fn read(prev: &Settings) -> Settings {
         s.sort = chosen(w.sort, prev.sort);
         s.at_end = chosen(w.at_end, prev.at_end);
         s.startup_window = chosen(w.startup, prev.startup_window);
+        s.theme = chosen(w.theme, prev.theme);
         s
     })
 }
@@ -872,7 +899,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     | ID_DESCENDING,
                     BN_CLICKED,
                 )
-                | (ID_LANGUAGE | ID_ZOOM | ID_SORT | ID_AT_END | ID_STARTUP, CBN_SELCHANGE) => {
+                | (ID_LANGUAGE | ID_ZOOM | ID_SORT | ID_AT_END | ID_STARTUP | ID_THEME, CBN_SELCHANGE) => {
                     changed(read(&current));
                 }
                 (ID_COLOUR, BN_CLICKED) => {
@@ -1327,6 +1354,41 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
+    /// The theme list shows the setting, reports a choice as a change, and the window takes the
+    /// palette it comes to (its title bar, fields and lists repainted). Built hidden, never shown.
+    #[test]
+    fn theme_choice_round_trips_and_restyles_the_window() {
+        controls::init_common_controls();
+        let w = create(HWND::default(), 96, &crate::i18n::KO).expect("settings window");
+        let (hwnd, combo) = (w.hwnd, w.theme);
+        assert!(w.pages.iter().any(|(h, page)| *h == combo && *page == VIEW), "on the View page");
+        WINDOW.with(|c| *c.borrow_mut() = Some(w));
+        let start = Settings::default();
+        opened(&start);
+        assert_eq!(selected(combo), Some(ThemeMode::System.index()));
+        for theme in ThemeMode::ALL {
+            let mut s = Settings::default();
+            s.theme = *theme;
+            fill(&s);
+            assert_eq!(selected(combo), Some(theme.index()));
+            assert_eq!(read(&start).theme, *theme);
+        }
+        // relabelled with the language, keeping the choice
+        set_language(&crate::i18n::EN);
+        assert_eq!(selected(combo), Some(ThemeMode::Light.index()));
+        // the other palette reaches the open window without breaking it
+        if THEMED.with(Cell::get) {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                theme::set_mode(mode);
+                apply_theme();
+                assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+            }
+        }
+        while super::super::take_ui().is_some() {}
+        let hwnd = WINDOW.with(|c| c.borrow_mut().take().unwrap().hwnd);
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
     #[test]
     fn every_choice_has_a_label_in_both_languages() {
         for s in [&crate::i18n::KO, &crate::i18n::EN] {
@@ -1334,7 +1396,8 @@ mod tests {
             assert_eq!(sort_items(s).len(), SortBy::ALL.len());
             assert_eq!(at_end_items(s).len(), AtEnd::ALL.len());
             assert_eq!(startup_items(s).len(), StartupWindow::ALL.len());
-            for items in [zoom_items(s), sort_items(s), at_end_items(s), startup_items(s)] {
+            assert_eq!(theme_items(s).len(), ThemeMode::ALL.len());
+            for items in [zoom_items(s), sort_items(s), at_end_items(s), startup_items(s), theme_items(s)] {
                 let unique: std::collections::HashSet<_> = items.iter().collect();
                 assert_eq!(unique.len(), items.len(), "{items:?}");
             }

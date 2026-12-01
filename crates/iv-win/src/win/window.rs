@@ -374,7 +374,9 @@ pub fn run(opts: Options) -> i32 {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
     controls::init_common_controls();
-    theme::enable_dark_menus();
+    // the palette of the viewer's windows and floating toolbar, and the mode of its menus
+    theme::set_mode(opts.settings.theme);
+    theme::apply_menu_theme(opts.settings.theme);
 
     let saved_place = opts.settings_path.as_deref().and_then(|p| WindowPlacement::load(&WindowPlacement::path_for(p)));
     let language = opts.settings.language;

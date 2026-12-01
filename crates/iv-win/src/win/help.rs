@@ -1,5 +1,8 @@
 //! The help window (F1): every command with the keys bound to it in the keymap in use, then the
 //! mouse actions, in a two-column list. The contents come from [`crate::help::rows`].
+//!
+//! An owned dialog-style window like the settings window (no taskbar button, as it has an owner),
+//! not a tool window, whose Windows 11 title bar has the old flat close button.
 
 use std::cell::{Cell, RefCell};
 
@@ -65,7 +68,7 @@ fn create(owner: HWND, t: &Strings) -> windows::core::Result<Window> {
         RegisterClassW(&class);
         let dpi = GetDpiForWindow(owner).max(96);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let ex = WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT;
+        let ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
         let mut r = RECT { left: 0, top: 0, right: scale(WIDTH, dpi), bottom: scale(HEIGHT, dpi) };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, ex, dpi);
         let mut o = RECT::default();
@@ -96,7 +99,7 @@ fn create(owner: HWND, t: &Strings) -> windows::core::Result<Window> {
         let ex_style = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize;
         SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(ex_style as usize)), Some(LPARAM(ex_style)));
         if themed {
-            theme::dark_list_view(list);
+            theme::theme_list_view(list);
         }
         for (i, text) in [t.help_action, t.help_keys].into_iter().enumerate() {
             let mut text = wide(text);
@@ -183,6 +186,15 @@ pub fn refresh(t: &Strings, rows: &[Row]) {
     });
 }
 
+/// Brings the window (if it exists) into the theme's palette in use.
+pub fn apply_theme() {
+    if let Some(h) = hwnd()
+        && THEMED.with(Cell::get)
+    {
+        theme::refresh_window(h, theme::Backdrop::Acrylic);
+    }
+}
+
 pub fn hide() {
     if let Some(h) = hwnd() {
         unsafe {
@@ -214,5 +226,37 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Controls::LVM_GETBKCOLOR;
+
+    /// The help window builds hidden as an owned dialog-style window, not a tool window, and
+    /// takes the other palette when the theme changes.
+    #[test]
+    fn help_is_a_dialog_style_window_and_follows_the_theme() {
+        controls::init_common_controls();
+        let w = create(HWND::default(), &crate::i18n::EN).expect("help window");
+        let ex = unsafe { GetWindowLongW(w.hwnd, GWL_EXSTYLE) } as u32;
+        assert_eq!(ex & WS_EX_TOOLWINDOW.0, 0, "not a tool window");
+        assert_ne!(ex & WS_EX_DLGMODALFRAME.0, 0, "a dialog frame like the settings window's");
+        let back = |list: HWND| unsafe { SendMessageW(list, LVM_GETBKCOLOR, None, None) }.0 as u32;
+        if THEMED.with(Cell::get) {
+            let (hwnd, list) = (w.hwnd, w.list);
+            WINDOW.with(|c| *c.borrow_mut() = Some(w));
+            theme::set_mode(crate::settings::ThemeMode::Light);
+            apply_theme();
+            assert_eq!(back(list), theme::LIGHT.surface);
+            theme::set_mode(crate::settings::ThemeMode::Dark);
+            apply_theme();
+            assert_eq!(back(list), theme::DARK.surface);
+            WINDOW.with(|c| c.borrow_mut().take());
+            unsafe { DestroyWindow(hwnd).unwrap() };
+        } else {
+            unsafe { DestroyWindow(w.hwnd).unwrap() };
+        }
     }
 }

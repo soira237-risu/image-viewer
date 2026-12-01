@@ -2,9 +2,9 @@
 //!
 //! Zero GPU driver overhead: only the small bounding boxes of the floating capsule and side
 //! navigation arrows are blurred (two-pass separable box blur for a frosted-glass backdrop),
-//! tinted with WinUI 3 dark Acrylic colours, edged with a subtle top-lit 1 px border and
-//! anti-aliased through signed distance fields. Any pixel touched clears the frame's HDR layer
-//! so the HUD stays legible above HDR highlights as well.
+//! tinted with WinUI 3 Acrylic colours (dark or light, following the theme), edged with a subtle
+//! 1 px border and top highlight and anti-aliased through signed distance fields. Any pixel
+//! touched clears the frame's HDR layer so the HUD stays legible above HDR highlights as well.
 
 use crate::raster::{Frame, Label};
 
@@ -92,6 +92,67 @@ pub struct HudInput<'a> {
     pub is_fitted: bool,
     pub hovered: Option<HudAction>,
     pub pressed: Option<HudAction>,
+    /// Dark Acrylic (light text and icons on smoky glass) or light Acrylic (dark text and icons
+    /// on frosted white glass), as the theme in use.
+    pub dark: bool,
+}
+
+/// The colours of one Acrylic look. A tint is a colour with its opacity (0..=255) over the
+/// blurred backdrop.
+struct Style {
+    /// The side arrows at rest, hovered and pressed.
+    arrow: [([u8; 3], u32); 3],
+    capsule: ([u8; 3], u32),
+    /// The 1 px edge: its colour and opacity, plus more opacity towards the top (top-lit).
+    edge: ([u8; 3], f32, f32),
+    /// A white highlight just inside the top edge (the light look's specular rim), its opacity.
+    highlight: f32,
+    /// Darkening of the drop shadow at its strongest (0..=255).
+    shadow: f32,
+    text: [u8; 3],
+    icon: [u8; 3],
+    icon_hot: [u8; 3],
+    hover_fill: ([u8; 3], u32),
+    pressed_fill: ([u8; 3], u32),
+    separator: ([u8; 3], u32),
+    badge: [u8; 3],
+}
+
+/// WinUI 3 dark Acrylic: smoky glass, white text and icons, a faint top-lit white edge.
+const DARK_STYLE: Style = Style {
+    arrow: [([28, 28, 32], 178), ([44, 44, 52], 198), ([54, 54, 62], 210)],
+    capsule: ([26, 26, 30], 194),
+    edge: ([255, 255, 255], 34.0, 28.0),
+    highlight: 0.0,
+    shadow: 95.0,
+    text: [236, 236, 240],
+    icon: [218, 218, 224],
+    icon_hot: [255, 255, 255],
+    hover_fill: ([255, 255, 255], 36),
+    pressed_fill: ([42, 120, 214], 150),
+    separator: ([255, 255, 255], 38),
+    badge: [226, 122, 24],
+};
+
+/// WinUI 3 light Acrylic: bright frosted white glass, a dark hairline edge with a white top
+/// highlight, charcoal text and icons, a gentle shadow.
+const LIGHT_STYLE: Style = Style {
+    arrow: [([249, 249, 249], 206), ([240, 240, 242], 218), ([228, 228, 232], 228)],
+    capsule: ([250, 250, 250], 212),
+    edge: ([0, 0, 0], 30.0, 0.0),
+    highlight: 150.0,
+    shadow: 60.0,
+    text: [26, 26, 28],
+    icon: [44, 44, 50],
+    icon_hot: [14, 14, 18],
+    hover_fill: ([0, 0, 0], 20),
+    pressed_fill: ([0, 95, 184], 56),
+    separator: ([0, 0, 0], 34),
+    badge: [242, 140, 28],
+};
+
+fn style(dark: bool) -> &'static Style {
+    if dark { &DARK_STYLE } else { &LIGHT_STYLE }
 }
 
 fn px(v: i32, dpi: u32) -> i32 {
@@ -182,6 +243,7 @@ pub fn layout(input: &HudInput<'_>) -> HudLayout {
 /// Draws the floating Acrylic HUD onto `frame`.
 pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
     let dpi = input.dpi.max(96);
+    let st = style(input.dark);
     let s = |v: i32| px(v, dpi);
     let blur_r = s(6).clamp(3, 14) as usize;
 
@@ -194,15 +256,9 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
         let hovered = input.hovered == Some(action);
         let pressed = input.pressed == Some(action);
         let radius = s(10) as f32;
-        let tint = if pressed {
-            ([54, 54, 62], 210u32)
-        } else if hovered {
-            ([44, 44, 52], 198u32)
-        } else {
-            ([28, 28, 32], 178u32)
-        };
-        draw_acrylic_panel(frame, rect, radius, blur_r, tint.0, tint.1, dpi);
-        let icon_col = if hovered || pressed { [255, 255, 255] } else { [224, 224, 230] };
+        let tint = st.arrow[if pressed { 2 } else { usize::from(hovered) }];
+        draw_acrylic_panel(frame, rect, radius, blur_r, tint, st, dpi);
+        let icon_col = if hovered || pressed { st.icon_hot } else { st.icon };
         draw_chevron(frame, rect, action == HudAction::Next, icon_col, dpi);
     }
 
@@ -213,23 +269,24 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
     // 2. Bottom Acrylic floating capsule
     let cap = layout.capsule;
     let radius = cap.h as f32 * 0.5;
-    draw_acrylic_panel(frame, cap, radius, blur_r, [26, 26, 30], 194, dpi);
+    draw_acrylic_panel(frame, cap, radius, blur_r, st.capsule, st, dpi);
 
     // 3. Status label
     if let Some(label) = input.label {
-        draw_label_at(frame, label, layout.label_pos, [236, 236, 240]);
+        draw_label_at(frame, label, layout.label_pos, st.text);
     }
 
     // 4. HDR badge
     if let Some(badge) = layout.hdr_badge {
-        draw_hdr_badge(frame, badge, dpi);
+        draw_hdr_badge(frame, badge, st.badge, dpi);
     }
 
     // 5. Subtle vertical separator
     if layout.sep_x > cap.x {
         let top = cap.y + s(10);
         let bot = cap.y + cap.h - s(10);
-        blend_rect(frame, HudRect { x: layout.sep_x, y: top, w: 1, h: (bot - top).max(1) }, [255, 255, 255], 38);
+        let (col, alpha) = st.separator;
+        blend_rect(frame, HudRect { x: layout.sep_x, y: top, w: 1, h: (bot - top).max(1) }, col, alpha);
     }
 
     // 6. Action icon buttons
@@ -237,11 +294,11 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
         let hovered = input.hovered == Some(action);
         let pressed = input.pressed == Some(action);
         if pressed {
-            draw_rounded_fill(frame, rect, s(7) as f32, [42, 120, 214], 150);
+            draw_rounded_fill(frame, rect, s(7) as f32, st.pressed_fill.0, st.pressed_fill.1);
         } else if hovered {
-            draw_rounded_fill(frame, rect, s(7) as f32, [255, 255, 255], 36);
+            draw_rounded_fill(frame, rect, s(7) as f32, st.hover_fill.0, st.hover_fill.1);
         }
-        let icon_col = if hovered || pressed { [255, 255, 255] } else { [218, 218, 224] };
+        let icon_col = if hovered || pressed { st.icon_hot } else { st.icon };
         match action {
             HudAction::RotateCw => draw_rotate_icon(frame, rect, icon_col, dpi),
             HudAction::ToggleFit => draw_fit_icon(frame, rect, input.is_fitted, icon_col, dpi),
@@ -276,15 +333,15 @@ fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Draws a frosted Acrylic panel with soft drop shadow, two-pass blurred backdrop, tint, and a
-/// top-lit 1 px border (WinUI 3 Acrylic signature).
+/// Draws a frosted Acrylic panel with soft drop shadow, two-pass blurred backdrop, `tint`, and
+/// `st`'s 1 px edge and top highlight (WinUI 3 Acrylic signature).
 fn draw_acrylic_panel(
     frame: &mut Frame,
     rect: HudRect,
     radius: f32,
     blur_r: usize,
-    tint: [u8; 3],
-    tint_alpha: u32,
+    (tint, tint_alpha): ([u8; 3], u32),
+    st: &Style,
     dpi: u32,
 ) {
     let (fw, fh) = (frame.width() as i32, frame.height() as i32);
@@ -359,7 +416,7 @@ fn draw_acrylic_panel(
                 let ds = sd_rounded_box(px_f, py - shadow_dy, cx, cy, hx, hy, radius);
                 if ds < shadow_spread {
                     let t = (1.0 - (ds.max(0.0) / shadow_spread)).powi(2);
-                    let sa = (t * 95.0) as u32;
+                    let sa = (t * st.shadow) as u32;
                     let keep = 255 - sa;
                     r = r * keep / 255;
                     g = g * keep / 255;
@@ -376,13 +433,23 @@ fn draw_acrylic_panel(
                 let mut fg = (u32::from(bg[1]) * inv_tint + u32::from(tint[1]) * tint_alpha) / 255;
                 let mut fb = (u32::from(bg[2]) * inv_tint + u32::from(tint[2]) * tint_alpha) / 255;
 
-                // Subtle 1 px top-lit specular border (WinUI 3 Acrylic edge)
+                // Subtle 1 px border, stronger towards the top (WinUI 3 Acrylic edge)
+                let (edge, edge_base, edge_top) = st.edge;
+                let mix = |c: u32, to: u8, a: u32| (c * (255 - a) + u32::from(to) * a) / 255;
                 if d > -1.45 {
                     let border_cov = (1.0 - (d + 0.5).abs()).clamp(0.0, 1.0);
-                    let ba = ((34.0 + 28.0 * top_factor) * border_cov) as u32;
-                    fr = fr + (255 - fr) * ba / 255;
-                    fg = fg + (255 - fg) * ba / 255;
-                    fb = fb + (255 - fb) * ba / 255;
+                    let ba = (((edge_base + edge_top * top_factor) * border_cov) as u32).min(255);
+                    fr = mix(fr, edge[0], ba);
+                    fg = mix(fg, edge[1], ba);
+                    fb = mix(fb, edge[2], ba);
+                }
+                // A white specular rim just inside the top edge
+                if st.highlight > 0.0 && d > -2.6 && d < -0.4 {
+                    let rim_cov = (1.0 - (d + 1.5).abs()).clamp(0.0, 1.0);
+                    let ha = ((st.highlight * top_factor * rim_cov) as u32).min(255);
+                    fr = mix(fr, 255, ha);
+                    fg = mix(fg, 255, ha);
+                    fb = mix(fb, 255, ha);
                 }
 
                 let ca = (cov * 255.0).round() as u32;
@@ -528,10 +595,10 @@ fn draw_label_at(frame: &mut Frame, label: &Label, pos: (i32, i32), col: [u8; 3]
     }
 }
 
-/// Draws a warm amber-orange rounded "HDR" pill with crisp vector strokes.
-fn draw_hdr_badge(frame: &mut Frame, rect: HudRect, dpi: u32) {
+/// Draws a warm amber-orange rounded "HDR" pill in `colour` with crisp dark vector strokes.
+fn draw_hdr_badge(frame: &mut Frame, rect: HudRect, colour: [u8; 3], dpi: u32) {
     let radius = px(5, dpi) as f32;
-    draw_rounded_fill(frame, rect, radius, [226, 122, 24], 235);
+    draw_rounded_fill(frame, rect, radius, colour, 235);
     // Crisp vector strokes for "H D R" inside the badge
     let stroke = (px(1, dpi) as f32 * 0.72).max(0.65);
     let x0 = rect.x as f32 + rect.w as f32 * 0.17;
@@ -734,6 +801,7 @@ mod tests {
             is_fitted: true,
             hovered: None,
             pressed: None,
+            dark: true,
         };
         let lay = layout(&input);
         assert!(!lay.capsule.is_empty());
@@ -775,6 +843,7 @@ mod tests {
             is_fitted: false,
             hovered: Some(HudAction::RotateCw),
             pressed: None,
+            dark: true,
         };
         let lay = layout(&input);
         draw(&mut frame, &lay, &input);
@@ -791,5 +860,73 @@ mod tests {
         // If HDR had NOT been cleared, alpha would still be 0x3c00 with raw 0x3c00 RGB (1.0),
         // whereas SDR-blended pixels carry srgb_decode(mid) * 2.5 != 1.0
         assert_ne!(scrgb[cx as usize], [0x3c00; 4], "HUD must override HDR layer");
+    }
+
+    /// The capsule over a uniform backdrop `back`, drawn in the dark or light look: the frame,
+    /// the layout and where the label is.
+    fn drawn_over(back: u32, dark: bool) -> (Frame, HudLayout) {
+        let mut frame = Frame::new(480, 240);
+        frame.set_hdr(Some(HdrTarget { headroom: 4.0, sdr_white: 2.5 }));
+        {
+            let (pxs, hdr) = frame.buffers_mut();
+            pxs.fill(back);
+            if let Some(h) = hdr {
+                h.fill([0x3c00; 4]);
+            }
+        }
+        let label = Label { width: 40, height: 12, coverage: vec![255; 40 * 12] };
+        let input = HudInput {
+            viewport: (480, 240),
+            dpi: 96,
+            label: Some(&label),
+            hdr_active: true,
+            can_navigate: true,
+            is_fitted: false,
+            hovered: None,
+            pressed: None,
+            dark,
+        };
+        let lay = layout(&input);
+        draw(&mut frame, &lay, &input);
+        (frame, lay)
+    }
+
+    fn luma(p: [u8; 3]) -> u32 {
+        (u32::from(p[0]) * 2126 + u32::from(p[1]) * 7152 + u32::from(p[2]) * 722) / 10000
+    }
+
+    /// Light Acrylic is bright frosted glass with dark, readable text even over a dark canvas;
+    /// dark Acrylic is smoky glass with light text even over a bright one. Both clear the HDR
+    /// layer under them and leave the rest of the frame alone.
+    #[test]
+    fn light_and_dark_acrylic_keep_text_readable() {
+        let dark_canvas = 0x001a_1a1c;
+        let bright_canvas = 0x00f0_f0f0;
+        for (back, dark) in [(dark_canvas, false), (bright_canvas, false), (dark_canvas, true), (bright_canvas, true)] {
+            let (frame, lay) = drawn_over(back, dark);
+            let at = format!("dark {dark} over {back:06x}");
+            assert_eq!(frame.rgb(4, 4), [(back >> 16) as u8, (back >> 8) as u8, back as u8], "{at}: outside");
+            // the glass between the label and the separator, away from the edge
+            let glass = frame.rgb((lay.sep_x - 3) as u32, (lay.capsule.y + lay.capsule.h / 2) as u32);
+            // a pixel of the (fully covered) label
+            let text = frame.rgb((lay.label_pos.0 + 20) as u32, (lay.label_pos.1 + 6) as u32);
+            if dark {
+                assert!(luma(glass) < 100, "{at}: smoky glass, got {glass:?}");
+                assert!(luma(text) > 200, "{at}: light text, got {text:?}");
+            } else {
+                assert!(luma(glass) > 190, "{at}: frosted white glass, got {glass:?}");
+                assert!(luma(text) < 50, "{at}: charcoal text, got {text:?}");
+            }
+            let y = (lay.capsule.y + lay.capsule.h / 2) as usize;
+            let mut scrgb = vec![[0u16; 4]; 480];
+            frame.scrgb_into(y..y + 1, &mut scrgb);
+            assert_ne!(scrgb[(lay.sep_x - 3) as usize], [0x3c00; 4], "{at}: HUD must override HDR layer");
+        }
+        // the light capsule's rim is darker than its glass (a hairline frames it on white)
+        let (frame, lay) = drawn_over(bright_canvas, false);
+        let cy = (lay.capsule.y + lay.capsule.h / 2) as u32;
+        let rim = frame.rgb(lay.capsule.x as u32, cy);
+        let glass = frame.rgb((lay.sep_x - 3) as u32, cy);
+        assert!(luma(rim) < luma(glass), "rim {rim:?} vs glass {glass:?}");
     }
 }

@@ -24,7 +24,7 @@ use iv_pipeline::{
     siblings, step_or_cross,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ScreenToClient};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -50,7 +50,7 @@ use crate::i18n::{Strings, fill};
 use crate::keymap::{Chord, Keymap};
 use crate::panel::{PanelAction, PanelContext, PanelState, typed_resize};
 use crate::raster::{self, Frame, HdrTarget, Page, Picture, Style};
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemeMode};
 use crate::trace::Trace;
 use crate::update::{self, Failure, Outcome};
 use crate::view::{Fit, ScreenRect, ViewState, ZoomMode};

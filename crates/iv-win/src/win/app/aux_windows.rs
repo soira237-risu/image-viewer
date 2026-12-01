@@ -461,6 +461,7 @@ impl App {
                 let language_changed = s.language != self.settings.language;
                 let help_changed = language_changed || s.wheel_navigates != self.settings.wheel_navigates;
                 let zoom_changed = s.zoom_on_open != self.settings.zoom_on_open;
+                let theme_changed = s.theme != self.settings.theme;
                 let sort_changed = s.sort_order() != self.settings.sort_order();
                 self.settings = s.clamped();
                 if zoom_changed {
@@ -487,6 +488,10 @@ impl App {
                     help::refresh(self.t(), &self.help_rows());
                 }
                 self.panel.quality = self.settings.save_quality;
+                if theme_changed {
+                    // chosen in the settings window, or put back by its Cancel
+                    self.apply_theme_setting();
+                }
                 self.settings_changed();
             }
             // Save closes the window once the file is written; a failed write keeps it open
@@ -551,6 +556,53 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Uses the theme setting: the palette, the menus' mode, and every open window in it.
+    pub(super) fn apply_theme_setting(&mut self) {
+        let theme = self.settings.theme;
+        let changed = theme::set_mode(theme);
+        theme::apply_menu_theme(theme);
+        self.trace.mark(&format!("theme {theme:?}: {}", if theme::is_dark() { "dark" } else { "light" }));
+        if changed {
+            self.restyle_windows();
+        }
+    }
+
+    /// Windows' app mode changed (`WM_SETTINGCHANGE` "ImmersiveColorSet"): a theme that follows
+    /// it takes the new palette.
+    pub(super) fn system_theme_changed(&mut self) {
+        if self.settings.theme != ThemeMode::System {
+            return;
+        }
+        let changed = theme::refresh_system();
+        theme::apply_menu_theme(ThemeMode::System);
+        if changed {
+            self.trace.mark(&format!("system theme: {}", if theme::is_dark() { "dark" } else { "light" }));
+            self.restyle_windows();
+        }
+    }
+
+    /// Brings every window into the palette in use: the main window's chrome (its title bar
+    /// keeps the canvas colour, with text and buttons that read on it) and floating toolbar, and
+    /// whichever of the settings, edit panel, help and batch windows have been made.
+    fn restyle_windows(&mut self) {
+        if theme::enabled() {
+            if let Some(hwnd) = self.hwnd {
+                theme::style_window(hwnd, theme::Backdrop::Main);
+                theme::set_caption_colour(hwnd, self.settings.background);
+                unsafe {
+                    let _ = DrawMenuBar(hwnd);
+                    let _ = RedrawWindow(Some(hwnd), None, None, RDW_FRAME | RDW_INVALIDATE);
+                }
+            }
+            settings_window::apply_theme();
+            panel::apply_theme();
+            help::apply_theme();
+            batch_window::apply_theme();
+        }
+        // the floating toolbar is drawn in the frame
+        self.invalidate();
     }
 
     pub(super) fn settings_changed(&mut self) {

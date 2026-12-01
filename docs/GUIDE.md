@@ -109,6 +109,7 @@
 | 보기 | 움직이는 이미지의 프레임 번호 표시 | `frame_counter = true` |
 | 보기 | HDR 모니터에서 HDR 이미지 하이라이트 표시 | `hdr_output = true` |
 | 보기 | 마우스를 움직이면 하단에 플로팅 도구 모음 표시 | `floating_hud = true` |
+| 보기 | 테마 (설정·편집·도움말·일괄 변환 창, 메뉴, 플로팅 도구 모음) | `theme = "system"` / `"dark"` / `"light"` |
 | 탐색 | 정렬 기준 / 거꾸로 정렬 | `sort = "name"` / `"modified"` / `"size"`, `sort_descending = false` |
 | 탐색 | 폴더 끝에서 | `at_end = "wrap"` / `"stop"` / `"next_folder"` |
 | 탐색 | 미리 읽을 장수 / 캐시 메모리 (MiB, 재시작 후 적용) | `prefetch_count = 6` (0–32), `cache_mib = 1024` (64–65536) |
@@ -117,6 +118,7 @@
 - 창 위치·크기·최대화 상태는 설정 파일 옆의 `window.toml`에 따로 저장됩니다(`settings.toml`을 덮어쓰지 않아 수동 편집과 주석이 유지됩니다).
 - 읽지 못한 `settings.toml`은 저장 시 `settings.toml.bak`(`.bak2`, …)으로 백업한 뒤 원자적으로 새로 씁니다.
 - 구버전의 `wrap = true / false`는 `at_end = "wrap"` / `"stop"`으로 자동 해석합니다.
+- `theme = "system"`은 Windows 설정 > 개인 설정 > 색의 앱 모드(다크/라이트)를 따르며, 앱 모드를 바꾸면 열려 있는 창도 바로 바뀝니다. 고대비 모드에서는 테마와 관계없이 시스템 색을 씁니다.
 
 ---
 
