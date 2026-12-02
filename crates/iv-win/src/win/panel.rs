@@ -347,6 +347,13 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             Ok(ctrl)
         };
         let value_lbl = |x, y, w| b.add(w!("STATIC"), "", SS_RIGHT.0, x, y, w, 18, 0);
+        let slider = |y, h, id| -> windows::core::Result<HWND> {
+            let bar = b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, y, SLIDER_W, h, id)?;
+            if themed {
+                theme::slider(bar);
+            }
+            Ok(bar)
+        };
 
         // Tab strip at the top
         let tabs = b.add(WC_TABCONTROLW, "", WS_TABSTOP.0 | WS_CLIPSIBLINGS.0, MARGIN, 8, ROW_W, 28, ID_TABS)?;
@@ -366,10 +373,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
 
         on_page(label(|s| s.straighten, MARGIN, 114, ROW_W - VALUE_W - 6)?, TAB_BASIC);
         let straighten_value = on_page(value_lbl(VALUE_X, 114, VALUE_W)?, TAB_BASIC);
-        let straighten_slider = needs_image(on_page(
-            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 132, SLIDER_W, 26, ID_STRAIGHTEN_SLIDER)?,
-            TAB_BASIC,
-        ));
+        let straighten_slider = needs_image(on_page(slider(132, 26, ID_STRAIGHTEN_SLIDER)?, TAB_BASIC));
         controls::trackbar_init(straighten_slider, -450, 450, 50);
         let straighten_auto_crop = needs_image(on_page(
             check(|s| s.straighten_auto_crop, MARGIN, 160, ROW_W, ID_STRAIGHTEN_AUTO_CROP)?,
@@ -424,19 +428,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             let y = 46 + 46 * i as i32;
             on_page(label(name, MARGIN, y, ROW_W - VALUE_W - 6)?, TAB_TONE);
             values[i] = on_page(value_lbl(VALUE_X, y, VALUE_W)?, TAB_TONE);
-            sliders[i] = needs_image(on_page(
-                b.add(
-                    TRACKBAR_CLASSW,
-                    "",
-                    slider_style,
-                    SLIDER_X,
-                    y + 18,
-                    SLIDER_W,
-                    24,
-                    ID_TONE_SLIDER_BASE + i as i32,
-                )?,
-                TAB_TONE,
-            ));
+            sliders[i] = needs_image(on_page(slider(y + 18, 24, ID_TONE_SLIDER_BASE + i as i32)?, TAB_TONE));
             controls::trackbar_init(sliders[i], -100, 100, 10);
         }
         needs_image(on_page(button(|s| s.auto_enhance, MARGIN, 278, COLUMN_W, 26, ID_AUTO_ENHANCE)?, TAB_TONE));
@@ -444,18 +436,12 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
 
         on_page(label(|s| s.sharpen, MARGIN, 316, ROW_W - VALUE_W - 6)?, TAB_TONE);
         let sharpen_value = on_page(value_lbl(VALUE_X, 316, VALUE_W)?, TAB_TONE);
-        let sharpen_slider = needs_image(on_page(
-            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 334, SLIDER_W, 24, ID_SHARPEN_SLIDER)?,
-            TAB_TONE,
-        ));
+        let sharpen_slider = needs_image(on_page(slider(334, 24, ID_SHARPEN_SLIDER)?, TAB_TONE));
         controls::trackbar_init(sharpen_slider, 0, 200, 20);
 
         on_page(label(|s| s.blur, MARGIN, 368, ROW_W - VALUE_W - 6)?, TAB_TONE);
         let blur_value = on_page(value_lbl(VALUE_X, 368, VALUE_W)?, TAB_TONE);
-        let blur_slider = needs_image(on_page(
-            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 386, SLIDER_W, 24, ID_BLUR_SLIDER)?,
-            TAB_TONE,
-        ));
+        let blur_slider = needs_image(on_page(slider(386, 24, ID_BLUR_SLIDER)?, TAB_TONE));
         controls::trackbar_init(blur_slider, 0, (25.0 * BLUR_STEPS_PER_PX) as i32, 4);
 
         // ==================== TAB 2: Cutout ====================
@@ -467,18 +453,12 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
         ));
         on_page(label(|s| s.cutout_tolerance, MARGIN, 154, ROW_W - VALUE_W - 6)?, TAB_CUTOUT);
         let cutout_tol_value = on_page(value_lbl(VALUE_X, 154, VALUE_W)?, TAB_CUTOUT);
-        let cutout_tol_slider = needs_image(on_page(
-            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 172, SLIDER_W, 26, ID_CUTOUT_TOL)?,
-            TAB_CUTOUT,
-        ));
+        let cutout_tol_slider = needs_image(on_page(slider(172, 26, ID_CUTOUT_TOL)?, TAB_CUTOUT));
         controls::trackbar_init(cutout_tol_slider, 1, 100, 5);
 
         on_page(label(|s| s.cutout_feather, MARGIN, 206, ROW_W - VALUE_W - 6)?, TAB_CUTOUT);
         let cutout_feather_value = on_page(value_lbl(VALUE_X, 206, VALUE_W)?, TAB_CUTOUT);
-        let cutout_feather_slider = needs_image(on_page(
-            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 224, SLIDER_W, 26, ID_CUTOUT_FEATHER)?,
-            TAB_CUTOUT,
-        ));
+        let cutout_feather_slider = needs_image(on_page(slider(224, 26, ID_CUTOUT_FEATHER)?, TAB_CUTOUT));
         controls::trackbar_init(cutout_feather_slider, 0, 10, 1);
 
         let cutout_contiguous =
@@ -504,10 +484,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
         }
         on_page(label(|s| s.brush_size, MARGIN, 120, ROW_W - VALUE_W - 6)?, TAB_BRUSH);
         let brush_radius_value = on_page(value_lbl(VALUE_X, 120, VALUE_W)?, TAB_BRUSH);
-        let brush_radius_slider = needs_image(on_page(
-            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 138, SLIDER_W, 26, ID_BRUSH_RADIUS)?,
-            TAB_BRUSH,
-        ));
+        let brush_radius_slider = needs_image(on_page(slider(138, 26, ID_BRUSH_RADIUS)?, TAB_BRUSH));
         controls::trackbar_init(brush_radius_slider, 4, 120, 4);
 
         let strength_text = strength_label(s, BrushTool::default());
@@ -516,10 +493,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             TAB_BRUSH,
         );
         let brush_strength_value = on_page(value_lbl(VALUE_X, 174, VALUE_W)?, TAB_BRUSH);
-        let brush_strength_slider = needs_image(on_page(
-            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 192, SLIDER_W, 26, ID_BRUSH_STRENGTH)?,
-            TAB_BRUSH,
-        ));
+        let brush_strength_slider = needs_image(on_page(slider(192, 26, ID_BRUSH_STRENGTH)?, TAB_BRUSH));
         controls::trackbar_init(brush_strength_slider, 4, 48, 2);
 
         let brush_done =
@@ -532,7 +506,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
         let redo = button(|s| s.redo, COLUMN2_X, 458, COLUMN_W, 26, ID_REDO)?;
         label(|s| s.save_quality, MARGIN, 494, 150)?;
         let quality_value = value_lbl(VALUE_X, 494, VALUE_W)?;
-        let quality = b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 512, SLIDER_W, 26, ID_QUALITY)?;
+        let quality = slider(512, 26, ID_QUALITY)?;
         controls::trackbar_init(quality, 1, 100, 5);
         let save = button(|s| s.save, MARGIN, 548, COLUMN_W, 28, ID_SAVE)?;
         button(|s| s.save_as, COLUMN2_X, 548, COLUMN_W, 28, ID_SAVE_AS)?;
@@ -1015,6 +989,25 @@ mod tests {
             assert_ne!(ex & WS_EX_DLGMODALFRAME.0, 0, "a dialog frame like the settings window's");
             unsafe { DestroyWindow(p.hwnd).unwrap() };
         }
+    }
+
+    /// Every slider of the panel is drawn by the program, so every one repaints whole: one left
+    /// to the control's own repainting leaves a trail when dragged.
+    #[test]
+    fn every_slider_repaints_whole() {
+        controls::init_common_controls();
+        let p = create(HWND::default(), 96, &crate::i18n::KO).expect("edit panel");
+        let mut sliders = 0;
+        let mut next = unsafe { GetWindow(p.hwnd, GW_CHILD) }.ok();
+        while let Some(h) = next {
+            if theme::is_trackbar(h) {
+                sliders += 1;
+                assert_eq!(theme::take_whole_slider(h), theme::enabled(), "slider {}", unsafe { GetDlgCtrlID(h) });
+            }
+            next = unsafe { GetWindow(h, GW_HWNDNEXT) }.ok();
+        }
+        assert_eq!(sliders, 13);
+        unsafe { DestroyWindow(p.hwnd).unwrap() };
     }
 
     /// At 100, 125, 150 and 200 % in both languages every visible control on every tab fits
