@@ -4,7 +4,7 @@
 use iv_core::{ImageBuf, PixelFormat, Result};
 use rayon::prelude::*;
 
-use crate::op::Adjust;
+use crate::op::{Adjust, Rect};
 
 /// Converts any [`ImageBuf`] pixel format to `Rgba8`, returning a cheap clone if already `Rgba8`.
 pub fn to_rgba8(img: &ImageBuf) -> Result<ImageBuf> {
@@ -33,10 +33,15 @@ pub fn to_rgba8(img: &ImageBuf) -> Result<ImageBuf> {
     }
 }
 
-/// Builds a normalized 1D Gaussian kernel for `sigma` (half-width `ceil(3 * sigma)`).
+/// How far (in pixels) a blur of `sigma` reads around each pixel: its kernel's half-width.
+pub(crate) fn blur_reach(sigma: f32) -> usize {
+    (sigma.clamp(0.25, 30.0) * 3.0).ceil() as usize
+}
+
+/// Builds a normalized 1D Gaussian kernel for `sigma` (half-width [`blur_reach`]).
 fn gaussian_kernel(sigma: f32) -> Vec<f32> {
     let sigma = sigma.clamp(0.25, 30.0);
-    let r = (sigma * 3.0).ceil() as i32;
+    let r = blur_reach(sigma) as i32;
     let inv2s2 = 1.0 / (2.0 * sigma * sigma);
     let mut k = Vec::with_capacity((2 * r + 1) as usize);
     let mut sum = 0.0f32;
@@ -51,60 +56,69 @@ fn gaussian_kernel(sigma: f32) -> Vec<f32> {
     k
 }
 
+/// One blurred pixel back to `Rgba8`: premultiplied colour (0..255) and alpha (0..1).
+#[inline]
+fn unpremultiply([pr, pg, pb, pa]: [f32; 4]) -> [u8; 4] {
+    if pa > 1e-4 {
+        let inv = 1.0 / pa;
+        [
+            (pr * inv).clamp(0.0, 255.0).round() as u8,
+            (pg * inv).clamp(0.0, 255.0).round() as u8,
+            (pb * inv).clamp(0.0, 255.0).round() as u8,
+            (pa * 255.0).clamp(0.0, 255.0).round() as u8,
+        ]
+    } else {
+        [0; 4]
+    }
+}
+
 /// Alpha-premultiplied separable Gaussian blur on `Rgba8` bytes (`w × h`).
+///
+/// Both passes add whole rows, one kernel tap at a time, which the compiler turns into vector
+/// code: each pixel still gets its taps in kernel order, so the result is the plain per-pixel
+/// sum, edges repeated.
 pub(crate) fn blur_rgba8_slice(src: &[u8], w: usize, h: usize, radius: f32) -> Vec<u8> {
     if radius < 0.25 || w == 0 || h == 0 {
         return src.to_vec();
     }
     let kernel = gaussian_kernel(radius);
-    let r = (kernel.len() / 2) as isize;
-    // Horizontal pass into premultiplied f32 RGBA buffer
+    let r = kernel.len() / 2;
+    // Horizontal pass into a premultiplied f32 RGBA buffer. Each row is premultiplied once into
+    // a strip with its edge pixels repeated `r` times on either side, so every tap reads
+    // straight along it.
     let mut tmp = vec![0.0f32; w * h * 4];
-    tmp.par_chunks_mut(w * 4).enumerate().for_each(|(y, out_row)| {
-        let row_off = y * w * 4;
-        for x in 0..w {
-            let (mut pr, mut pg, mut pb, mut pa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let sx = (x as isize + ki as isize - r).clamp(0, w as isize - 1) as usize;
-                let off = row_off + sx * 4;
-                let a = src[off + 3] as f32 / 255.0;
-                pr += src[off] as f32 * a * kw;
-                pg += src[off + 1] as f32 * a * kw;
-                pb += src[off + 2] as f32 * a * kw;
-                pa += a * kw;
+    tmp.par_chunks_mut(w * 4).zip(src.par_chunks(w * 4)).for_each_init(
+        || vec![0.0f32; (w + 2 * r) * 4],
+        |strip, (out_row, src_row)| {
+            for (i, px) in strip.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let s = &src_row[i.saturating_sub(r).min(w - 1) * 4..][..4];
+                let a = s[3] as f32 / 255.0;
+                *px = [s[0] as f32 * a, s[1] as f32 * a, s[2] as f32 * a, a];
             }
-            let o = x * 4;
-            out_row[o] = pr;
-            out_row[o + 1] = pg;
-            out_row[o + 2] = pb;
-            out_row[o + 3] = pa;
-        }
-    });
+            for (ki, &kw) in kernel.iter().enumerate() {
+                for (o, &tap) in out_row.iter_mut().zip(&strip[ki * 4..(ki + w) * 4]) {
+                    *o += tap * kw;
+                }
+            }
+        },
+    );
     // Vertical pass and unpremultiply back to Rgba8
     let mut out = vec![0u8; w * h * 4];
-    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, out_row)| {
-        for x in 0..w {
-            let (mut pr, mut pg, mut pb, mut pa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    out.par_chunks_mut(w * 4).enumerate().for_each_init(
+        || vec![0.0f32; w * 4],
+        |acc, (y, out_row)| {
+            acc.fill(0.0);
             for (ki, &kw) in kernel.iter().enumerate() {
-                let sy = (y as isize + ki as isize - r).clamp(0, h as isize - 1) as usize;
-                let off = (sy * w + x) * 4;
-                pr += tmp[off] * kw;
-                pg += tmp[off + 1] * kw;
-                pb += tmp[off + 2] * kw;
-                pa += tmp[off + 3] * kw;
+                let sy = (y + ki).saturating_sub(r).min(h - 1);
+                for (a, &tap) in acc.iter_mut().zip(&tmp[sy * w * 4..(sy + 1) * w * 4]) {
+                    *a += tap * kw;
+                }
             }
-            let o = x * 4;
-            if pa > 1e-4 {
-                let inv = 1.0 / pa;
-                out_row[o] = (pr * inv).clamp(0.0, 255.0).round() as u8;
-                out_row[o + 1] = (pg * inv).clamp(0.0, 255.0).round() as u8;
-                out_row[o + 2] = (pb * inv).clamp(0.0, 255.0).round() as u8;
-                out_row[o + 3] = (pa * 255.0).clamp(0.0, 255.0).round() as u8;
-            } else {
-                out_row[o..o + 4].fill(0);
+            for (o, p) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(acc.as_chunks::<4>().0) {
+                *o = unpremultiply(*p);
             }
-        }
-    });
+        },
+    );
     out
 }
 
@@ -236,37 +250,55 @@ pub fn rotate_free(img: &ImageBuf, degrees: f32, auto_crop: bool) -> Result<Imag
     ImageBuf::new(ow as u32, oh as u32, PixelFormat::Rgba8, out)
 }
 
-/// Trims transparent borders where `alpha <= threshold`. Returns the image unchanged if already
-/// tight or if no pixels exceed `threshold`.
-pub fn trim_alpha(img: &ImageBuf, threshold: u8) -> Result<ImageBuf> {
+/// The rectangle that holds every pixel with `alpha > threshold`, when trimming to it would
+/// make the image smaller: `None` for an image that is already tight, or that has no such
+/// pixel at all (nothing would be left).
+pub fn trim_alpha_rect(img: &ImageBuf, threshold: u8) -> Result<Option<Rect>> {
     let rgba = to_rgba8(img)?;
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
     let data = rgba.data();
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
-    let mut found = false;
-    for y in 0..h {
-        let row = &data[y * w * 4..(y + 1) * w * 4];
-        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
-            if px[3] > threshold {
-                found = true;
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-        }
+    // per row: the first and last column kept
+    let rows: Vec<Option<(usize, usize)>> = data
+        .par_chunks(w.max(1) * 4)
+        .map(|row| {
+            let px = row.as_chunks::<4>().0;
+            let first = px.iter().position(|p| p[3] > threshold)?;
+            let last = px.iter().rposition(|p| p[3] > threshold)?;
+            Some((first, last))
+        })
+        .collect();
+    let (Some(min_y), Some(max_y)) = (rows.iter().position(Option::is_some), rows.iter().rposition(Option::is_some))
+    else {
+        return Ok(None);
+    };
+    let kept = rows.iter().flatten();
+    let (min_x, max_x) = kept.fold((w, 0), |(lo, hi), &(first, last)| (lo.min(first), hi.max(last)));
+    if min_x == 0 && min_y == 0 && max_x + 1 == w && max_y + 1 == h {
+        return Ok(None);
     }
-    if !found || (min_x == 0 && min_y == 0 && max_x + 1 == w && max_y + 1 == h) {
+    Ok(Some(Rect {
+        x: min_x as u32,
+        y: min_y as u32,
+        width: (max_x - min_x + 1) as u32,
+        height: (max_y - min_y + 1) as u32,
+    }))
+}
+
+/// Trims transparent borders where `alpha <= threshold`. Returns the image unchanged if already
+/// tight or if no pixels exceed `threshold`.
+pub fn trim_alpha(img: &ImageBuf, threshold: u8) -> Result<ImageBuf> {
+    let Some(r) = trim_alpha_rect(img, threshold)? else {
         return Ok(img.clone());
-    }
-    let nw = max_x - min_x + 1;
-    let nh = max_y - min_y + 1;
+    };
+    let rgba = to_rgba8(img)?;
+    let (w, data) = (rgba.width() as usize, rgba.data());
+    let (nw, nh) = (r.width as usize, r.height as usize);
     let mut out = Vec::with_capacity(nw * nh * 4);
-    for y in min_y..=max_y {
-        let start = (y * w + min_x) * 4;
+    for y in r.y as usize..r.y as usize + nh {
+        let start = (y * w + r.x as usize) * 4;
         out.extend_from_slice(&data[start..start + nw * 4]);
     }
-    ImageBuf::new(nw as u32, nh as u32, PixelFormat::Rgba8, out)
+    ImageBuf::new(r.width, r.height, PixelFormat::Rgba8, out)
 }
 
 /// Computes a tasteful automatic tone adjustment (brightness, contrast, saturation, temperature)
@@ -366,6 +398,60 @@ mod tests {
         let blurred = gaussian_blur(&img, 2.0).unwrap();
         let edge_px = blurred.data()[(4 * 16 + 7) * 4];
         assert!(edge_px > 20 && edge_px < 235, "edge softened: {edge_px}");
+    }
+
+    /// The blur as plain per-pixel arithmetic: every tap of the kernel in order, the edge
+    /// pixels repeated beyond the image.
+    fn blur_reference(src: &[u8], w: usize, h: usize, radius: f32) -> Vec<u8> {
+        let kernel = gaussian_kernel(radius);
+        let r = (kernel.len() / 2) as isize;
+        let at = |v: isize, n: usize| v.clamp(0, n as isize - 1) as usize;
+        let mut tmp = vec![[0.0f32; 4]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0.0f32; 4];
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let s = &src[(y * w + at(x as isize + ki as isize - r, w)) * 4..][..4];
+                    let a = s[3] as f32 / 255.0;
+                    for (acc, v) in sum.iter_mut().zip([s[0] as f32 * a, s[1] as f32 * a, s[2] as f32 * a, a]) {
+                        *acc += v * kw;
+                    }
+                }
+                tmp[y * w + x] = sum;
+            }
+        }
+        let mut out = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0.0f32; 4];
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let t = tmp[at(y as isize + ki as isize - r, h) * w + x];
+                    for (acc, v) in sum.iter_mut().zip(t) {
+                        *acc += v * kw;
+                    }
+                }
+                out.extend_from_slice(&unpremultiply(sum));
+            }
+        }
+        out
+    }
+
+    /// The row-at-a-time blur gives exactly the per-pixel sums, up to the image's edges, for
+    /// kernels narrower and wider than the image.
+    #[test]
+    fn the_blur_is_the_per_pixel_sum() {
+        for (w, h) in [(37usize, 23usize), (5, 9), (1, 4), (64, 1)] {
+            let src: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let v = (i as u32).wrapping_mul(2_654_435_761);
+                    [(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8, if i % 5 == 0 { (v >> 3) as u8 } else { 255 }]
+                })
+                .collect();
+            for radius in [0.5f32, 1.2, 3.0, 9.5] {
+                let got = blur_rgba8_slice(&src, w, h, radius);
+                assert!(got == blur_reference(&src, w, h, radius), "{w}x{h} radius {radius}");
+            }
+        }
     }
 
     #[test]

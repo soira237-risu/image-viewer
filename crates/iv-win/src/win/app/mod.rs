@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use iv_codec::Decoded;
 use iv_codec::encode::Encoders;
 use iv_core::{CancelToken, FormatId, ImageBuf, ImageInfo, Orientation};
+use iv_ops::apply::{Replayed, Stage};
 use iv_ops::{EditStack, Geometry, Op, Rect};
 use iv_pipeline::batch::{BatchEvent, Listing, Preview, Summary};
 use iv_pipeline::export::{ExportOutcome, ExportRequest, export};
@@ -44,8 +45,8 @@ use crate::clipboard;
 use crate::commands::Command;
 use crate::diag;
 use crate::edit::{
-    CropHandle, InPlace, drag_crop, extension_mismatch, fit_aspect_rect, frames, hit_test_crop, in_place, save_request,
-    save_request_as, selection_on_screen, selection_rect_with_aspect,
+    CropHandle, InPlace, beside, drag_crop, extension_mismatch, fit_aspect_rect, frames, hit_test_crop, in_place,
+    save_request, save_request_as, selection_on_screen, selection_rect_with_aspect, transparent_formats,
 };
 use crate::hud::{self, HudAction, HudInput, HudLayout};
 use crate::i18n::{Strings, fill};
@@ -77,6 +78,15 @@ pub enum AppEvent {
         source: PathBuf,
         dest: PathBuf,
         result: Result<ExportOutcome, String>,
+    },
+    /// The replay of pixel-level edits with number `id` ended ([`App::refresh_edited_cache`]):
+    /// the state it began from (edits already applied, state, orientation left to apply), what
+    /// it made of the rest, and how long that took.
+    Edited {
+        id: u64,
+        start: (usize, Stage, Orientation),
+        result: Result<Replayed, String>,
+        elapsed: Duration,
     },
     /// The folder or archive beside the current one, looked for by [`App::find_neighbour`]
     /// (search number `seq`): `None` when there is none with images that way.
@@ -266,6 +276,9 @@ struct SaveJob {
     /// The edits being written; they leave the edit stack only if it still holds exactly these
     /// when the save succeeds.
     ops: Vec<Op>,
+    /// The edits left transparent pixels and the format written has no alpha channel: they
+    /// were filled with the background colour, which the title bar says afterwards.
+    flattened: bool,
 }
 
 /// A batch conversion running on its own thread. The viewer goes on as usual meanwhile; the
@@ -290,24 +303,49 @@ enum AfterSave {
 /// Materialized pixel preview when the edit stack contains pixel-level ops (cutout, filters,
 /// free rotation, alpha trim, brush strokes). Built up through the last non-`Adjust` op so
 /// trailing tone sliders still preview at 60 fps through `ToneTable`.
+///
+/// It may lag behind the edits while a replay runs ([`App::refresh_edited_cache`]): then it
+/// is the image from before the newest ones, which stays on screen until they are worked out.
 struct EditedCache {
     path: PathBuf,
+    /// The edits `image` has: those in effect up to the last that is not a tone adjustment,
+    /// once the preview is up to date.
     ops: Vec<Op>,
     image: ImageBuf,
     picture: Picture,
     restore_base: Option<ImageBuf>,
+    /// The tone adjustments made after `ops`, as of when the preview was last up to date.
+    trailing: Vec<iv_ops::Adjust>,
+    /// States of the replay that gave `image`, each with the number of `ops` it has: a replay
+    /// of edits that begin the same way continues from one instead of from the decoded image
+    /// (an undo, a slider dragged on, the next filter).
+    checkpoints: Vec<(usize, Stage)>,
 }
 
-/// An in-progress freehand brush drag painted incrementally onto a working `Rgba8` copy so
-/// live strokes feel instantaneous before committing one undoable `Op::Brush` on mouse-up.
+/// A replay of pixel-level edits running on its own thread.
+struct EditJob {
+    id: u64,
+    path: PathBuf,
+    /// The edits its result will have.
+    ops: Vec<Op>,
+}
+
+/// An in-progress freehand brush drag, painted as the mouse moves and committed as one undoable
+/// `Op::Brush` on mouse-up. The painter makes of the points so far exactly what replaying that
+/// op makes of them, so the stroke on screen is the stroke that is saved.
 struct LiveBrush {
     kind: iv_ops::BrushKind,
     radius: f32,
     hardness: f32,
     points: Vec<(f32, f32)>,
-    working: Vec<u8>,
-    size: (u32, u32),
+    painter: iv_ops::brush::StrokePainter,
+    /// The edited image before the stroke, as replaying the edits leaves it.
+    before: Stage,
+    /// Its pixels as `Rgba8`: every painted pixel is computed from them.
+    base: ImageBuf,
     restore_base: Option<ImageBuf>,
+    /// The image with the stroke so far. Its pixels are taken out to paint the next segment
+    /// and put back, so a mouse move costs the brush's reach, not a copy of the image.
     picture: Picture,
 }
 
@@ -352,6 +390,8 @@ pub struct App {
     last_title: RefCell<String>,
     cursor: (f64, f64),
     drag_from: Option<(f64, f64)>,
+    /// The drag moving the view is the middle button's (which moves it in any tool).
+    pan_button: bool,
     /// Shift+drag in progress: where it started, in image pixels.
     select_from: Option<(f64, f64)>,
     /// The selection in the shown image's pixels: it stays on the same part of the image while
@@ -367,6 +407,11 @@ pub struct App {
     edited_cache: Option<EditedCache>,
     /// Active freehand brush drag painted incrementally onto a working copy.
     brush_live: Option<LiveBrush>,
+    /// The replay of pixel-level edits that is running, and how many have been started.
+    edit_job: Option<EditJob>,
+    edit_jobs_started: u64,
+    /// Edits whose replay failed: not tried again until they change.
+    edit_failed: Option<Vec<Op>>,
     /// Wheel deltas toward the next whole notch, for wheel commands.
     wheel: WheelSteps,
     first_frame_logged: bool,
@@ -501,6 +546,7 @@ impl App {
             last_title: RefCell::new(String::new()),
             cursor: (0.0, 0.0),
             drag_from: None,
+            pan_button: false,
             select_from: None,
             selection: None,
             crop_drag: None,
@@ -508,6 +554,9 @@ impl App {
             crop_label: None,
             edited_cache: None,
             brush_live: None,
+            edit_job: None,
+            edit_jobs_started: 0,
+            edit_failed: None,
             wheel: WheelSteps::default(),
             first_frame_logged: false,
             no_activate,
@@ -584,6 +633,7 @@ impl App {
                     AppEvent::Pipeline(e) => self.handle_pipeline(e),
                     AppEvent::Folder { for_path, result } => self.handle_folder(for_path, result),
                     AppEvent::Saved { source, dest, result } => self.handle_saved(source, dest, result),
+                    AppEvent::Edited { id, start, result, elapsed } => self.handle_edited(id, start, result, elapsed),
                     AppEvent::Neighbour { seq, forward, result, elapsed } => {
                         self.handle_neighbour(seq, forward, result, elapsed)
                     }
@@ -1078,7 +1128,7 @@ impl App {
     /// Display size of the current image as drawn: with its edits, if any.
     fn main_size(&self) -> Option<(u32, u32)> {
         let info = self.current.as_ref()?.info.as_ref()?;
-        if self.edits.is_empty() { Some(info.display_size()) } else { self.geometry().map(|g| g.size) }
+        if self.edits.is_empty() { Some(info.display_size()) } else { self.edited_size() }
     }
 
     /// Two-page view: the edited size of the current page changed (an undo or redo while two
@@ -1151,11 +1201,8 @@ impl App {
                 match &cur.info {
                     None => format!("{position}{name} — {}", t.loading),
                     Some(info) => {
-                        let (w, h) = if self.edits.is_empty() {
-                            info.display_size()
-                        } else {
-                            self.geometry().map_or(info.display_size(), |g| g.size)
-                        };
+                        // with its edits: a free rotation or a trim changes the size too
+                        let (w, h) = self.edited_size().unwrap_or(info.display_size());
                         let zoom = self
                             .display
                             .as_ref()
@@ -1170,7 +1217,13 @@ impl App {
                             (None, _) => format!("{} · {}", info.format, t.loading),
                         };
                         let edited = if self.edits.is_empty() { "" } else { "*" };
-                        let saving = if self.saving.is_some() { format!(" · {}", t.saving) } else { String::new() };
+                        let saving = if self.saving.is_some() {
+                            format!(" · {}", t.saving)
+                        } else if self.edits_pending() {
+                            format!(" · {}", t.applying_edits)
+                        } else {
+                            String::new()
+                        };
                         let mismatch = if extension_mismatch(&cur.path, info.format) {
                             format!(" · {}", t.extension_mismatch)
                         } else {

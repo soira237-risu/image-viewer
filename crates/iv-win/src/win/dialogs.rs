@@ -6,7 +6,12 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{COLORREF, E_NOTIMPL, HWND, S_OK};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
+use windows::Win32::UI::Controls::{
+    TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_WARNING_ICON, TDCBF_CANCEL_BUTTON,
+    TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TDF_SIZE_TO_CONTENT,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FDE_OVERWRITE_RESPONSE, FDE_SHAREVIOLATION_RESPONSE, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
@@ -15,8 +20,8 @@ use windows::Win32::UI::Shell::{
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE,
-    MessageBoxW,
+    IDNO, IDOK, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL,
+    MESSAGEBOX_STYLE, MessageBoxW,
 };
 use windows::core::{BOOL, ComObject, Interface, PCWSTR, Ref, Result, implement};
 
@@ -258,6 +263,89 @@ pub fn ask_yes_no_cancel(owner: HWND, text: &str) -> Answer {
 /// A yes/no question with Yes as the default button; `true` for Yes.
 pub fn ask_yes_no(owner: HWND, text: &str) -> bool {
     message_box(owner, text, MB_YESNO | MB_ICONWARNING) == IDYES
+}
+
+type TaskDialogIndirectFn =
+    unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> windows::core::HRESULT;
+
+/// `TaskDialogIndirect`, looked up when it is wanted. Only version 6 of the common controls
+/// (what the viewer's manifest asks for) has it, and a program that imports it by name does not
+/// start without them: the unit tests' executables, which have no manifest, would not run.
+fn task_dialog_indirect() -> Option<TaskDialogIndirectFn> {
+    unsafe {
+        // the library the manifest picked is loaded already; this only finds it
+        let comctl = LoadLibraryW(windows::core::w!("comctl32.dll")).ok()?;
+        let found = GetProcAddress(comctl, windows::core::s!("TaskDialogIndirect"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, TaskDialogIndirectFn>(found))
+    }
+}
+
+/// What [`choose_one`] was answered with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// The main button, with this one of the options picked.
+    Option(usize),
+    /// The second button.
+    Other,
+    Cancel,
+}
+
+/// A question answered by picking one of `options` (the first is picked to begin with) and
+/// pressing `ok`; `other` is a second way out beside Cancel. `None` when the dialog could not be
+/// shown (it is a task dialog: see [`task_dialog_indirect`]).
+pub fn choose_one(
+    owner: HWND,
+    instruction: &str,
+    text: &str,
+    options: &[String],
+    ok: &str,
+    other: &str,
+) -> Option<Choice> {
+    const OTHER: i32 = 100;
+    const FIRST_OPTION: i32 = 1000;
+    let (title, instruction, text) = (wide("image-viewer"), wide(instruction), wide(text));
+    let (ok, other) = (wide(ok), wide(other));
+    let labels: Vec<Vec<u16>> = options.iter().map(|o| wide(o)).collect();
+    let radios: Vec<TASKDIALOG_BUTTON> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| TASKDIALOG_BUTTON {
+            nButtonID: FIRST_OPTION + i as i32,
+            pszButtonText: PCWSTR(label.as_ptr()),
+        })
+        .collect();
+    let buttons = [
+        TASKDIALOG_BUTTON { nButtonID: IDOK.0, pszButtonText: PCWSTR(ok.as_ptr()) },
+        TASKDIALOG_BUTTON { nButtonID: OTHER, pszButtonText: PCWSTR(other.as_ptr()) },
+    ];
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_WARNING_ICON },
+        pszMainInstruction: PCWSTR(instruction.as_ptr()),
+        pszContent: PCWSTR(text.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDOK.0,
+        cRadioButtons: radios.len() as u32,
+        pRadioButtons: radios.as_ptr(),
+        nDefaultRadioButton: FIRST_OPTION,
+        ..Default::default()
+    };
+    let (mut button, mut radio) = (0i32, 0i32);
+    let show = task_dialog_indirect()?;
+    unsafe { show(&config, &mut button, &mut radio, std::ptr::null_mut()) }.ok().ok()?;
+    Some(match button {
+        b if b == IDOK.0 => match usize::try_from(radio - FIRST_OPTION) {
+            Ok(picked) if picked < options.len() => Choice::Option(picked),
+            _ => Choice::Cancel,
+        },
+        OTHER => Choice::Other,
+        _ => Choice::Cancel,
+    })
 }
 
 pub fn show_error(owner: HWND, text: &str) {

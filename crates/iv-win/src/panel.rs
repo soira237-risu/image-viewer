@@ -32,15 +32,27 @@ pub enum BrushTool {
 impl BrushTool {
     pub const ALL: [BrushTool; 4] = [BrushTool::Mosaic, BrushTool::Blur, BrushTool::Erase, BrushTool::Restore];
 
-    /// Converts the UI brush tool + strength slider (`2..=48`) into an [`iv_ops::BrushKind`] and
-    /// edge hardness (`0.0..=1.0`).
-    pub fn to_op(self, strength: u32) -> (BrushKind, f32) {
+    /// Converts the UI brush tool + strength slider (`4..=48`) into an [`iv_ops::BrushKind`] and
+    /// edge hardness (`0.0..=1.0`). Mosaic blocks and the blur are sized as seen on screen, like
+    /// the brush itself: `scale` is how many image pixels one screen pixel covers at the zoom
+    /// the stroke is painted at, so a mosaic hides as much on a large photo fitted to the window
+    /// as on a small one at 100 %.
+    pub fn to_op(self, strength: u32, scale: f32) -> (BrushKind, f32) {
+        let strength = strength.clamp(4, 48) as f32;
         match self {
-            BrushTool::Mosaic => (BrushKind::Mosaic { block: strength.clamp(4, 48) }, 0.95),
-            BrushTool::Blur => (BrushKind::Blur { radius: (strength as f32 * 0.45).clamp(1.5, 22.0) }, 0.35),
-            BrushTool::Erase => (BrushKind::Erase, (strength as f32 / 48.0).clamp(0.15, 0.95)),
-            BrushTool::Restore => (BrushKind::Restore, (strength as f32 / 48.0).clamp(0.15, 0.95)),
+            BrushTool::Mosaic => (BrushKind::Mosaic { block: ((strength * scale).round() as u32).clamp(2, 128) }, 0.95),
+            BrushTool::Blur => (BrushKind::Blur { radius: (strength * 0.45 * scale).clamp(1.0, 25.0) }, 0.35),
+            BrushTool::Erase | BrushTool::Restore => {
+                let kind = if self == BrushTool::Erase { BrushKind::Erase } else { BrushKind::Restore };
+                (kind, (strength / 48.0).clamp(0.15, 0.95))
+            }
         }
+    }
+
+    /// The brush radius in image pixels for a size of `radius` on screen (see [`Self::to_op`]
+    /// for `scale`), within what a stroke can have.
+    pub fn radius(radius: u32, scale: f32) -> f32 {
+        (radius as f32 * scale).clamp(1.0, 400.0)
     }
 }
 
@@ -52,15 +64,17 @@ pub struct PanelState {
     pub tool: CanvasTool,
     /// Aspect ratio lock used by Crop mode.
     pub aspect: AspectPreset,
-    /// Arbitrary-angle straighten slider (`-45.0..=45.0` degrees).
+    /// Arbitrary-angle straighten slider (`-45.0..=45.0` degrees); mirrors the newest edit when
+    /// that is a free rotation, else 0. Like the tone sliders, moving it is the edit: the image
+    /// follows, and one undo takes the whole drag back.
     pub straighten_deg: f32,
     /// Crop out transparent corners after arbitrary-angle rotation.
     pub straighten_auto_crop: bool,
     /// Slider values; mirrors the newest adjustment edit.
     pub adjust: Adjust,
-    /// Unsharp mask strength (`0.0..=2.0`).
+    /// Unsharp mask strength (`0.0..=2.0`); mirrors the newest edit when that is a sharpening.
     pub sharpen_amount: f32,
-    /// Gaussian blur radius (`0.5..=25.0` px).
+    /// Gaussian blur radius (`0.0..=25.0` px); mirrors the newest edit when that is a blur.
     pub blur_radius: f32,
     /// Cutout perceptual colour tolerance (`1..=100`).
     pub cutout_tolerance: u8,
@@ -72,9 +86,10 @@ pub struct PanelState {
     pub cutout_decontaminate: bool,
     /// Selected canvas brush tool.
     pub brush_tool: BrushTool,
-    /// Brush radius in image pixels (`4..=120`).
+    /// Brush radius as seen on screen, in 96-DPI pixels (`4..=120`): the same ring under the
+    /// pointer at any zoom, so zooming in paints finer.
     pub brush_radius: u32,
-    /// Mosaic block size / blur strength / eraser hardness (`4..=48`).
+    /// Mosaic block size and blur strength (as seen on screen) or eraser hardness (`4..=48`).
     pub brush_strength: u32,
     /// When true, the main viewport previews the unedited original image for before/after comparison.
     pub compare_original: bool,
@@ -95,8 +110,8 @@ impl Default for PanelState {
             straighten_deg: 0.0,
             straighten_auto_crop: true,
             adjust: Adjust::default(),
-            sharpen_amount: 0.6,
-            blur_radius: 3.0,
+            sharpen_amount: 0.0,
+            blur_radius: 0.0,
             cutout_tolerance: 18,
             cutout_feather: 2,
             cutout_contiguous: true,
@@ -126,19 +141,20 @@ pub enum PanelAction {
     CropCancel,
     /// Trim transparent margins around the image.
     TrimAlpha,
-    /// Straighten angle slider changed (`-45.0..=45.0`).
-    StraightenChanged(f32),
-    StraightenAutoCrop(bool),
-    StraightenApply,
-    StraightenReset,
+    /// The straighten slider moved (`-45.0..=45.0`, 0 for none) or its corner cropping was
+    /// switched: replace the rotation being dragged.
+    Straighten {
+        degrees: f32,
+        auto_crop: bool,
+    },
     /// The sliders moved: replace the adjustment being dragged.
     Adjust(Adjust),
     /// Compute and apply automatic tone balance from the image histogram.
     AutoEnhance,
-    SharpenChanged(f32),
-    SharpenApply,
-    BlurChanged(f32),
-    BlurApply,
+    /// The sharpen slider moved (`0.0..=2.0`, 0 for none): replace the sharpening being dragged.
+    Sharpen(f32),
+    /// The blur slider moved (`0.0..=25.0` px, 0 for none): replace the blur being dragged.
+    Blur(f32),
     /// One-click border-seeded background removal.
     RemoveBgBorder,
     CutoutTolerance(u8),
@@ -178,6 +194,8 @@ pub struct PanelContext {
     pub can_undo: bool,
     pub can_redo: bool,
     pub edited: bool,
+    /// The edited image may have transparent pixels: there may be a margin of them to trim.
+    pub transparent: bool,
 }
 
 /// Keeps the resize fields consistent: changing one side with "keep aspect" follows with the
@@ -270,6 +288,26 @@ mod tests {
         assert_eq!(typed_resize((960, 600), false, image, false, 1000), (960, 1000));
         assert!(!can_apply((3840, 2400), image), "same size: nothing to do");
         assert!(!can_apply((10, 10), None), "no image");
+    }
+
+    #[test]
+    fn brushes_are_sized_as_seen_on_screen() {
+        // at 100 % the sliders are image pixels
+        assert_eq!(BrushTool::Mosaic.to_op(16, 1.0), (BrushKind::Mosaic { block: 16 }, 0.95));
+        assert_eq!(BrushTool::radius(28, 1.0), 28.0);
+        // a large photo fitted at 20 %: five image pixels per screen pixel
+        assert_eq!(BrushTool::Mosaic.to_op(16, 5.0).0, BrushKind::Mosaic { block: 80 });
+        assert_eq!(BrushTool::radius(28, 5.0), 140.0);
+        let (BrushKind::Blur { radius }, _) = BrushTool::Blur.to_op(16, 2.0) else { panic!() };
+        assert!((radius - 14.4).abs() < 1e-4, "{radius}");
+        // zoomed in to 400 %: finer, within what a stroke can have
+        assert_eq!(BrushTool::Mosaic.to_op(4, 0.25).0, BrushKind::Mosaic { block: 2 });
+        assert_eq!(BrushTool::radius(4, 0.1), 1.0);
+        assert_eq!(BrushTool::radius(120, 10.0), 400.0);
+        assert_eq!(BrushTool::Mosaic.to_op(48, 10.0).0, BrushKind::Mosaic { block: 128 });
+        // the eraser's slider is its edge, whatever the zoom
+        assert_eq!(BrushTool::Erase.to_op(48, 7.0), (BrushKind::Erase, 0.95));
+        assert_eq!(BrushTool::Restore.to_op(4, 0.3).0, BrushKind::Restore);
     }
 
     #[test]

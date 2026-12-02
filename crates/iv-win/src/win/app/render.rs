@@ -251,20 +251,30 @@ impl App {
         );
         let t = Instant::now();
         let editing = self.current.as_ref().zip(self.display.as_ref()).is_some_and(|(c, d)| c.path == d.path);
-        let live: &[Op] = if editing && !self.panel.compare_original { self.edits.active() } else { &[] };
+        // "compare with the original" draws the image without its edits
+        let comparing = editing && self.panel.compare_original;
+        let live: &[Op] = if editing && !comparing { self.edits.active() } else { &[] };
         let mut selection_screen: Option<ScreenRect> = None;
         let mut brush_screen_radius: Option<f64> = None;
+        let mut level_grid: Option<ScreenRect> = None;
         match &self.display {
             None => raster::render(frame, &[], None, &self.style),
             Some(d) => {
-                let dest = d.view.dest_rect();
+                // The view is laid out for the edited image. The original is drawn in its place
+                // when it has that size (a tone or brush edit lines up pixel for pixel), else
+                // whole and in its own shape: stretched into a cropped or rotated image's
+                // frame it would show neither what was there nor what it looked like.
+                let original = self.current.as_ref().and_then(|c| c.info.as_ref()).map(|i| i.display_size());
+                let dest = match original {
+                    Some(size) if comparing && (size.0 as f64, size.1 as f64) != d.view.image_size() => {
+                        ViewState::new(size, self.viewport).dest_rect()
+                    }
+                    _ => d.view.dest_rect(),
+                };
                 let mut pages = Vec::with_capacity(2);
-                let live_brush = self.brush_live.as_ref().filter(|_| editing && !self.panel.compare_original);
-                let cached_edit = self
-                    .edited_cache
-                    .as_ref()
-                    .filter(|c| editing && !self.panel.compare_original && c.path == d.path && d.second.is_none());
-                let mut trailing_adjusts_buf: Vec<iv_ops::Adjust> = Vec::new();
+                let live_brush = self.brush_live.as_ref().filter(|_| editing && !comparing);
+                let cached_edit = self.edited_cache.as_ref().filter(|c| editing && !comparing && c.path == d.path);
+                let id_uv = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
                 let main_g = match &d.saved_edits {
                     // the old pixels of a file just saved in place: the saved edits, then any
                     // made since (they apply to the saved file, which is those pixels edited)
@@ -277,22 +287,13 @@ impl App {
                 match &d.second {
                     None => {
                         if let Some(brush) = live_brush {
-                            let id_uv = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
                             pages.push(Page { picture: &brush.picture, uv: id_uv, adjusts: &[], dest });
                         } else if let Some(cache) = cached_edit {
-                            let (_, trailing) = super::editing::split_pixel_prefix(live);
-                            for op in trailing {
-                                if let Op::Adjust(a) = op
-                                    && !a.is_identity()
-                                {
-                                    trailing_adjusts_buf.push(*a);
-                                }
-                            }
-                            let id_uv = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
                             pages.push(Page {
                                 picture: &cache.picture,
                                 uv: id_uv,
-                                adjusts: &trailing_adjusts_buf,
+                                // tone sliders moved after the last pixel-level edit
+                                adjusts: &cache.trailing,
                                 dest,
                             });
                         } else {
@@ -312,11 +313,22 @@ impl App {
                         let (main_x, second_x) =
                             if rtl { (dest.x + second_w, dest.x) } else { (dest.x, dest.x + main_w) };
                         let second_g = Geometry::new(s.stored, s.orientation, &[]);
-                        pages.push(Page {
-                            picture: &d.picture,
-                            uv: main_g.display_to_stored_uv(),
-                            adjusts: &main_g.adjusts,
-                            dest: ScreenRect { x: main_x, width: main_w, ..dest },
+                        let main_dest = ScreenRect { x: main_x, width: main_w, ..dest };
+                        // pixel-level edits made before the second page came up are still there
+                        pages.push(match cached_edit {
+                            Some(cache) => Page {
+                                picture: &cache.picture,
+                                uv: id_uv,
+                                // tone sliders moved after the last pixel-level edit
+                                adjusts: &cache.trailing,
+                                dest: main_dest,
+                            },
+                            None => Page {
+                                picture: &d.picture,
+                                uv: main_g.display_to_stored_uv(),
+                                adjusts: &main_g.adjusts,
+                                dest: main_dest,
+                            },
                         });
                         pages.push(Page {
                             picture: &s.picture,
@@ -326,16 +338,26 @@ impl App {
                         });
                     }
                 }
-                selection_screen = self.selection.map(|r| selection_on_screen(&d.view, r));
-                if editing && self.panel.tool == CanvasTool::Brush && self.mouse_tracked {
-                    let (p0, p1) = (
-                        d.view.image_to_screen((0.0, 0.0)),
-                        d.view.image_to_screen((self.panel.brush_radius as f64, 0.0)),
-                    );
-                    brush_screen_radius = Some((p1.0 - p0.0).abs());
+                selection_screen = self.selection.filter(|_| !comparing).map(|r| selection_on_screen(&d.view, r));
+                if editing && !comparing && self.panel.tool == CanvasTool::Brush && self.mouse_tracked {
+                    // the stroke's own radius (a size on screen, within what a stroke can have)
+                    let radius = crate::panel::BrushTool::radius(self.panel.brush_radius, self.brush_scale());
+                    brush_screen_radius = Some(f64::from(radius) * d.view.zoom());
+                }
+                // While the straighten slider's rotation is the newest edit and its tab is up,
+                // the image carries lines to level it against.
+                let straightening = self.panel.open
+                    && self.panel.tab == 0
+                    && self.panel.tool == CanvasTool::Pan
+                    && matches!(self.edits.newest(), Some(Op::RotateFree { .. }));
+                if editing && !comparing && straightening && d.second.is_none() {
+                    level_grid = Some(dest);
                 }
                 raster::render(frame, &pages, selection_screen, &self.style);
             }
+        }
+        if let Some(rect) = level_grid {
+            raster::draw_level_grid(frame, rect, self.dpi());
         }
         if let (Some(sel_px), Some(sel_screen)) = (self.selection, selection_screen) {
             let dpi = self.dpi();
@@ -547,7 +569,13 @@ impl App {
                     self.invalidate();
                     return Some(LRESULT(0));
                 }
-                let shift = wp.0 as u32 & MK_SHIFT.0 != 0;
+                // the middle button is moving the view: the left one waits for it
+                if self.pan_button {
+                    return Some(LRESULT(0));
+                }
+                // a selection is made on the edited image, which is not the one on screen while
+                // the original is being looked at
+                let shift = wp.0 as u32 & MK_SHIFT.0 != 0 && !self.panel.compare_original;
                 // 1. Magic wand: single click erases clicked colour region
                 if self.panel.tool == CanvasTool::MagicWand && !shift {
                     if let Some(d) = self.display.as_ref().filter(|_| self.current_shown()) {
@@ -741,7 +769,40 @@ impl App {
                 }
                 Some(LRESULT(0))
             }
+            // The middle button moves the view whatever the left button is for (a crop box, the
+            // wand, a brush), so a zoomed-in image can be worked on from end to end.
+            WM_MBUTTONDOWN => {
+                let idle = self.brush_live.is_none()
+                    && self.crop_drag.is_none()
+                    && self.select_from.is_none()
+                    && self.drag_from.is_none()
+                    && self.hud_pressed.is_none();
+                if idle && self.display.is_some() {
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    self.pan_button = true;
+                    self.drag_from = Some(point());
+                    if self.hud_visible {
+                        self.hud_hover = None;
+                        self.invalidate();
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_MBUTTONUP => {
+                if self.pan_button {
+                    // WM_CAPTURECHANGED ends the drag
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                Some(LRESULT(0))
+            }
             WM_LBUTTONUP => {
+                if self.pan_button {
+                    return Some(LRESULT(0));
+                }
                 let p = point();
                 if let Some(pressed) = self.hud_pressed.take() {
                     unsafe {
@@ -786,6 +847,7 @@ impl App {
                     self.invalidate();
                 }
                 self.drag_from = None;
+                self.pan_button = false;
                 self.select_from = None;
                 self.crop_drag = None;
                 if self.hud_pressed.take().is_some() {

@@ -760,6 +760,7 @@ impl App {
             can_redo: self.edits.can_redo(),
             // Save is greyed out while the edits are being saved
             edited: !self.edits.is_empty() && self.saving.is_none(),
+            transparent: shown && self.shown_transparent(),
         }
     }
 
@@ -802,20 +803,14 @@ impl App {
             }
             PanelAction::CropApply => self.crop_to_selection(),
             PanelAction::CropCancel => self.set_canvas_tool(CanvasTool::Pan),
-            PanelAction::TrimAlpha => self.edit(Op::TrimAlpha { threshold: 8 }),
-            PanelAction::StraightenChanged(deg) => self.panel.straighten_deg = deg.clamp(-45.0, 45.0),
-            PanelAction::StraightenAutoCrop(on) => self.panel.straighten_auto_crop = on,
-            PanelAction::StraightenApply => {
-                if self.panel.straighten_deg.abs() >= 0.05 {
-                    let op = Op::RotateFree {
-                        degrees: self.panel.straighten_deg,
-                        auto_crop: self.panel.straighten_auto_crop,
-                    };
-                    self.panel.straighten_deg = 0.0;
-                    self.edit(op);
-                }
+            PanelAction::TrimAlpha => self.trim_alpha(),
+            PanelAction::Straighten { degrees, auto_crop } => {
+                // kept for the next rotation when there is none to change now
+                self.panel.straighten_auto_crop = auto_crop;
+                let degrees = degrees.clamp(-45.0, 45.0);
+                let op = (degrees.abs() >= 0.05).then_some(Op::RotateFree { degrees, auto_crop });
+                self.slide(op, |o| matches!(o, Op::RotateFree { .. }));
             }
-            PanelAction::StraightenReset => self.panel.straighten_deg = 0.0,
             // the slider springs back (sync_panel below) to the adjustment being saved
             PanelAction::Adjust(_) if self.busy_saving() => {}
             PanelAction::Adjust(a) => {
@@ -828,17 +823,13 @@ impl App {
                 }
             }
             PanelAction::AutoEnhance => self.auto_enhance(),
-            PanelAction::SharpenChanged(v) => self.panel.sharpen_amount = v.clamp(0.0, 2.0),
-            PanelAction::SharpenApply => {
-                if self.panel.sharpen_amount > 0.01 {
-                    self.edit(Op::Sharpen { amount: self.panel.sharpen_amount });
-                }
+            PanelAction::Sharpen(amount) => {
+                let amount = amount.clamp(0.0, 2.0);
+                self.slide((amount > 0.005).then_some(Op::Sharpen { amount }), |o| matches!(o, Op::Sharpen { .. }));
             }
-            PanelAction::BlurChanged(v) => self.panel.blur_radius = v.clamp(0.5, 25.0),
-            PanelAction::BlurApply => {
-                if self.panel.blur_radius >= 0.5 {
-                    self.edit(Op::Blur { radius: self.panel.blur_radius });
-                }
+            PanelAction::Blur(radius) => {
+                let radius = radius.clamp(0.0, 25.0);
+                self.slide((radius >= 0.25).then_some(Op::Blur { radius }), |o| matches!(o, Op::Blur { .. }));
             }
             PanelAction::RemoveBgBorder => {
                 let op = Op::RemoveBgBorder {
@@ -864,7 +855,15 @@ impl App {
             }
             PanelAction::BrushStrength(s) => self.panel.brush_strength = s.clamp(4, 48),
             PanelAction::CompareOriginal(on) => {
-                self.panel.compare_original = on;
+                // The original is only looked at: the crop box, the wand and the brushes belong
+                // to the edited image and are put away meanwhile. The brush tab's brush comes
+                // back with the edited image.
+                if on {
+                    self.set_canvas_tool(CanvasTool::Pan);
+                } else if self.panel.tab == 3 {
+                    self.set_canvas_tool(CanvasTool::Brush);
+                }
+                self.panel.compare_original = on && !self.edits.is_empty();
                 self.invalidate();
             }
             PanelAction::Edit(op) => self.edit(op),
@@ -917,6 +916,8 @@ impl App {
         self.panel.adjust = Default::default();
         self.panel.resize = (0, 0);
         self.panel.straighten_deg = 0.0;
+        self.panel.sharpen_amount = 0.0;
+        self.panel.blur_radius = 0.0;
         self.panel.compare_original = false;
         self.panel.tool = CanvasTool::Pan;
         self.selection = None;
@@ -924,6 +925,9 @@ impl App {
         self.crop_hover = None;
         self.brush_live = None;
         self.edited_cache = None;
+        // a replay still running is for the image that was left: its result is dropped
+        self.edit_job = None;
+        self.edit_failed = None;
         self.sync_panel();
         self.invalidate();
     }

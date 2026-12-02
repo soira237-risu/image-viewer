@@ -10,4 +10,4 @@ mod geometry;
 mod op;
 
 pub use geometry::Geometry;
-pub use op::{Adjust, BrushKind, BrushStroke, EditStack, Op, Rect, ToneTable, has_pixel_ops};
+pub use op::{Adjust, BrushKind, BrushStroke, EditStack, Op, Rect, ToneTable, has_pixel_ops, may_add_transparency};

@@ -114,6 +114,12 @@ impl ImageBuf {
         Self::new(width, height, format, bytes)
     }
 
+    /// The pixel data, to change in place. It is copied first only while another `ImageBuf`
+    /// shares it, so the others never see the change.
+    pub fn data_mut(&mut self) -> &mut [u8] {
+        Arc::make_mut(&mut self.data).as_mut_slice()
+    }
+
     /// The pixel data, without copying when nothing else shares it.
     pub fn try_into_vec(self) -> std::result::Result<Vec<u8>, Self> {
         let Self { width, height, format, data } = self;
