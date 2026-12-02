@@ -3,7 +3,8 @@
 //! - **Basic · Crop**: 90° rotate/flip, arbitrary-angle straighten (`-45°..+45°`), interactive crop
 //!   mode with aspect-ratio presets, transparent margin auto-trim, and resize.
 //! - **Tone · Filter**: brightness, contrast, saturation, gamma, colour temperature, auto-enhance,
-//!   unsharp-mask sharpening, and Gaussian blur.
+//!   unsharp-mask sharpening, and Gaussian blur. Every slider here, like the straighten slider,
+//!   is its edit: the image follows it, and there is nothing to apply.
 //! - **Cutout**: pure-Rust border background removal, Magic Wand click removal, colour tolerance,
 //!   edge feathering, contiguous/fringe toggles, and transparent auto-trim.
 //! - **Brush**: live canvas mosaic, blur redaction, transparent eraser, and original restore with
@@ -52,7 +53,6 @@ const ID_FLIP_V: i32 = 103;
 const ID_STRAIGHTEN_SLIDER: i32 = 104;
 const ID_STRAIGHTEN_AUTO_CROP: i32 = 105;
 const ID_STRAIGHTEN_RESET: i32 = 106;
-const ID_STRAIGHTEN_APPLY: i32 = 107;
 const ID_ASPECT_COMBO: i32 = 108;
 const ID_CROP_MODE: i32 = 109;
 const ID_CROP_APPLY: i32 = 110;
@@ -68,9 +68,7 @@ const ID_TONE_SLIDER_BASE: i32 = 200; // 200..204 (brightness, contrast, saturat
 const ID_AUTO_ENHANCE: i32 = 210;
 const ID_RESET: i32 = 211;
 const ID_SHARPEN_SLIDER: i32 = 212;
-const ID_SHARPEN_APPLY: i32 = 213;
 const ID_BLUR_SLIDER: i32 = 214;
-const ID_BLUR_APPLY: i32 = 215;
 
 // Tab 2: Cutout
 const ID_CUTOUT_AUTO: i32 = 230;
@@ -122,6 +120,28 @@ fn brush_labels(s: &Strings) -> [&'static str; 4] {
     [s.brush_mosaic, s.brush_blur, s.brush_erase, s.brush_restore]
 }
 
+/// What the brush tab's second slider sets for `tool`.
+fn strength_label(s: &Strings, tool: BrushTool) -> &'static str {
+    match tool {
+        BrushTool::Mosaic => s.brush_block_size,
+        BrushTool::Blur => s.brush_blur_strength,
+        BrushTool::Erase | BrushTool::Restore => s.brush_edge,
+    }
+}
+
+/// The second slider's position as what it sets for `tool`: a block size on screen, a strength,
+/// or how much of the brush is solid.
+fn strength_value(tool: BrushTool, strength: u32) -> String {
+    match tool {
+        BrushTool::Mosaic => format!("{strength} px"),
+        BrushTool::Blur => strength.to_string(),
+        BrushTool::Erase | BrushTool::Restore => format!("{:.0} %", tool.to_op(strength, 1.0).1 * 100.0),
+    }
+}
+
+/// The blur slider moves in half pixels, so every position but 0 is a blur.
+const BLUR_STEPS_PER_PX: f32 = 2.0;
+
 struct Panel {
     hwnd: HWND,
     tabs: HWND,
@@ -130,7 +150,6 @@ struct Panel {
     straighten_value: HWND,
     straighten_auto_crop: HWND,
     straighten_reset: HWND,
-    straighten_apply: HWND,
     aspect_combo: HWND,
     crop_mode: HWND,
     crop_apply: HWND,
@@ -138,21 +157,16 @@ struct Panel {
     width: HWND,
     height: HWND,
     keep_aspect: HWND,
-    half: HWND,
     resize_apply: HWND,
     // Tab 1: Tone · Filter
     /// brightness, contrast, saturation, gamma, temperature
     sliders: [HWND; 5],
     values: [HWND; 5],
-    auto_enhance: HWND,
     sharpen_slider: HWND,
     sharpen_value: HWND,
-    sharpen_apply: HWND,
     blur_slider: HWND,
     blur_value: HWND,
-    blur_apply: HWND,
     // Tab 2: Cutout
-    cutout_auto: HWND,
     cutout_wand: HWND,
     cutout_tol_slider: HWND,
     cutout_tol_value: HWND,
@@ -165,6 +179,8 @@ struct Panel {
     brush_combo: HWND,
     brush_radius_slider: HWND,
     brush_radius_value: HWND,
+    /// Names what the slider sets for the brush picked ([`strength_label`]).
+    brush_strength_label: HWND,
     brush_strength_slider: HWND,
     brush_strength_value: HWND,
     brush_done: HWND,
@@ -360,11 +376,9 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             TAB_BASIC,
         ));
         let straighten_reset = needs_image(on_page(
-            button(|s| s.straighten_reset, MARGIN, 186, COLUMN_W, 26, ID_STRAIGHTEN_RESET)?,
+            button(|s| s.straighten_reset, MARGIN, 186, ROW_W, 26, ID_STRAIGHTEN_RESET)?,
             TAB_BASIC,
         ));
-        let straighten_apply =
-            on_page(button(|s| s.straighten_apply, COLUMN2_X, 186, COLUMN_W, 26, ID_STRAIGHTEN_APPLY)?, TAB_BASIC);
 
         on_page(label(|s| s.crop_label, MARGIN, 226, 72)?, TAB_BASIC);
         let aspect_combo = needs_image(on_page(
@@ -393,7 +407,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             theme::theme_control(width);
             theme::theme_control(height);
         }
-        let half = needs_image(on_page(
+        needs_image(on_page(
             b.add(w!("BUTTON"), "50%", push_style, MARGIN + 236, 341, ROW_W - 236, 26, ID_HALF)?,
             TAB_BASIC,
         ));
@@ -425,32 +439,28 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             ));
             controls::trackbar_init(sliders[i], -100, 100, 10);
         }
-        let auto_enhance =
-            needs_image(on_page(button(|s| s.auto_enhance, MARGIN, 278, COLUMN_W, 26, ID_AUTO_ENHANCE)?, TAB_TONE));
+        needs_image(on_page(button(|s| s.auto_enhance, MARGIN, 278, COLUMN_W, 26, ID_AUTO_ENHANCE)?, TAB_TONE));
         needs_image(on_page(button(|s| s.reset_adjustments, COLUMN2_X, 278, COLUMN_W, 26, ID_RESET)?, TAB_TONE));
 
-        on_page(label(|s| s.sharpen, MARGIN, 314, 150)?, TAB_TONE);
-        let sharpen_value = on_page(value_lbl(WIDTH - MARGIN - 80 - 58, 314, 54)?, TAB_TONE);
-        let sharpen_apply = on_page(button(|s| s.apply, WIDTH - MARGIN - 76, 311, 76, 24, ID_SHARPEN_APPLY)?, TAB_TONE);
+        on_page(label(|s| s.sharpen, MARGIN, 316, ROW_W - VALUE_W - 6)?, TAB_TONE);
+        let sharpen_value = on_page(value_lbl(VALUE_X, 316, VALUE_W)?, TAB_TONE);
         let sharpen_slider = needs_image(on_page(
-            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 338, SLIDER_W, 24, ID_SHARPEN_SLIDER)?,
+            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 334, SLIDER_W, 24, ID_SHARPEN_SLIDER)?,
             TAB_TONE,
         ));
         controls::trackbar_init(sharpen_slider, 0, 200, 20);
 
-        on_page(label(|s| s.blur, MARGIN, 368, 150)?, TAB_TONE);
-        let blur_value = on_page(value_lbl(WIDTH - MARGIN - 80 - 58, 368, 54)?, TAB_TONE);
-        let blur_apply = on_page(button(|s| s.apply, WIDTH - MARGIN - 76, 365, 76, 24, ID_BLUR_APPLY)?, TAB_TONE);
+        on_page(label(|s| s.blur, MARGIN, 368, ROW_W - VALUE_W - 6)?, TAB_TONE);
+        let blur_value = on_page(value_lbl(VALUE_X, 368, VALUE_W)?, TAB_TONE);
         let blur_slider = needs_image(on_page(
-            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 392, SLIDER_W, 24, ID_BLUR_SLIDER)?,
+            b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 386, SLIDER_W, 24, ID_BLUR_SLIDER)?,
             TAB_TONE,
         ));
-        controls::trackbar_init(blur_slider, 5, 250, 10);
+        controls::trackbar_init(blur_slider, 0, (25.0 * BLUR_STEPS_PER_PX) as i32, 4);
 
         // ==================== TAB 2: Cutout ====================
         on_page(label(|s| s.cutout_hint, MARGIN, 48, ROW_W)?, TAB_CUTOUT);
-        let cutout_auto =
-            needs_image(on_page(button(|s| s.cutout_auto_border, MARGIN, 76, ROW_W, 28, ID_CUTOUT_AUTO)?, TAB_CUTOUT));
+        needs_image(on_page(button(|s| s.cutout_auto_border, MARGIN, 76, ROW_W, 28, ID_CUTOUT_AUTO)?, TAB_CUTOUT));
         let cutout_wand = needs_image(on_page(
             b.add(w!("BUTTON"), s.cutout_wand_off, push_style, MARGIN, 112, ROW_W, 28, ID_CUTOUT_WAND)?,
             TAB_CUTOUT,
@@ -500,7 +510,11 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
         ));
         controls::trackbar_init(brush_radius_slider, 4, 120, 4);
 
-        on_page(label(|s| s.brush_strength, MARGIN, 174, ROW_W - VALUE_W - 6)?, TAB_BRUSH);
+        let strength_text = strength_label(s, BrushTool::default());
+        let brush_strength_label = on_page(
+            b.add(w!("STATIC"), strength_text, SS_NOPREFIX.0, MARGIN, 174, ROW_W - VALUE_W - 6, 18, 0)?,
+            TAB_BRUSH,
+        );
         let brush_strength_value = on_page(value_lbl(VALUE_X, 174, VALUE_W)?, TAB_BRUSH);
         let brush_strength_slider = needs_image(on_page(
             b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, 192, SLIDER_W, 26, ID_BRUSH_STRENGTH)?,
@@ -510,6 +524,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
 
         let brush_done =
             needs_image(on_page(button(|s| s.brush_done, MARGIN, 236, ROW_W, 28, ID_BRUSH_DONE)?, TAB_BRUSH));
+        on_page(label(|s| s.brush_pan_tip, MARGIN, 276, ROW_W)?, TAB_BRUSH);
 
         // ==================== Fixed Bottom Bar ====================
         let compare = check(|s| s.compare_original, MARGIN, 430, ROW_W, ID_COMPARE)?;
@@ -529,7 +544,6 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             straighten_value,
             straighten_auto_crop,
             straighten_reset,
-            straighten_apply,
             aspect_combo,
             crop_mode,
             crop_apply,
@@ -537,18 +551,13 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             width,
             height,
             keep_aspect,
-            half,
             resize_apply,
             sliders,
             values,
-            auto_enhance,
             sharpen_slider,
             sharpen_value,
-            sharpen_apply,
             blur_slider,
             blur_value,
-            blur_apply,
-            cutout_auto,
             cutout_wand,
             cutout_tol_slider,
             cutout_tol_value,
@@ -560,6 +569,7 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             brush_combo,
             brush_radius_slider,
             brush_radius_value,
+            brush_strength_label,
             brush_strength_slider,
             brush_strength_value,
             brush_done,
@@ -614,6 +624,8 @@ pub fn set_language(s: &'static Strings) {
         set_combo_items(p.aspect_combo, &aspect_labels(s), a_sel);
         let b_sel = combo_selected(p.brush_combo).unwrap_or(0);
         set_combo_items(p.brush_combo, &brush_labels(s), b_sel);
+        let tool = BrushTool::ALL.get(b_sel).copied().unwrap_or_default();
+        controls::set_text(p.brush_strength_label, strength_label(s, tool));
         SYNCING.with(|c| c.set(false));
     });
 }
@@ -664,8 +676,10 @@ pub fn sync(st: &PanelState, cx: &PanelContext) {
         controls::trackbar_set(p.straighten_slider, (st.straighten_deg * 10.0).round() as i32);
         controls::set_text(p.straighten_value, &format!("{:+.1}°", st.straighten_deg));
         controls::set_checked(p.straighten_auto_crop, st.straighten_auto_crop);
-        controls::enable(p.straighten_apply, has_image && st.straighten_deg.abs() >= 0.05);
         controls::enable(p.straighten_reset, has_image && st.straighten_deg.abs() >= 0.05);
+        // nothing to trim from an image without transparency
+        controls::enable(p.trim_basic, has_image && cx.transparent);
+        controls::enable(p.trim_cutout, has_image && cx.transparent);
         let a_idx = AspectPreset::ALL.iter().position(|&a| a == st.aspect).unwrap_or(0);
         if combo_selected(p.aspect_combo) != Some(a_idx) {
             unsafe {
@@ -700,10 +714,8 @@ pub fn sync(st: &PanelState, cx: &PanelContext) {
         }
         controls::trackbar_set(p.sharpen_slider, (st.sharpen_amount * 100.0).round() as i32);
         controls::set_text(p.sharpen_value, &format!("{:.2}", st.sharpen_amount));
-        controls::enable(p.sharpen_apply, has_image && st.sharpen_amount > 0.01);
-        controls::trackbar_set(p.blur_slider, (st.blur_radius * 10.0).round() as i32);
+        controls::trackbar_set(p.blur_slider, (st.blur_radius * BLUR_STEPS_PER_PX).round() as i32);
         controls::set_text(p.blur_value, &format!("{:.1} px", st.blur_radius));
-        controls::enable(p.blur_apply, has_image && st.blur_radius >= 0.5);
 
         // Tab 2: Cutout
         controls::set_text(
@@ -726,8 +738,12 @@ pub fn sync(st: &PanelState, cx: &PanelContext) {
         }
         controls::trackbar_set(p.brush_radius_slider, st.brush_radius as i32);
         controls::set_text(p.brush_radius_value, &format!("{} px", st.brush_radius));
+        let strength_text = strength_label(s, st.brush_tool);
+        if controls::text(p.brush_strength_label) != strength_text {
+            controls::set_text(p.brush_strength_label, strength_text);
+        }
         controls::trackbar_set(p.brush_strength_slider, st.brush_strength as i32);
-        controls::set_text(p.brush_strength_value, &st.brush_strength.to_string());
+        controls::set_text(p.brush_strength_value, &strength_value(st.brush_tool, st.brush_strength));
         controls::enable(p.brush_done, has_image && st.tool == CanvasTool::Brush);
 
         // Bottom fixed bar
@@ -738,13 +754,21 @@ pub fn sync(st: &PanelState, cx: &PanelContext) {
         controls::enable(p.save, cx.edited);
         controls::trackbar_set(p.quality, i32::from(st.quality));
         controls::set_text(p.quality_value, &st.quality.to_string());
-        let _ = (p.auto_enhance, p.cutout_auto, p.trim_basic, p.trim_cutout, p.half);
         SYNCING.with(|c| c.set(false));
     });
 }
 
 fn report(a: PanelAction) {
     post_ui(UiEvent::Panel(a));
+}
+
+/// The straighten controls as they stand, as the rotation they ask for: `degrees` in place of
+/// the slider's when given.
+fn straighten_action(p: &Panel, degrees: Option<f32>) -> PanelAction {
+    PanelAction::Straighten {
+        degrees: degrees.unwrap_or_else(|| controls::trackbar_get(p.straighten_slider) as f32 / 10.0),
+        auto_crop: controls::checked(p.straighten_auto_crop),
+    }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -758,12 +782,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 (ID_FLIP_H, BN_CLICKED) => Some(PanelAction::Edit(Op::flip_h())),
                 (ID_FLIP_V, BN_CLICKED) => Some(PanelAction::Edit(Op::flip_v())),
                 (ID_STRAIGHTEN_AUTO_CROP, BN_CLICKED) => {
-                    let on =
-                        PANEL.with(|p| p.borrow().as_ref().is_some_and(|p| controls::checked(p.straighten_auto_crop)));
-                    Some(PanelAction::StraightenAutoCrop(on))
+                    PANEL.with(|p| p.borrow().as_ref().map(|p| straighten_action(p, None)))
                 }
-                (ID_STRAIGHTEN_RESET, BN_CLICKED) => Some(PanelAction::StraightenReset),
-                (ID_STRAIGHTEN_APPLY, BN_CLICKED) => Some(PanelAction::StraightenApply),
+                (ID_STRAIGHTEN_RESET, BN_CLICKED) => {
+                    PANEL.with(|p| p.borrow().as_ref().map(|p| straighten_action(p, Some(0.0))))
+                }
                 (ID_ASPECT_COMBO, CBN_SELCHANGE) => PANEL.with(|p| {
                     let i = p.borrow().as_ref().and_then(|p| combo_selected(p.aspect_combo))?;
                     AspectPreset::ALL.get(i).copied().map(PanelAction::SetAspect)
@@ -787,8 +810,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 (ID_AUTO_ENHANCE, BN_CLICKED) => Some(PanelAction::AutoEnhance),
                 (ID_RESET, BN_CLICKED) => Some(PanelAction::Adjust(Adjust::default())),
-                (ID_SHARPEN_APPLY, BN_CLICKED) => Some(PanelAction::SharpenApply),
-                (ID_BLUR_APPLY, BN_CLICKED) => Some(PanelAction::BlurApply),
                 (ID_CUTOUT_AUTO, BN_CLICKED) => Some(PanelAction::RemoveBgBorder),
                 (ID_CUTOUT_WAND, BN_CLICKED) => Some(PanelAction::SetTool(CanvasTool::MagicWand)),
                 (ID_CUTOUT_CONTIGUOUS, BN_CLICKED) => {
@@ -842,15 +863,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 } else if bar == p.straighten_slider {
                     let deg = controls::trackbar_get(p.straighten_slider) as f32 / 10.0;
                     controls::set_text(p.straighten_value, &format!("{deg:+.1}°"));
-                    report(PanelAction::StraightenChanged(deg));
+                    report(straighten_action(p, None));
                 } else if bar == p.sharpen_slider {
                     let v = controls::trackbar_get(p.sharpen_slider) as f32 / 100.0;
                     controls::set_text(p.sharpen_value, &format!("{v:.2}"));
-                    report(PanelAction::SharpenChanged(v));
+                    report(PanelAction::Sharpen(v));
                 } else if bar == p.blur_slider {
-                    let v = controls::trackbar_get(p.blur_slider) as f32 / 10.0;
+                    let v = controls::trackbar_get(p.blur_slider) as f32 / BLUR_STEPS_PER_PX;
                     controls::set_text(p.blur_value, &format!("{v:.1} px"));
-                    report(PanelAction::BlurChanged(v));
+                    report(PanelAction::Blur(v));
                 } else if bar == p.cutout_tol_slider {
                     let v = controls::trackbar_get(p.cutout_tol_slider).clamp(1, 100) as u8;
                     controls::set_text(p.cutout_tol_value, &v.to_string());
@@ -865,7 +886,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     report(PanelAction::BrushRadius(v));
                 } else if bar == p.brush_strength_slider {
                     let v = controls::trackbar_get(p.brush_strength_slider).clamp(4, 48) as u32;
-                    controls::set_text(p.brush_strength_value, &v.to_string());
+                    let tool = combo_selected(p.brush_combo).and_then(|i| BrushTool::ALL.get(i).copied());
+                    controls::set_text(p.brush_strength_value, &strength_value(tool.unwrap_or_default(), v));
                     report(PanelAction::BrushStrength(v));
                 } else if bar == p.quality {
                     let q = controls::trackbar_get(p.quality).clamp(1, 100) as u8;
@@ -958,6 +980,18 @@ mod tests {
     }
 
     #[test]
+    fn the_second_brush_slider_says_what_it_sets() {
+        assert_eq!(strength_value(BrushTool::Mosaic, 16), "16 px");
+        assert_eq!(strength_value(BrushTool::Blur, 16), "16");
+        assert_eq!(strength_value(BrushTool::Erase, 48), "95 %");
+        assert_eq!(strength_value(BrushTool::Restore, 24), "50 %");
+        for s in [&crate::i18n::KO, &crate::i18n::EN] {
+            assert_ne!(strength_label(s, BrushTool::Mosaic), strength_label(s, BrushTool::Blur));
+            assert_eq!(strength_label(s, BrushTool::Erase), strength_label(s, BrushTool::Restore));
+        }
+    }
+
+    #[test]
     fn panel_creates_with_sliders_and_buttons() {
         controls::init_common_controls();
         for s in [&crate::i18n::KO, &crate::i18n::EN] {
@@ -969,6 +1003,13 @@ mod tests {
             assert!(theme::is_trackbar(p.brush_radius_slider));
             assert!(theme::is_button(p.keep_aspect));
             assert!(theme::is_button(p.compare));
+            // the second brush slider's label fits whichever brush names it
+            let room = rect_in(p.hwnd, p.brush_strength_label);
+            for tool in BrushTool::ALL {
+                let text = strength_label(s, tool);
+                let (tw, _) = text_size(p.brush_strength_label, text);
+                assert!(tw <= room.right - room.left, "{text:?} is {tw} px wide");
+            }
             let ex = unsafe { GetWindowLongW(p.hwnd, GWL_EXSTYLE) } as u32;
             assert_eq!(ex & WS_EX_TOOLWINDOW.0, 0, "not a tool window");
             assert_ne!(ex & WS_EX_DLGMODALFRAME.0, 0, "a dialog frame like the settings window's");

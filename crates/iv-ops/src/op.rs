@@ -229,6 +229,17 @@ pub fn has_pixel_ops(ops: &[Op]) -> bool {
     ops.iter().any(Op::needs_pixels)
 }
 
+/// Whether `ops` can leave transparent pixels in an image that had none: background removal,
+/// the eraser brush, and a free rotation that keeps its empty corners.
+pub fn may_add_transparency(ops: &[Op]) -> bool {
+    ops.iter().any(|op| match op {
+        Op::RemoveBgBorder { .. } | Op::MagicWandErase { .. } => true,
+        Op::RotateFree { auto_crop, .. } => !auto_crop,
+        Op::Brush(stroke) => stroke.kind == BrushKind::Erase,
+        _ => false,
+    })
+}
+
 /// The edits made to one image, with undo/redo.
 #[derive(Clone, Debug, Default)]
 pub struct EditStack {
@@ -249,14 +260,34 @@ impl EditStack {
         self.cursor += 1;
     }
 
-    /// Replaces the newest edit when `same_kind` says it is the same kind (a slider still being
-    /// dragged), so one undo reverts the whole drag; otherwise pushes.
+    /// Replaces the newest edit in effect when `same_kind` says it is the same kind (a slider
+    /// still being dragged, or picked up again after an undo brought its edit back to the top),
+    /// so one undo reverts the whole drag; otherwise pushes. Either way what could have been
+    /// redone is discarded.
     pub fn push_or_replace(&mut self, op: Op, same_kind: impl Fn(&Op) -> bool) {
-        if self.cursor > 0 && self.cursor == self.ops.len() && same_kind(&self.ops[self.cursor - 1]) {
+        if self.cursor > 0 && same_kind(&self.ops[self.cursor - 1]) {
+            self.ops.truncate(self.cursor);
             self.ops[self.cursor - 1] = op;
         } else {
             self.push(op);
         }
+    }
+
+    /// The newest edit in effect: the one [`Self::push_or_replace`] would replace.
+    pub fn newest(&self) -> Option<&Op> {
+        self.active().last()
+    }
+
+    /// Takes the newest edit in effect back out when `same_kind` says it is the kind meant (a
+    /// slider returned to neutral: the edit it was dragging is no edit any more). Returns
+    /// whether there was one; what could have been redone is discarded with it.
+    pub fn drop_newest(&mut self, same_kind: impl Fn(&Op) -> bool) -> bool {
+        if self.cursor == 0 || !same_kind(&self.ops[self.cursor - 1]) {
+            return false;
+        }
+        self.cursor -= 1;
+        self.ops.truncate(self.cursor);
+        true
     }
 
     pub fn undo(&mut self) -> bool {
@@ -338,6 +369,45 @@ mod tests {
         s.push_or_replace(Op::Adjust(Adjust::default()), is_adjust);
         assert_eq!(s.active().len(), 2);
         assert!(!s.can_redo());
+    }
+
+    /// An undo that brings an adjustment back to the top hands it back to the sliders: moving
+    /// one changes that adjustment instead of stacking a second one on it.
+    #[test]
+    fn a_slider_picks_its_adjustment_up_again_after_an_undo() {
+        let is_adjust = |o: &Op| matches!(o, Op::Adjust(_));
+        let bright = |b| Op::Adjust(Adjust { brightness: b, ..Default::default() });
+        let mut s = EditStack::new();
+        s.push_or_replace(bright(0.2), is_adjust);
+        s.push(Op::flip_h());
+        assert_eq!(s.newest(), Some(&Op::flip_h()));
+        s.undo();
+        assert_eq!(s.newest(), Some(&bright(0.2)));
+        s.push_or_replace(bright(0.3), is_adjust);
+        assert_eq!(s.active(), &[bright(0.3)], "replaced, not stacked");
+        assert!(!s.can_redo(), "the flip that was undone is gone");
+        // under another edit the adjustment is finished: the next one goes on top
+        s.push(Op::flip_h());
+        s.push_or_replace(bright(0.1), is_adjust);
+        assert_eq!(s.active(), &[bright(0.3), Op::flip_h(), bright(0.1)]);
+        assert_eq!(EditStack::new().newest(), None);
+    }
+
+    #[test]
+    fn a_slider_back_at_neutral_takes_its_edit_out() {
+        let is_blur = |o: &Op| matches!(o, Op::Blur { .. });
+        let mut s = EditStack::new();
+        assert!(!s.drop_newest(is_blur));
+        s.push(Op::flip_h());
+        s.push_or_replace(Op::Blur { radius: 2.0 }, is_blur);
+        s.push_or_replace(Op::Blur { radius: 4.0 }, is_blur);
+        assert_eq!(s.active().len(), 2);
+        assert!(s.drop_newest(is_blur));
+        assert_eq!(s.active(), &[Op::flip_h()]);
+        assert!(!s.can_redo(), "nothing of the drag is left to redo");
+        // another kind of edit on top is not this slider's to take out
+        assert!(!s.drop_newest(is_blur));
+        assert_eq!(s.active(), &[Op::flip_h()]);
     }
 
     #[test]

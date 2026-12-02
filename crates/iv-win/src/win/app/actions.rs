@@ -115,35 +115,28 @@ impl App {
     /// bitmap with alpha and as PNG for the programs that keep it.
     pub(super) fn copy_image(&mut self) {
         let Some(hwnd) = self.hwnd else { return };
-        let Some(cur) = &self.current else { return };
-        let Some(full) = cur.full.clone() else { return self.set_notice(self.t().copy_not_loaded.into()) };
-        let frame = self
-            .display
-            .as_ref()
-            .filter(|d| d.path == cur.path)
-            .and_then(|d| d.playback.as_ref())
-            .and_then(|p| Some(&full.animation.as_ref()?.frames.get(p.frame)?.image));
-        let image = frame.unwrap_or(&full.image);
-        let result = iv_ops::apply::apply_ops(image, full.info.orientation, self.edits.active())
-            .map_err(|e| e.to_string())
-            .and_then(|edited| {
-                let (w, h) = (edited.width(), edited.height());
-                let rgba = edited.to_rgba8();
-                let mut items = vec![Clip::Standard(clipboard::CF_DIB, clipboard::dib(&rgba, w, h, [255; 3]))];
-                if !edited.is_opaque() {
-                    items.push(Clip::Standard(clipboard::CF_DIBV5, clipboard::dibv5(&rgba, w, h)));
-                    if let Some(png) = self.encoders.for_format(FormatId::Png) {
-                        let prepared = iv_codec::encode::prepare(&edited, png.info(), [255; 3]);
-                        match png.encode(&prepared, &Default::default(), &Default::default()) {
-                            Ok(bytes) => items.push(Clip::Named(clipboard::PNG_FORMAT, bytes)),
-                            Err(e) => diag::log(&format!("clipboard PNG not made: {e}")),
-                        }
+        // the edited image, from the preview's pixels when it has them
+        let Some(edited) = self.replay_edits(self.edits.active()) else {
+            return self.set_notice(self.t().copy_not_loaded.into());
+        };
+        let result = edited.map(|edited| edited.image).map_err(|e| e.to_string()).and_then(|edited| {
+            let (w, h) = (edited.width(), edited.height());
+            let rgba = edited.to_rgba8();
+            let mut items = vec![Clip::Standard(clipboard::CF_DIB, clipboard::dib(&rgba, w, h, [255; 3]))];
+            if !edited.is_opaque() {
+                items.push(Clip::Standard(clipboard::CF_DIBV5, clipboard::dibv5(&rgba, w, h)));
+                if let Some(png) = self.encoders.for_format(FormatId::Png) {
+                    let prepared = iv_codec::encode::prepare(&edited, png.info(), [255; 3]);
+                    match png.encode(&prepared, &Default::default(), &Default::default()) {
+                        Ok(bytes) => items.push(Clip::Named(clipboard::PNG_FORMAT, bytes)),
+                        Err(e) => diag::log(&format!("clipboard PNG not made: {e}")),
                     }
                 }
-                drop(rgba);
-                drop(edited);
-                shell::set_clipboard(hwnd, items).map(|()| (w, h))
-            });
+            }
+            drop(rgba);
+            drop(edited);
+            shell::set_clipboard(hwnd, items).map(|()| (w, h))
+        });
         let t = self.t();
         match result {
             Ok((w, h)) => {

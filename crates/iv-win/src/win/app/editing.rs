@@ -12,6 +12,52 @@ pub(super) fn split_pixel_prefix(ops: &[Op]) -> (&[Op], &[Op]) {
     (&ops[..split], &ops[split..])
 }
 
+/// What the states kept for continuing a replay may hold beside the preview itself: beyond it
+/// the earliest are let go, and an undo that reaches behind them replays from further back.
+const CHECKPOINT_BUDGET: usize = 384 << 20;
+
+/// Keeps the newest two of `checkpoints` (ordered by edits applied), fewer when their pixels,
+/// counted once where states share them and not at all where `shown` already holds them, would
+/// pass [`CHECKPOINT_BUDGET`].
+fn prune_checkpoints(checkpoints: &mut Vec<(usize, Stage)>, shown: &ImageBuf) {
+    let excess = checkpoints.len().saturating_sub(2);
+    checkpoints.drain(..excess);
+    let held = |kept: &[(usize, Stage)]| {
+        let mut seen = vec![shown.data().as_ptr()];
+        let images = kept.iter().flat_map(|(_, stage)| std::iter::once(&stage.image).chain(&stage.restore_base));
+        images
+            .filter(|image| {
+                let new = !seen.contains(&image.data().as_ptr());
+                seen.push(image.data().as_ptr());
+                new
+            })
+            .map(ImageBuf::memory_size)
+            .sum::<usize>()
+    };
+    while !checkpoints.is_empty() && held(checkpoints) > CHECKPOINT_BUDGET {
+        checkpoints.remove(0);
+    }
+}
+
+impl EditedCache {
+    /// The preview as a state a replay can continue from.
+    fn stage(&self) -> Stage {
+        Stage { image: self.image.clone(), restore_base: self.restore_base.clone() }
+    }
+}
+
+impl LiveBrush {
+    /// Takes the stroke on to `pt` (in image pixels) and paints what that adds.
+    fn paint_to(&mut self, pt: (f32, f32)) {
+        self.points.push(pt);
+        let (painter, base) = (&mut self.painter, self.base.data());
+        let restore = self.restore_base.as_ref().map(|r| r.data());
+        self.picture.repaint(|canvas| {
+            painter.extend(canvas, base, pt, restore);
+        });
+    }
+}
+
 /// Editing and saving.
 impl App {
     /// Geometry of the current image with its edits, once its size is known.
@@ -30,45 +76,231 @@ impl App {
         self.geometry().map(|g| g.size)
     }
 
-    /// Recomputes `edited_cache` whenever the active edit stack contains pixel ops.
-    pub(super) fn refresh_edited_cache(&mut self) {
-        let Some(cur) = &self.current else {
-            self.edited_cache = None;
-            return;
-        };
-        let (prefix, _) = split_pixel_prefix(self.edits.active());
-        if prefix.is_empty() {
-            self.edited_cache = None;
-            return;
-        }
-        if let Some(cache) = &self.edited_cache
-            && cache.path == cur.path
-            && cache.ops.as_slice() == prefix
-        {
-            return;
-        }
-        let Some(full) = cur.full.as_ref() else {
-            self.edited_cache = None;
-            return;
-        };
+    /// The decoded pixels the edits apply to: the animation frame on screen, else the image.
+    fn edit_base(&self) -> Option<(&ImageBuf, Orientation)> {
+        let cur = self.current.as_ref()?;
+        let full = cur.full.as_ref()?;
         let frame = self
             .display
             .as_ref()
             .filter(|d| d.path == cur.path)
             .and_then(|d| d.playback.as_ref())
             .and_then(|p| Some(&full.animation.as_ref()?.frames.get(p.frame)?.image));
-        let base = frame.unwrap_or(&full.image);
-        match iv_ops::apply::apply_ops_with_restore(base, full.info.orientation, prefix) {
-            Ok((image, restore_base)) => {
-                let picture = Picture::new(&image, !image.is_opaque());
-                self.edited_cache =
-                    Some(EditedCache { path: cur.path.clone(), ops: prefix.to_vec(), image, picture, restore_base });
-            }
+        Some((frame.unwrap_or(&full.image), full.info.orientation))
+    }
+
+    /// Where a replay that gives `target` can begin: the furthest state the preview holds that
+    /// `target` continues from ([`iv_ops::apply::resumable`]), else the decoded image. Returns
+    /// how many of the edits that state already has, the state, and the orientation it is
+    /// still to be shown with. `None` while the image has not been read in full.
+    fn replay_start(&self, target: &[Op]) -> Option<(usize, Stage, Orientation)> {
+        let (base, orientation) = self.edit_base()?;
+        let held = self.current.as_ref().zip(self.edited_cache.as_ref()).filter(|(cur, c)| c.path == cur.path);
+        let furthest = held.and_then(|(_, cache)| {
+            let states = cache.checkpoints.iter().cloned().chain([(cache.ops.len(), cache.stage())]);
+            states
+                .filter(|(done, _)| {
+                    *done <= target.len()
+                        && cache.ops[..*done] == target[..*done]
+                        && iv_ops::apply::resumable(target, *done)
+                })
+                .max_by_key(|(done, _)| *done)
+        });
+        Some(match furthest {
+            Some((done, stage)) => (done, stage, Orientation::Normal),
+            None => (0, Stage { image: base.clone(), restore_base: None }, orientation),
+        })
+    }
+
+    /// The current image with `ops` applied, and the image from before anything was erased
+    /// (for the restore brush): the preview's when that is these edits, else computed here,
+    /// from as far on as the preview's states allow. `None` while the image has not been read
+    /// in full; an error when an edit fails.
+    pub(super) fn replay_edits(&self, ops: &[Op]) -> Option<iv_core::Result<Stage>> {
+        let (done, from, orientation) = self.replay_start(ops)?;
+        Some(iv_ops::apply::replay(&from, orientation, &ops[done..]).map(|replayed| replayed.end))
+    }
+
+    /// [`Self::replay_edits`], with a failed edit counted as nothing to show.
+    fn edited_pixels(&self, ops: &[Op]) -> Option<Stage> {
+        self.replay_edits(ops)?.ok()
+    }
+
+    /// The preview shows the edits in effect (or there is nothing for it to show: no
+    /// pixel-level edit among them).
+    fn preview_current(&self) -> bool {
+        let (prefix, _) = split_pixel_prefix(self.edits.active());
+        prefix.is_empty()
+            || matches!((&self.current, &self.edited_cache),
+                (Some(cur), Some(cache)) if cache.path == cur.path && cache.ops.as_slice() == prefix)
+    }
+
+    /// Pixel-level edits are still being worked out on their thread: the image on screen is
+    /// the one from before them.
+    pub(super) fn edits_pending(&self) -> bool {
+        self.edit_job.is_some() && !self.preview_current()
+    }
+
+    /// An edit placed on the image as seen (a crop box, a click, a brush stroke, a size) must
+    /// wait for the edits before it to show: says so and returns `true` while they are not.
+    fn busy_editing(&mut self) -> bool {
+        let pending = self.edits_pending();
+        if pending {
+            self.set_notice(self.t().edit_busy.into());
+        }
+        pending
+    }
+
+    /// Brings the preview (`edited_cache`) up to date with the edits in effect. It holds the
+    /// pixels up to the last edit that is not a tone adjustment; the adjustments after it are
+    /// drawn through the tone table.
+    ///
+    /// Pixel-level edits are replayed on a thread of their own, one replay at a time, from the
+    /// furthest state the preview still holds: the window stays live and the image from before
+    /// stays up until [`Self::handle_edited`] brings the result. Edits that only move or tone
+    /// the pixels are done here.
+    pub(super) fn refresh_edited_cache(&mut self) {
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else {
+            self.edited_cache = None;
+            return;
+        };
+        if self.edited_cache.as_ref().is_some_and(|c| c.path != path) {
+            self.edited_cache = None;
+        }
+        let (prefix, trailing) = split_pixel_prefix(self.edits.active());
+        if prefix.is_empty() {
+            self.edited_cache = None;
+            self.edit_failed = None;
+            return;
+        }
+        let trailing: Vec<iv_ops::Adjust> = trailing
+            .iter()
+            .filter_map(|op| match op {
+                Op::Adjust(a) if !a.is_identity() => Some(*a),
+                _ => None,
+            })
+            .collect();
+        if let Some(cache) = self.edited_cache.as_mut().filter(|c| c.ops.as_slice() == prefix) {
+            cache.trailing = trailing;
+            return;
+        }
+        // one replay at a time: the edits are looked at again when the running one reports
+        if self.edit_job.is_some() || self.edit_failed.as_deref() == Some(prefix) {
+            return;
+        }
+        let Some((done, from, orientation)) = self.replay_start(prefix) else {
+            // not read in full yet: the decode's arrival comes back here
+            self.edited_cache = None;
+            return;
+        };
+        let (ops, rest) = (prefix.to_vec(), prefix[done..].to_vec());
+        if !iv_ops::has_pixel_ops(&rest) {
+            let result = iv_ops::apply::replay(&from, orientation, &rest).map_err(|e| e.to_string());
+            self.finish_replay(EditJob { id: 0, path, ops }, (done, from, orientation), result);
+            return;
+        }
+        self.edit_jobs_started += 1;
+        let id = self.edit_jobs_started;
+        let tx = self.tx.clone();
+        self.trace.mark(&format!("replaying {} of {} edits on their thread", rest.len(), ops.len()));
+        std::thread::Builder::new()
+            .name("edit".into())
+            .spawn(move || {
+                let t = Instant::now();
+                // a filter crashing must still report back, or the edits would wait for it forever
+                let result = iv_core::panic::catch("edit", || iv_ops::apply::replay(&from, orientation, &rest))
+                    .map_err(|e| e.to_string());
+                send(&tx, AppEvent::Edited { id, start: (done, from, orientation), result, elapsed: t.elapsed() });
+            })
+            .expect("spawn edit thread");
+        self.edit_job = Some(EditJob { id, path, ops });
+    }
+
+    /// The replay `job` asked for has ended: its image becomes the preview when it is what the
+    /// edits in effect ask for, or one step of a slider being dragged (the last edit replaced
+    /// by another of its kind: better on screen than the image from before the drag).
+    fn finish_replay(&mut self, job: EditJob, start: (usize, Stage, Orientation), result: Result<Replayed, String>) {
+        let replayed = match result {
+            Ok(replayed) => replayed,
             Err(e) => {
                 self.trace.mark(&format!("pixel edit preview failed: {e}"));
-                self.edited_cache = None;
+                diag::log(&format!("edit failed: {e}"));
+                self.set_notice(fill(self.t().edit_failed, &[("error", &e)]));
+                // not tried again until the edits change
+                self.edit_failed = Some(job.ops);
+                return;
+            }
+        };
+        let (prefix, trailing) = split_pixel_prefix(self.edits.active());
+        let wanted = job.ops.as_slice() == prefix;
+        let dragged = !wanted
+            && job.ops.len() == prefix.len()
+            && job.ops.split_last().zip(prefix.split_last()).is_some_and(|((a, before), (b, now))| {
+                before == now && std::mem::discriminant(a) == std::mem::discriminant(b)
+            });
+        if !wanted && !dragged {
+            return;
+        }
+        let trailing = if wanted {
+            trailing.iter().filter_map(|op| if let Op::Adjust(a) = op { Some(*a) } else { None }).collect()
+        } else {
+            Vec::new()
+        };
+        let (done, from, orientation) = start;
+        // the states a later replay can continue from: where this one began (once its
+        // orientation was baked in) and around its last pixel-level edit, the newest two
+        let mut checkpoints: Vec<(usize, Stage)> = Vec::new();
+        if orientation == Orientation::Normal {
+            checkpoints.push((done, from));
+        }
+        for (n, stage) in replayed.checkpoints {
+            checkpoints.retain(|(kept, _)| *kept != done + n);
+            checkpoints.push((done + n, stage));
+        }
+        checkpoints.retain(|(n, _)| *n < job.ops.len());
+        checkpoints.sort_by_key(|(n, _)| *n);
+        let Stage { image, restore_base } = replayed.end;
+        prune_checkpoints(&mut checkpoints, &image);
+        let picture = Picture::new(&image, !image.is_opaque());
+        self.edited_cache =
+            Some(EditedCache { path: job.path, ops: job.ops, image, picture, restore_base, trailing, checkpoints });
+    }
+
+    /// A replay started by [`Self::refresh_edited_cache`] reports back.
+    pub(super) fn handle_edited(
+        &mut self,
+        id: u64,
+        start: (usize, Stage, Orientation),
+        result: Result<Replayed, String>,
+        elapsed: Duration,
+    ) {
+        // a replay for an image that has been left
+        let Some(job) = self.edit_job.take_if(|job| job.id == id) else { return };
+        self.trace.mark(&format!(
+            "{} of {} edits replayed in {:.1} ms",
+            job.ops.len() - start.0,
+            job.ops.len(),
+            elapsed.as_secs_f64() * 1000.0
+        ));
+        let size = self.edited_size();
+        if !self.preview_current() {
+            self.finish_replay(job, start, result);
+        }
+        // the edits may have moved on meanwhile: the next replay starts from this one's states
+        self.refresh_edited_cache();
+        if self.edited_size() != size {
+            // a crop box drawn on the image from before is in that image's pixels
+            self.selection = None;
+            self.crop_drag = None;
+            self.crop_hover = None;
+            if self.panel.tool == CanvasTool::Crop {
+                self.panel.tool = CanvasTool::Pan;
             }
         }
+        self.apply_edits_to_view();
+        self.sync_panel();
+        self.update_title();
+        self.invalidate();
     }
 
     /// The view follows the edited size (in two-page view, the pages' shared layout does).
@@ -90,18 +322,31 @@ impl App {
     }
 
     pub(super) fn after_edit_change(&mut self) {
-        // the sliders show the newest adjustment in effect
-        self.panel.adjust = self
-            .edits
-            .active()
-            .iter()
-            .rev()
-            .find_map(|o| if let Op::Adjust(a) = o { Some(*a) } else { None })
-            .unwrap_or_default();
+        // The sliders show the adjustment they would change: the newest edit, when it is one.
+        // Under any other edit an adjustment is finished (it is in the pixels that edit worked
+        // on) and the sliders start a new one from neutral; showing the finished one would
+        // apply it a second time at the next touch of a slider.
+        let newest = self.edits.newest();
+        self.panel.adjust = match newest {
+            Some(Op::Adjust(a)) => *a,
+            _ => Default::default(),
+        };
+        // The straighten, sharpen and blur sliders likewise show the edit they would change.
+        (self.panel.straighten_deg, self.panel.sharpen_amount, self.panel.blur_radius) = match newest {
+            Some(Op::RotateFree { degrees, auto_crop }) => {
+                self.panel.straighten_auto_crop = *auto_crop;
+                (*degrees, 0.0, 0.0)
+            }
+            Some(Op::Sharpen { amount }) => (0.0, *amount, 0.0),
+            Some(Op::Blur { radius }) => (0.0, 0.0, *radius),
+            _ => (0.0, 0.0, 0.0),
+        };
         self.selection = None;
         self.crop_drag = None;
         self.crop_hover = None;
         self.brush_live = None;
+        // an edit is made to be seen: back from the original to the edited image
+        self.panel.compare_original = false;
         if self.panel.tool == CanvasTool::Crop {
             self.panel.tool = CanvasTool::Pan;
         }
@@ -114,7 +359,6 @@ impl App {
                 d.view.set_image_size(info.display_size());
             }
             self.panel.resize = self.edited_size().unwrap_or((0, 0));
-            self.panel.compare_original = false;
         }
         self.apply_edits_to_view();
         self.sync_panel();
@@ -130,12 +374,100 @@ impl App {
             self.set_notice(self.t().edit_single_page.into());
             return;
         }
+        let placed = matches!(op, Op::Crop(_) | Op::Resize { .. } | Op::MagicWandErase { .. } | Op::Brush(_));
+        if placed && self.busy_editing() {
+            return;
+        }
         if self.current.as_ref().is_some_and(|c| c.info.is_some()) {
             let desc = format!("edit: {op:?}");
+            let depth_lost = self.loses_depth(&op);
             self.edits.push(op);
             self.trace.mark(&desc);
             self.after_edit_change();
+            if depth_lost {
+                self.set_notice(self.t().edit_depth_notice.into());
+            }
         }
+    }
+
+    /// A slider that is its own edit (straighten, sharpen, blur) moved. Like the tone sliders
+    /// it replaces the edit it has been dragging (`same_kind` tells which that is), so the image
+    /// follows the drag and one undo takes the whole drag back. `None` is the slider back at
+    /// neutral: the edit it was dragging is taken out again.
+    pub(super) fn slide(&mut self, op: Option<Op>, same_kind: fn(&Op) -> bool) {
+        // the slider springs back (the panel is synced after every action) to the edit in effect
+        if self.busy_saving() {
+            return;
+        }
+        if self.spread.is_some() {
+            self.set_notice(self.t().edit_single_page.into());
+            return;
+        }
+        if self.current.as_ref().is_none_or(|c| c.info.is_none()) {
+            return;
+        }
+        let depth_lost = op.as_ref().is_some_and(|op| self.loses_depth(op));
+        match op {
+            Some(op) if self.edits.newest() == Some(&op) => return,
+            Some(op) => {
+                self.trace.mark(&format!("edit: {op:?}"));
+                self.edits.push_or_replace(op, same_kind);
+            }
+            None if self.edits.drop_newest(same_kind) => self.trace.mark("edit: slider back at neutral"),
+            None => return,
+        }
+        self.after_edit_change();
+        if depth_lost {
+            self.set_notice(self.t().edit_depth_notice.into());
+        }
+    }
+
+    /// Whether the image as edited is drawn as one that may have transparent pixels.
+    pub(super) fn shown_transparent(&self) -> bool {
+        let Some(cur) = &self.current else { return false };
+        match (&self.edited_cache, &self.display) {
+            (Some(cache), _) if cache.path == cur.path => cache.picture.has_alpha(),
+            (_, Some(d)) if d.path == cur.path => d.picture.has_alpha(),
+            _ => false,
+        }
+    }
+
+    /// Trims the transparent margin, when there is one: an edit that would change nothing is
+    /// not made (it would only be something to undo and a reason to ask about saving).
+    pub(super) fn trim_alpha(&mut self) {
+        const THRESHOLD: u8 = 8;
+        if self.busy_saving() || !self.current_shown() || self.busy_editing() {
+            return;
+        }
+        if self.spread.is_some() {
+            self.set_notice(self.t().edit_single_page.into());
+            return;
+        }
+        // tone adjustments leave transparency as it is: the pixels below them tell
+        let ops = self.edits.active();
+        let below = ops.iter().rposition(|o| !matches!(o, Op::Adjust(_))).map_or(0, |i| i + 1);
+        let Some(shown) = self.edited_pixels(&ops[..below]) else {
+            self.set_notice(self.t().save_not_loaded.into());
+            return;
+        };
+        match iv_ops::filters::trim_alpha_rect(&shown.image, THRESHOLD) {
+            Ok(Some(_)) => self.edit(Op::TrimAlpha { threshold: THRESHOLD }),
+            _ => self.set_notice(self.t().trim_nothing.into()),
+        }
+    }
+
+    /// How many image pixels one 96-DPI pixel of the view covers. The brush sliders are sizes
+    /// on screen and are scaled by this: the ring under the pointer is the same at any zoom.
+    pub(super) fn brush_scale(&self) -> f32 {
+        let zoom = self.display.as_ref().map_or(1.0, |d| d.view.zoom());
+        (f64::from(self.dpi()) / 96.0 / zoom.max(1e-6)) as f32
+    }
+
+    /// `op` is the first pixel-level edit of an image with more than 8 bits per channel: from
+    /// here on the edited image has 8, which is said once (Save will not write it over the file).
+    fn loses_depth(&self, op: &Op) -> bool {
+        let deep = self.current.as_ref().and_then(|c| c.info.as_ref()).is_some_and(|i| i.bits_per_channel > 8);
+        deep && op.needs_pixels() && !iv_ops::has_pixel_ops(self.edits.active())
     }
 
     pub(super) fn crop_to_selection(&mut self) {
@@ -158,6 +490,10 @@ impl App {
         self.crop_hover = None;
         self.brush_live = None;
         self.panel.tool = tool;
+        if tool != CanvasTool::Pan {
+            // the tools work on the edited image, which is what must be on screen
+            self.panel.compare_original = false;
+        }
         match tool {
             CanvasTool::Crop => {
                 if self.selection.is_none()
@@ -210,23 +546,22 @@ impl App {
 
     /// Computes automatic tone enhancement from the current shown image and applies it as `Op::Adjust`.
     pub(super) fn auto_enhance(&mut self) {
-        if self.busy_saving() || !self.current_shown() {
+        if self.busy_saving() || !self.current_shown() || self.busy_editing() {
             return;
         }
         if self.spread.is_some() {
             self.set_notice(self.t().edit_single_page.into());
             return;
         }
-        let img = if let Some(cache) = &self.edited_cache {
-            Some(cache.image.clone())
-        } else {
-            self.current.as_ref().and_then(|c| c.full.as_ref()).map(|f| f.image.clone())
-        };
-        let Some(img) = img else {
+        // measured on the image the new adjustment applies to: everything but the adjustment
+        // the sliders hold now, which it replaces
+        let ops = self.edits.active();
+        let below = if matches!(ops.last(), Some(Op::Adjust(_))) { &ops[..ops.len() - 1] } else { ops };
+        let Some(shown) = self.edited_pixels(below) else {
             self.set_notice(self.t().save_not_loaded.into());
             return;
         };
-        let a = iv_ops::filters::auto_enhance(&img);
+        let a = iv_ops::filters::auto_enhance(&shown.image);
         self.panel.adjust = a;
         self.edits.push_or_replace(Op::Adjust(a), |o| matches!(o, Op::Adjust(_)));
         self.after_edit_change();
@@ -234,68 +569,46 @@ impl App {
 
     /// Starts an interactive brush stroke at `img_pt`.
     pub(super) fn begin_brush(&mut self, img_pt: (f64, f64)) {
-        if self.busy_saving() || !self.current_shown() {
+        if self.busy_saving() || !self.current_shown() || self.busy_editing() {
             return;
         }
         if self.spread.is_some() {
             self.set_notice(self.t().edit_single_page.into());
             return;
         }
-        let Some(cur) = &self.current else { return };
-        let Some(full) = cur.full.as_ref() else {
+        let Some(before) = self.edited_pixels(self.edits.active()) else {
             self.set_notice(self.t().save_not_loaded.into());
             return;
         };
-        let (edited, mut restore_base) = if let Some(cache) = &self.edited_cache
-            && cache.path == cur.path
-            && cache.ops.as_slice() == self.edits.active()
-        {
-            (cache.image.clone(), cache.restore_base.clone())
-        } else {
-            let frame = self
-                .display
-                .as_ref()
-                .filter(|d| d.path == cur.path)
-                .and_then(|d| d.playback.as_ref())
-                .and_then(|p| Some(&full.animation.as_ref()?.frames.get(p.frame)?.image));
-            let base = frame.unwrap_or(&full.image);
-            let Ok(res) = iv_ops::apply::apply_ops_with_restore(base, full.info.orientation, self.edits.active())
-            else {
-                return;
-            };
-            res
-        };
-        let Ok(rgba) = iv_ops::filters::to_rgba8(&edited) else { return };
-        let (kind, hardness) = self.panel.brush_tool.to_op(self.panel.brush_strength);
+        let Ok(base) = iv_ops::filters::to_rgba8(&before.image) else { return };
+        let scale = self.brush_scale();
+        let (kind, hardness) = self.panel.brush_tool.to_op(self.panel.brush_strength, scale);
+        // as replaying the stroke does: the eraser's first stroke keeps what it erases from
+        let mut restore_base = before.restore_base.clone();
         if kind == iv_ops::BrushKind::Erase && restore_base.is_none() {
-            restore_base = Some(rgba.clone());
+            restore_base = Some(base.clone());
         }
-        let restore_rgba = restore_base.as_ref().and_then(|r| iv_ops::filters::to_rgba8(r).ok());
-        let (w, h) = (rgba.width(), rgba.height());
-        let mut working = rgba.data().to_vec();
-        let radius = self.panel.brush_radius as f32;
-        let pt = (img_pt.0 as f32, img_pt.1 as f32);
-        iv_ops::brush::paint_points(
-            &mut working,
-            (w as usize, h as usize),
+        let restore_base = restore_base.and_then(|r| iv_ops::filters::to_rgba8(&r).ok());
+        let (w, h) = (base.width(), base.height());
+        let radius = crate::panel::BrushTool::radius(self.panel.brush_radius, scale);
+        let has_alpha = kind == iv_ops::BrushKind::Erase || !base.is_opaque();
+        // the one copy of the image a stroke makes: what it paints on
+        let Ok(canvas) = ImageBuf::new(w, h, iv_core::PixelFormat::Rgba8, base.data().to_vec()) else { return };
+        let mut live = LiveBrush {
             kind,
             radius,
             hardness,
-            &[pt],
-            restore_rgba.as_ref().map(|r| r.data()),
-        );
-        let Ok(buf) = ImageBuf::new(w, h, iv_core::PixelFormat::Rgba8, working.clone()) else { return };
-        let picture = Picture::new(&buf, !buf.is_opaque());
-        self.brush_live = Some(LiveBrush {
-            kind,
-            radius,
-            hardness,
-            points: vec![pt],
-            working,
-            size: (w, h),
-            restore_base: restore_rgba,
-            picture,
-        });
+            points: Vec::new(),
+            painter: iv_ops::brush::StrokePainter::new(kind, radius, hardness, (w as usize, h as usize)),
+            before,
+            base,
+            restore_base,
+            picture: Picture::new(&canvas, has_alpha),
+        };
+        // the picture alone holds the canvas now, so painting on it copies nothing
+        drop(canvas);
+        live.paint_to((img_pt.0 as f32, img_pt.1 as f32));
+        self.brush_live = Some(live);
         self.invalidate();
     }
 
@@ -307,19 +620,7 @@ impl App {
         if (pt.0 - prev.0).hypot(pt.1 - prev.1) < (live.radius * 0.15).clamp(1.0, 6.0) {
             return;
         }
-        live.points.push(pt);
-        iv_ops::brush::paint_points(
-            &mut live.working,
-            (live.size.0 as usize, live.size.1 as usize),
-            live.kind,
-            live.radius,
-            live.hardness,
-            &[prev, pt],
-            live.restore_base.as_ref().map(|r| r.data()),
-        );
-        if let Ok(buf) = ImageBuf::new(live.size.0, live.size.1, iv_core::PixelFormat::Rgba8, live.working.clone()) {
-            live.picture = Picture::new(&buf, !buf.is_opaque());
-        }
+        live.paint_to(pt);
         self.invalidate();
     }
 
@@ -329,17 +630,23 @@ impl App {
         let stroke =
             iv_ops::BrushStroke { kind: live.kind, radius: live.radius, hardness: live.hardness, points: live.points };
         let op = Op::Brush(Arc::new(stroke));
+        let depth_lost = self.loses_depth(&op);
         self.edits.push(op);
-        if let Some(cur) = &self.current
-            && let Ok(image) = ImageBuf::new(live.size.0, live.size.1, iv_core::PixelFormat::Rgba8, live.working)
-        {
-            let picture = Picture::new(&image, !image.is_opaque());
+        // What was painted is what replaying the stroke gives: it is the preview from here on,
+        // and the image from before the stroke is where an undo of it goes back to.
+        if let Some(cur) = &self.current {
+            let ops = self.edits.active().to_vec();
+            let image = live.picture.image().clone();
+            let mut checkpoints = vec![(ops.len() - 1, live.before)];
+            prune_checkpoints(&mut checkpoints, &image);
             self.edited_cache = Some(EditedCache {
                 path: cur.path.clone(),
-                ops: self.edits.active().to_vec(),
+                ops,
                 image,
-                picture,
+                picture: live.picture,
                 restore_base: live.restore_base,
+                trailing: Vec::new(),
+                checkpoints,
             });
         } else {
             self.refresh_edited_cache();
@@ -347,6 +654,25 @@ impl App {
         self.sync_panel();
         self.update_title();
         self.invalidate();
+        if depth_lost {
+            self.set_notice(self.t().edit_depth_notice.into());
+        }
+    }
+
+    /// Whether the edits left transparent pixels in the image. The materialized preview knows
+    /// for sure; without one (still loading) an edit that can erase counts as having erased.
+    pub(super) fn edits_leave_transparency(&self) -> bool {
+        let ops = self.edits.active();
+        if !iv_ops::may_add_transparency(ops) {
+            return false;
+        }
+        let (prefix, _) = split_pixel_prefix(ops);
+        match (&self.current, &self.edited_cache) {
+            (Some(cur), Some(cache)) if cache.path == cur.path && cache.ops.as_slice() == prefix => {
+                !cache.image.is_opaque()
+            }
+            _ => true,
+        }
     }
 
     /// A save is running: says so and returns `true`, so the caller leaves alone what the save
@@ -373,11 +699,17 @@ impl App {
         if self.edits.is_empty() {
             return;
         }
+        // a cutout, or a filter on a 16-bit image, never goes over a file that cannot hold it
         let target = in_place(&self.encoders, &cur.path, info.format, frames(info, cur.full.as_deref()))
-            .keeping_depth(info.bits_per_channel);
+            .keeping_depth(info.bits_per_channel)
+            .keeping_transparency(&self.encoders, self.edits_leave_transparency())
+            .keeping_edited_depth(info.bits_per_channel, self.edits.active());
         self.trace.mark(&format!("save in place: {target:?}"));
+        let own = info.format;
         match target {
             InPlace::NotLoaded => self.set_notice(self.t().save_not_loaded.into()),
+            // the user picks what becomes of the transparency
+            InPlace::LosesTransparency => self.save_cutout(own, then),
             InPlace::Write(format) => {
                 let req = save_request_as(
                     &self.encoders,
@@ -401,8 +733,63 @@ impl App {
         }
     }
 
+    /// Save for an image whose edits left transparent pixels in a file whose format (`own`,
+    /// JPEG) cannot store them. Asks which format to save in: one that keeps the transparency,
+    /// written beside the file under its own extension (the original stays as it is), or `own`
+    /// over the file with the transparent areas filled; Save As is one button away.
+    fn save_cutout(&mut self, own: iv_core::FormatId, then: Option<AfterSave>) {
+        let (Some(cur), Some(hwnd)) = (&self.current, self.hwnd) else { return };
+        let (t, source) = (self.t(), cur.path.clone());
+        let keeping = transparent_formats(&self.encoders);
+        let options: Vec<String> = keeping
+            .iter()
+            .map(|format| {
+                let name = file_name(&beside(&source, *format));
+                fill(t.cutout_save_keep, &[("format", format.name()), ("name", &name)])
+            })
+            .chain([fill(t.cutout_save_flatten, &[("format", own.name())])])
+            .collect();
+        let title = fill(t.cutout_save_title, &[("format", own.name())]);
+        let choice = dialogs::choose_one(hwnd, &title, t.cutout_save_text, &options, t.save, t.save_as);
+        self.trace.mark(&format!("save a cutout: {choice:?}"));
+        let (dest, format) = match choice {
+            Some(dialogs::Choice::Option(picked)) => match keeping.get(picked) {
+                Some(format) => {
+                    let dest = beside(&source, *format);
+                    // never over another file without a word
+                    let question = fill(t.overwrite_existing, &[("name", &file_name(&dest))]);
+                    if dest != source && dest.exists() && !dialogs::ask_yes_no(hwnd, &question) {
+                        return self.save_as_from(then, Some(*format));
+                    }
+                    (dest, *format)
+                }
+                None => (source.clone(), own),
+            },
+            Some(dialogs::Choice::Cancel) => return,
+            Some(dialogs::Choice::Other) => return self.save_as_from(then, None),
+            // no dialog to ask with: as before, a new name, with the reason in the title bar
+            None => {
+                self.set_notice(t.transparency_save_as.into());
+                return self.save_as_from(then, None);
+            }
+        };
+        // the image may have changed while the dialog was up (a file dropped on the window)
+        if self.current.as_ref().is_none_or(|cur| cur.path != source) || self.busy_saving() {
+            return;
+        }
+        match save_request_as(&self.encoders, &source, self.edits.active(), dest, format, self.panel.quality) {
+            Ok(req) => self.start_save(req, then),
+            Err(e) => self.set_notice(e.message(self.t())),
+        }
+    }
+
     /// Asks for a file name and saves there; the format follows the name's extension.
     pub(super) fn save_as(&mut self, then: Option<AfterSave>) {
+        self.save_as_from(then, None);
+    }
+
+    /// [`Self::save_as`], with the dialog starting on `start` when given.
+    fn save_as_from(&mut self, then: Option<AfterSave>, start: Option<iv_core::FormatId>) {
         if self.busy_saving() {
             return;
         }
@@ -415,8 +802,13 @@ impl App {
                 patterns: f.extensions().iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";"),
             })
             .collect();
-        // start on the image's own format when it can be written
-        let own = cur.info.as_ref().map(|i| i.format);
+        // start on the image's own format when it can be written and keeps what the edits made:
+        // a cutout of a JPEG starts on PNG, which has transparency
+        let own = start.or_else(|| {
+            let own = cur.info.as_ref()?.format;
+            let keeps = InPlace::Write(own).keeping_transparency(&self.encoders, self.edits_leave_transparency());
+            Some(if keeps == InPlace::Write(own) { own } else { iv_core::FormatId::Png })
+        });
         let index = encoders.iter().position(|f| Some(*f) == own).unwrap_or(0);
         let ext = encoders.get(index).and_then(|f| f.extensions().first()).copied().unwrap_or("png");
         let stem = cur.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -438,6 +830,9 @@ impl App {
         }
         let ops = req.ops.clone();
         let source = req.source.clone();
+        // Save As may be given a format without transparency: the result says what became of it
+        let flattened = self.edits_leave_transparency()
+            && self.encoders.for_format(req.format).is_some_and(|e| !e.info().supports_alpha);
         let (tx, encoders) = (self.tx.clone(), self.encoders.clone());
         let thread = std::thread::Builder::new()
             .name("save".into())
@@ -451,7 +846,7 @@ impl App {
         self.trace.mark(&format!("saving {}", source.display()));
         // kept where logoff can wait for it, even while a dialog has the app (see `session`)
         session::set_save_thread(thread);
-        self.saving = Some(SaveJob { source, ops });
+        self.saving = Some(SaveJob { source, ops, flattened });
         self.after_save = then;
         self.sync_panel();
         self.update_title();
@@ -488,15 +883,32 @@ impl App {
                         // keep the old frame up until the new decode arrives, marked stale, and
                         // drawn with the edits it was saved with: without them the old pixels
                         // would be stretched into the edited (rotated, cropped) size
+                        let (prefix, trailing) = split_pixel_prefix(&saved_edits);
+                        let preview =
+                            self.edited_cache.take().filter(|c| c.path == source && c.ops.as_slice() == prefix);
                         if let Some(d) = self.display.as_mut().filter(|d| d.path == source) {
                             d.kind = Shown::Preview;
-                            d.saved_edits = Some(saved_edits);
+                            match preview {
+                                // Pixel-level edits are not something a geometry can draw from
+                                // the old pixels: the preview's own stay up, which are the ones
+                                // that were saved, with the tone adjustments made after them.
+                                Some(preview) => {
+                                    d.stored = preview.picture.size();
+                                    d.orientation = Orientation::Normal;
+                                    d.picture = preview.picture;
+                                    d.saved_edits = Some(trailing.to_vec());
+                                }
+                                None => d.saved_edits = Some(saved_edits),
+                            }
                         }
                         self.current = None;
                         self.request(source);
                     }
                 } else if then.is_none() && unchanged {
                     self.open(dest);
+                }
+                if job.flattened {
+                    self.set_notice(self.t().transparency_flattened.into());
                 }
                 if let Some(then) = then {
                     self.trace.mark(&format!("after the save: {then:?}"));

@@ -9,7 +9,7 @@ use iv_core::{Error, ImageBuf, Orientation, PixelFormat, Result};
 use rayon::prelude::*;
 
 use crate::geometry::Geometry;
-use crate::op::{Adjust, BrushKind, Op, Rect, ToneTable, has_pixel_ops};
+use crate::op::{Adjust, BrushKind, Op, Rect, ToneTable};
 use crate::{brush, cutout, filters};
 
 fn crop(img: &ImageBuf, r: Rect) -> Result<ImageBuf> {
@@ -160,20 +160,45 @@ pub fn render(img: &ImageBuf, g: &Geometry) -> Result<ImageBuf> {
     adjust_owned(out, &g.adjusts)
 }
 
-/// Applies an arbitrary sequence of [`Op`]s (geometry, tone, filters, free rotation, alpha trim,
-/// background removal, and brush strokes) to `img` in exact order.
+/// A point in a replay of edits: the image there and, once something has been erased, the
+/// image from before that, kept in step with it (what [`BrushKind::Restore`] paints back).
+#[derive(Clone, Debug)]
+pub struct Stage {
+    pub image: ImageBuf,
+    pub restore_base: Option<ImageBuf>,
+}
+
+/// What [`replay`] made of the edits.
+#[derive(Debug)]
+pub struct Replayed {
+    /// The image with every edit applied, and its restore base.
+    pub end: Stage,
+    /// The replay as it stood just before and just after its last pixel-level edit, each with
+    /// the number of edits applied by then. A later replay of edits that begin with the same
+    /// ones can continue from either (see [`resumable`]) instead of starting over.
+    pub checkpoints: Vec<(usize, Stage)>,
+}
+
+/// Whether a replay of `ops` can continue from the state after the first `done` of them and
+/// give exactly the pixels a replay from the start gives. A run of geometry and tone edits is
+/// applied in one pass (one resampling, one rounding of the tones), so a replay may only be
+/// taken up where such a run begins or ends: at a pixel-level edit, or at the very end.
+pub fn resumable(ops: &[Op], done: usize) -> bool {
+    done <= ops.len() && (done == ops.len() || ops[done].needs_pixels() || (done > 0 && ops[done - 1].needs_pixels()))
+}
+
+/// Applies `ops` in order to the state `from`, which is shown with `exif` (the stored image
+/// and its EXIF orientation, or a [`Stage`] of an earlier replay with
+/// [`Orientation::Normal`]).
 ///
-/// Pure geometry/tone stacks take the fast [`render`] path and keep 16-bit/float bit depth.
-/// Returns `(edited, restore_base)` where `restore_base` is the pre-erase snapshot aligned with
-/// the current image size (for [`BrushKind::Restore`] live painting).
-pub fn apply_ops_with_restore(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> Result<(ImageBuf, Option<ImageBuf>)> {
-    if !has_pixel_ops(ops) {
-        let g = Geometry::new((img.width(), img.height()), exif, ops);
-        return Ok((render(img, &g)?, None));
-    }
-    let mut cur = img.clone();
+/// Runs of geometry and tone edits take the fast [`render`] path and keep 16-bit and float
+/// samples; pixel-level edits (filters, free rotation, alpha trim, background removal, brush
+/// strokes) work on 8-bit pixels.
+pub fn replay(from: &Stage, exif: Orientation, ops: &[Op]) -> Result<Replayed> {
+    let mut cur = from.image.clone();
+    let mut restore_base = from.restore_base.clone();
     let mut pending_exif = exif;
-    let mut restore_base: Option<ImageBuf> = None;
+    let mut checkpoints: Vec<(usize, Stage)> = Vec::new();
     let mut i = 0;
 
     while i < ops.len() {
@@ -187,7 +212,8 @@ pub fn apply_ops_with_restore(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> 
             let g = Geometry::new((cur.width(), cur.height()), pending_exif, chunk);
             cur = render(&cur, &g)?;
             if let Some(base) = &restore_base {
-                let bg = Geometry::new((base.width(), base.height()), Orientation::Normal, chunk);
+                // what was erased comes back as the image looks now: moved and toned with it
+                let bg = Geometry::new((base.width(), base.height()), pending_exif, chunk);
                 restore_base = Some(render(base, &bg)?);
             }
             pending_exif = Orientation::Normal;
@@ -195,6 +221,9 @@ pub fn apply_ops_with_restore(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> 
         if i >= ops.len() {
             break;
         }
+        // only the last pixel-level edit's surroundings are kept: earlier ones are let go here
+        checkpoints.clear();
+        checkpoints.push((i, Stage { image: cur.clone(), restore_base: restore_base.clone() }));
         match &ops[i] {
             Op::RotateFree { degrees, auto_crop } => {
                 cur = filters::rotate_free(&cur, *degrees, *auto_crop)?;
@@ -203,11 +232,13 @@ pub fn apply_ops_with_restore(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> 
                 }
             }
             Op::TrimAlpha { threshold } => {
-                let trimmed = filters::trim_alpha(&cur, *threshold)?;
-                if (trimmed.width(), trimmed.height()) != (cur.width(), cur.height()) {
-                    restore_base = None;
+                if let Some(rect) = filters::trim_alpha_rect(&cur, *threshold)? {
+                    cur = crop(&filters::to_rgba8(&cur)?, rect)?;
+                    // the restore base is cut to the same rectangle, so it still lines up
+                    if let Some(base) = &restore_base {
+                        restore_base = Some(crop(base, rect)?);
+                    }
                 }
-                cur = trimmed;
             }
             Op::Sharpen { amount } => {
                 cur = filters::sharpen(&cur, *amount)?;
@@ -236,8 +267,27 @@ pub fn apply_ops_with_restore(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> 
             Op::Orient(_) | Op::Crop(_) | Op::Resize { .. } | Op::Adjust(_) => unreachable!(),
         }
         i += 1;
+        checkpoints.push((i, Stage { image: cur.clone(), restore_base: restore_base.clone() }));
     }
-    Ok((cur, restore_base))
+    if pending_exif != Orientation::Normal {
+        // no edits at all: the orientation is still to be baked in
+        cur = orient(&cur, pending_exif)?;
+        if let Some(base) = &restore_base {
+            restore_base = Some(orient(base, pending_exif)?);
+        }
+    }
+    Ok(Replayed { end: Stage { image: cur, restore_base }, checkpoints })
+}
+
+/// Applies an arbitrary sequence of [`Op`]s (geometry, tone, filters, free rotation, alpha trim,
+/// background removal, and brush strokes) to `img` in exact order.
+///
+/// Pure geometry/tone stacks take the fast [`render`] path and keep 16-bit/float bit depth.
+/// Returns `(edited, restore_base)` where `restore_base` is the pre-erase snapshot aligned with
+/// the current image size (for [`BrushKind::Restore`] live painting).
+pub fn apply_ops_with_restore(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> Result<(ImageBuf, Option<ImageBuf>)> {
+    let done = replay(&Stage { image: img.clone(), restore_base: None }, exif, ops)?;
+    Ok((done.end.image, done.end.restore_base))
 }
 
 /// Applies `ops` to `img` in order (both geometry/tone and pixel operations).
@@ -385,6 +435,128 @@ mod tests {
     fn mismatched_geometry_is_rejected() {
         let g = Geometry::new((10, 10), Orientation::Normal, &[]);
         assert!(render(&coords(4, 3), &g).is_err());
+    }
+
+    /// A picture with a plain border around a noisy middle: cutout, filters and resampling
+    /// all change it, each in its own way.
+    fn subject(w: u32, h: u32) -> ImageBuf {
+        let data = (0..h)
+            .flat_map(|y| {
+                (0..w).flat_map(move |x| {
+                    let inside = x > w / 5 && x < w - w / 4 && y > h / 6 && y < h - h / 5;
+                    let v = (x * 31 + y * 17).wrapping_mul(2_654_435_761);
+                    if inside { [(v >> 8) as u8 | 0x40, (v >> 16) as u8, (v >> 24) as u8, 255] } else { [250; 4] }
+                })
+            })
+            .collect();
+        ImageBuf::new(w, h, PixelFormat::Rgba8, data).unwrap()
+    }
+
+    fn same(a: &Stage, b: &Stage) -> bool {
+        let pixels = |i: &ImageBuf| (i.width(), i.height(), i.format(), i.data().to_vec());
+        pixels(&a.image) == pixels(&b.image)
+            && a.restore_base.as_ref().map(pixels) == b.restore_base.as_ref().map(pixels)
+    }
+
+    /// The preview continues from the state an earlier replay left; saving replays from the
+    /// file. Both must give the same pixels, wherever the preview took the replay up.
+    #[test]
+    fn a_replay_continued_from_a_checkpoint_is_the_replay_from_the_start() {
+        use std::sync::Arc;
+        let img = subject(48, 40);
+        let stroke = |kind, points: &[(f32, f32)]| {
+            Op::Brush(Arc::new(crate::BrushStroke { kind, radius: 5.0, hardness: 0.4, points: points.to_vec() }))
+        };
+        let ops = vec![
+            Op::flip_h(),
+            Op::Blur { radius: 1.5 },
+            Op::Adjust(Adjust { brightness: 0.1, contrast: 0.2, ..Default::default() }),
+            Op::Crop(Rect { x: 2, y: 1, width: 36, height: 44 }),
+            Op::RemoveBgBorder { tolerance: 12, feather: 1, decontaminate: true },
+            Op::Resize { width: 30, height: 37 },
+            Op::Adjust(Adjust { saturation: 0.3, ..Default::default() }),
+            stroke(BrushKind::Erase, &[(4.0, 4.0), (20.0, 30.0)]),
+            Op::TrimAlpha { threshold: 8 },
+            stroke(BrushKind::Restore, &[(2.0, 2.0), (9.0, 12.0)]),
+            Op::Sharpen { amount: 0.8 },
+            Op::rotate_cw(),
+            Op::RotateFree { degrees: 7.0, auto_crop: false },
+            Op::Adjust(Adjust { gamma: 1.3, ..Default::default() }),
+        ];
+        let exif = Orientation::Rotate90;
+        let from_start = |n: usize| replay(&Stage { image: img.clone(), restore_base: None }, exif, &ops[..n]).unwrap();
+        let mut continued = 0;
+        for n in 0..=ops.len() {
+            let full = from_start(n);
+            // every state this replay leaves behind, the end included
+            let states = full.checkpoints.iter().cloned().chain([(n, full.end)]);
+            for (done, stage) in states {
+                for target in done..=ops.len() {
+                    if !resumable(&ops[..target], done) {
+                        continue;
+                    }
+                    let resumed = replay(&stage, Orientation::Normal, &ops[done..target]).unwrap();
+                    assert!(same(&resumed.end, &from_start(target).end), "{target} edits, continued after {done}");
+                    continued += 1;
+                }
+            }
+        }
+        assert!(continued > 40, "only {continued} continuations were tried");
+        // inside a run of geometry and tone edits a replay is not taken up: the run is one pass
+        assert!(!resumable(&ops, 3), "between an adjustment and a crop");
+        assert!(!resumable(&ops, 6), "between a resize and an adjustment");
+        assert!(resumable(&ops, 2) && resumable(&ops, 4) && resumable(&ops, ops.len()));
+        assert!(!resumable(&ops, ops.len() + 1));
+    }
+
+    #[test]
+    fn checkpoints_surround_the_last_pixel_level_edit() {
+        let img = subject(24, 20);
+        let ops = [Op::flip_h(), Op::Blur { radius: 1.0 }, Op::rotate_cw(), Op::Sharpen { amount: 0.5 }, Op::flip_v()];
+        let start = Stage { image: img.clone(), restore_base: None };
+        let done = replay(&start, Orientation::Normal, &ops).unwrap();
+        assert_eq!(done.checkpoints.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![3, 4]);
+        // geometry and tone alone leave none, and keep the image's depth
+        let deep = ImageBuf::new(2, 1, PixelFormat::Rgba16, vec![0; 16]).unwrap();
+        let plain = replay(&Stage { image: deep, restore_base: None }, Orientation::Rotate90, &[Op::flip_h()]).unwrap();
+        assert!(plain.checkpoints.is_empty());
+        assert_eq!((plain.end.image.width(), plain.end.image.format()), (1, PixelFormat::Rgba16));
+        // no edits at all: the orientation alone
+        let none = replay(&start, Orientation::Rotate90, &[]).unwrap();
+        assert_eq!((none.end.image.width(), none.end.image.height()), (20, 24));
+    }
+
+    /// Trimming the transparent margin cuts the image from before the erasing to the same
+    /// rectangle, so the restore brush still paints back the pixels that were there.
+    #[test]
+    fn the_restore_brush_still_lines_up_after_a_trim() {
+        use std::sync::Arc;
+        let img = subject(40, 32);
+        let ops = [
+            Op::RemoveBgBorder { tolerance: 12, feather: 0, decontaminate: false },
+            Op::TrimAlpha { threshold: 8 },
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Erase,
+                radius: 6.0,
+                hardness: 1.0,
+                points: vec![(10.0, 10.0)],
+            })),
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Restore,
+                radius: 9.0,
+                hardness: 1.0,
+                points: vec![(10.0, 10.0)],
+            })),
+        ];
+        let (trimmed, base) = apply_ops_with_restore(&img, Orientation::Normal, &ops[..2]).unwrap();
+        let base = base.expect("the trim keeps the restore base");
+        assert!(trimmed.width() < 40 && (base.width(), base.height()) == (trimmed.width(), trimmed.height()));
+        let erased = apply_ops(&img, Orientation::Normal, &ops[..3]).unwrap();
+        assert_eq!(px(&erased, 10, 10)[3], 0);
+        // erased and restored in full: the trimmed image again, pixel for pixel
+        let restored = apply_ops(&img, Orientation::Normal, &ops).unwrap();
+        assert_eq!(px(&restored, 10, 10), px(&trimmed, 10, 10));
+        assert_eq!(px(&restored, 10, 10)[3], 255);
     }
 
     #[test]

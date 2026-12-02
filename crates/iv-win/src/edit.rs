@@ -331,6 +331,22 @@ pub fn in_place_format(encoders: &Encoders, format: FormatId) -> Option<FormatId
     encoders.for_format(format).map(|_| format)
 }
 
+/// The formats Save offers for an image whose edits left transparent pixels: the ones in common
+/// use that store soft-edged transparency, PNG (lossless, read everywhere) first. The rest
+/// (TIFF, BMP, QOI; GIF, whose transparency is all or nothing) are in Save As.
+pub fn transparent_formats(encoders: &Encoders) -> Vec<FormatId> {
+    [FormatId::Png, FormatId::Webp, FormatId::Avif, FormatId::Jxl]
+        .into_iter()
+        .filter(|format| encoders.for_format(*format).is_some_and(|e| e.info().supports_alpha))
+        .collect()
+}
+
+/// Where Save writes an image in another format than its file's: beside the file, under that
+/// format's own extension.
+pub fn beside(path: &Path, format: FormatId) -> PathBuf {
+    path.with_extension(format.canonical_extension())
+}
+
 /// Whether Save may write the edits over the file itself, and if not, why it asks for a new
 /// name instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,6 +366,13 @@ pub enum InPlace {
     /// Floating-point samples (a float JPEG XL or TIFF, HDR): no encoder writes them, so saving
     /// would round the file to 8 bits per channel and clip what lies outside 0–1.
     TooDeep,
+    /// The edits left transparent pixels (a cutout, the eraser, a free rotation's corners) and
+    /// the file's format cannot store them: saving would fill them with the background colour
+    /// and the cutout would be gone for good.
+    LosesTransparency,
+    /// Pixel-level edits (filters, cutout, brushes, free rotation) work in 8 bits per channel:
+    /// saving would round a 16-bit original down to them.
+    LosesDepth,
 }
 
 impl InPlace {
@@ -362,6 +385,8 @@ impl InPlace {
             InPlace::NotLoaded => Some(t.save_not_loaded),
             InPlace::NotWritable => Some(t.format_not_writable),
             InPlace::TooDeep => Some(t.deep_save_as),
+            InPlace::LosesTransparency => Some(t.transparency_save_as),
+            InPlace::LosesDepth => Some(t.edit_depth_save_as),
         }
     }
 
@@ -370,6 +395,28 @@ impl InPlace {
     pub fn keeping_depth(self, bits_per_channel: u8) -> InPlace {
         match self {
             InPlace::Write(_) if bits_per_channel > 16 => InPlace::TooDeep,
+            other => other,
+        }
+    }
+
+    /// `self`, unless it would write an image whose edits left it `transparent` in a format
+    /// that has no alpha channel (JPEG).
+    pub fn keeping_transparency(self, encoders: &Encoders, transparent: bool) -> InPlace {
+        match self {
+            InPlace::Write(format)
+                if transparent && encoders.for_format(format).is_some_and(|e| !e.info().supports_alpha) =>
+            {
+                InPlace::LosesTransparency
+            }
+            other => other,
+        }
+    }
+
+    /// `self`, unless `ops` hold a pixel-level edit, which leaves 8 bits per channel, and the
+    /// image has more than that.
+    pub fn keeping_edited_depth(self, bits_per_channel: u8, ops: &[Op]) -> InPlace {
+        match self {
+            InPlace::Write(_) if bits_per_channel > 8 && iv_ops::has_pixel_ops(ops) => InPlace::LosesDepth,
             other => other,
         }
     }
@@ -628,9 +675,15 @@ mod tests {
         assert_eq!(in_place(&enc, &page, FormatId::Png, Frames::One), InPlace::ArchivePage);
         assert_eq!(in_place(&enc, &page, FormatId::Gif, Frames::Many), InPlace::ArchivePage);
         // every refusal says why, in both languages
-        for kind in
-            [InPlace::ArchivePage, InPlace::Animated, InPlace::NotWritable, InPlace::NotLoaded, InPlace::TooDeep]
-        {
+        for kind in [
+            InPlace::ArchivePage,
+            InPlace::Animated,
+            InPlace::NotWritable,
+            InPlace::NotLoaded,
+            InPlace::TooDeep,
+            InPlace::LosesTransparency,
+            InPlace::LosesDepth,
+        ] {
             assert!(kind.reason(&KO).is_some_and(|s| !s.is_empty()) && kind.reason(&EN).is_some());
         }
         assert_eq!(InPlace::Write(FormatId::Png).reason(&EN), None);
@@ -739,6 +792,49 @@ mod tests {
             assert_eq!(InPlace::Write(FormatId::Jxl).keeping_depth(bits), InPlace::Write(FormatId::Jxl));
         }
         assert_eq!(InPlace::Animated.keeping_depth(32), InPlace::Animated, "the first reason stays");
+    }
+
+    #[test]
+    fn a_cutout_is_offered_the_formats_that_keep_it_beside_the_file() {
+        let encoders = Encoders::default();
+        let formats = transparent_formats(&encoders);
+        assert_eq!(formats, [FormatId::Png, FormatId::Webp, FormatId::Avif, FormatId::Jxl]);
+        for (i, format) in formats.iter().enumerate() {
+            assert!(encoders.for_format(*format).is_some_and(|e| e.info().supports_alpha), "{format:?}");
+            assert!(!formats[..i].contains(format), "{format:?} offered twice");
+            // each is a real save: beside the file, under the format's extension
+            let dest = beside(Path::new(r"C:\photos\cat.final.jpg"), *format);
+            assert_eq!(dest.parent(), Some(Path::new(r"C:\photos")));
+            assert_eq!(dest.file_stem().unwrap(), "cat.final");
+            assert_eq!(FormatId::from_extension(dest.extension().unwrap().to_str().unwrap()), Some(*format));
+            let req = save_request_as(&encoders, Path::new(r"C:\photos\cat.final.jpg"), &[], dest, *format, 90);
+            assert!(req.is_ok(), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_cutout_is_never_saved_over_a_file_that_cannot_hold_transparency() {
+        let enc = Encoders::default();
+        // the edits left transparent pixels: only a format with an alpha channel is written over
+        assert_eq!(InPlace::Write(FormatId::Jpeg).keeping_transparency(&enc, true), InPlace::LosesTransparency);
+        for f in [FormatId::Png, FormatId::Webp, FormatId::Avif, FormatId::Jxl, FormatId::Tiff] {
+            assert_eq!(InPlace::Write(f).keeping_transparency(&enc, true), InPlace::Write(f), "{f:?}");
+        }
+        // an opaque result is written as before, and an earlier refusal stays
+        assert_eq!(InPlace::Write(FormatId::Jpeg).keeping_transparency(&enc, false), InPlace::Write(FormatId::Jpeg));
+        assert_eq!(InPlace::Animated.keeping_transparency(&enc, true), InPlace::Animated);
+    }
+
+    #[test]
+    fn pixel_edits_are_never_saved_over_a_16_bit_original() {
+        let write = InPlace::Write(FormatId::Png);
+        let blur = [Op::rotate_cw(), Op::Blur { radius: 2.0 }];
+        // geometry and tone keep the depth: saved in place
+        assert_eq!(write.keeping_edited_depth(16, &[Op::rotate_cw(), Op::Adjust(Default::default())]), write);
+        // a pixel-level edit leaves 8 bits
+        assert_eq!(write.keeping_edited_depth(16, &blur), InPlace::LosesDepth);
+        assert_eq!(write.keeping_edited_depth(8, &blur), write, "nothing to lose");
+        assert_eq!(InPlace::ArchivePage.keeping_edited_depth(16, &blur), InPlace::ArchivePage);
     }
 
     #[test]

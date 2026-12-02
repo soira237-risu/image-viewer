@@ -206,6 +206,12 @@ struct Level {
     gain: Option<HdrGain>,
 }
 
+/// A number no other picture has (see [`Picture::id`]).
+fn next_picture_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Picture {
     pub fn new(img: &ImageBuf, has_alpha: bool) -> Self {
         Self::with_gain(img, has_alpha, None)
@@ -214,14 +220,18 @@ impl Picture {
     /// A picture whose highlights an HDR screen can show: `img` is the image mapped for an SDR
     /// screen and `gain` how much each pixel was darkened (ignored unless it matches in size).
     pub fn with_gain(img: &ImageBuf, has_alpha: bool, gain: Option<&HdrGain>) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let image = match img.format() {
             PixelFormat::Rgba8 => img.clone(),
             _ => ImageBuf::new(img.width(), img.height(), PixelFormat::Rgba8, img.to_rgba8().into_owned())
                 .expect("RGBA8 conversion keeps the dimensions"),
         };
         let gain = gain.filter(|g| (g.width(), g.height()) == (img.width(), img.height())).cloned();
-        Self { image, has_alpha, gain, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), level: Default::default() }
+        Self { image, has_alpha, gain, id: next_picture_id(), level: Default::default() }
+    }
+
+    /// Whether the picture is drawn as one that may have transparent pixels.
+    pub fn has_alpha(&self) -> bool {
+        self.has_alpha
     }
 
     /// Whether an HDR screen shows this picture brighter than its 8-bit pixels.
@@ -231,6 +241,21 @@ impl Picture {
 
     pub fn size(&self) -> (u32, u32) {
         (self.image.width(), self.image.height())
+    }
+
+    /// The picture's pixels (`Rgba8`), shared with it.
+    pub fn image(&self) -> &ImageBuf {
+        &self.image
+    }
+
+    /// Lets `paint` change the picture's pixels in place: what a brush does between redraws
+    /// without copying the image (it is copied first only while something else shares its
+    /// pixels). Afterwards it counts as a new picture: nothing resampled from the old pixels is
+    /// drawn again.
+    pub fn repaint(&mut self, paint: impl FnOnce(&mut [u8])) {
+        paint(self.image.data_mut());
+        self.id = next_picture_id();
+        self.level = Default::default();
     }
 
     /// The picture at 1/2^k of its size (k = 0: the picture itself). Built from the level kept
@@ -630,6 +655,36 @@ pub fn draw_crop_overlay(frame: &mut Frame, rect: ScreenRect, dpi: u32, size_lab
         let bx = x0.clamp(gap, (frame.width as i64 - plate_w - gap).max(gap));
         let by = if y0 - plate_h - gap >= gap { y0 - plate_h - gap } else { y0 + gap };
         draw_label_at(frame, label, bx, by, pad);
+    }
+}
+
+/// Draws level lines over `rect` (the image being straightened): horizontals and verticals to
+/// hold a horizon or a wall against, in square cells counted from the centre, the two through
+/// the centre stronger. Each is a light line with a dark one beside it, so it shows on any image.
+pub fn draw_level_grid(frame: &mut Frame, rect: ScreenRect, dpi: u32) {
+    let thin = ((i64::from(dpi.max(96)) + 48) / 96).max(1);
+    let (x0, y0) = (rect.x.round() as i64, rect.y.round() as i64);
+    let (x1, y1) = ((rect.x + rect.width).round() as i64, (rect.y + rect.height).round() as i64);
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w < 16 * thin || h < 16 * thin {
+        return;
+    }
+    // eight cells along the longer side
+    let step = (w.max(h) as f64 / 8.0).max(8.0 * thin as f64);
+    let (cx, cy) = ((x0 + x1) as f64 / 2.0, (y0 + y1) as f64 / 2.0);
+    let reach = (w.max(h) as f64 / 2.0 / step).floor() as i64;
+    for k in -reach..=reach {
+        let (light, dark) = if k == 0 { (170, 110) } else { (90, 60) };
+        let x = (cx + k as f64 * step).round() as i64;
+        if x > x0 && x + 2 * thin < x1 {
+            fill_blend_rect(frame, x, y0, x + thin, y1, [255, 255, 255], light);
+            fill_blend_rect(frame, x + thin, y0, x + 2 * thin, y1, [0, 0, 0], dark);
+        }
+        let y = (cy + k as f64 * step).round() as i64;
+        if y > y0 && y + 2 * thin < y1 {
+            fill_blend_rect(frame, x0, y, x1, y + thin, [255, 255, 255], light);
+            fill_blend_rect(frame, x0, y + thin, x1, y + 2 * thin, [0, 0, 0], dark);
+        }
     }
 }
 
@@ -1070,6 +1125,30 @@ mod tests {
         let mut tiny = Frame::new(5, 3);
         draw_label(&mut tiny, &label, 4, (2, 1));
         draw_label(&mut tiny, &Label { width: 0, height: 0, coverage: vec![] }, 0, (0, 0));
+    }
+
+    #[test]
+    fn level_lines_cross_the_image_and_stay_inside_it() {
+        let mut f = Frame::new(80, 64);
+        render(&mut f, &[], None, &Style { background: [128, 128, 128], ..Style::default() });
+        // the image: x 8..72, y 8..56, so cells of 8 px around (40, 32)
+        let rect = ScreenRect { x: 8.0, y: 8.0, width: 64.0, height: 48.0 };
+        draw_level_grid(&mut f, rect, 96);
+        let lum = |f: &Frame, x, y| f.rgb(x, y)[0];
+        // each line is a light pixel with a dark one beside it
+        assert!(lum(&f, 40, 12) > 128 && lum(&f, 41, 12) < 128, "the centre vertical");
+        assert!(lum(&f, 20, 32) > 128 && lum(&f, 20, 33) < 128, "the centre horizontal");
+        assert!(lum(&f, 16, 12) > 128 && lum(&f, 17, 12) < 128, "another vertical");
+        assert!(lum(&f, 40, 12) > lum(&f, 16, 12), "the centre lines are the stronger");
+        // between the lines and around the image nothing is drawn
+        for (x, y) in [(12, 12), (44, 28), (4, 4), (40, 4), (40, 60), (76, 32), (8, 12), (72, 12)] {
+            assert_eq!(f.rgb(x, y), [128; 3], "({x}, {y})");
+        }
+        // an image mostly off the frame, or too small for lines, draws what fits and does not panic
+        draw_level_grid(&mut f, ScreenRect { x: -500.0, y: -300.0, width: 4000.0, height: 3000.0 }, 144);
+        let before = f.pixels().to_vec();
+        draw_level_grid(&mut f, ScreenRect { x: 10.0, y: 10.0, width: 6.0, height: 40.0 }, 96);
+        assert_eq!(f.pixels(), before);
     }
 
     #[test]
