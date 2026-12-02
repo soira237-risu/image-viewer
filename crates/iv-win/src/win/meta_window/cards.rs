@@ -370,7 +370,7 @@ fn paint(hwnd: HWND) {
             let s = |v: i32| scale(v, dpi);
             let (win_col, card_col, hot_col, border_col, accent_col, text_col, dim_col) = if st.themed {
                 let p = theme::palette();
-                (p.window, p.surface, p.surface_hot, p.border, p.accent, p.text, p.text_dim)
+                (p.window, p.button, p.button_hot, p.border, p.accent, p.text, p.text_dim)
             } else {
                 let text = GetSysColor(COLOR_WINDOWTEXT);
                 (

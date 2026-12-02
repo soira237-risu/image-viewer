@@ -1,5 +1,5 @@
 //! The look of the viewer's own windows (settings, edit panel, help, batch conversion), matching
-//! the viewer: a WinUI 3 Fluent palette in dark or light ([`ThemeMode`]), title bars to match,
+//! the viewer: the palette of its design system in dark or light ([`ThemeMode`]), title bars to match,
 //! and buttons, check boxes, sliders and tab titles drawn by the program (the standard ones do
 //! not follow a dark palette). Plain GDI and documented messages: `WM_CTLCOLOR*` for labels and
 //! fields, `NM_CUSTOMDRAW` for buttons, check boxes and sliders (common controls 6, which the
@@ -59,60 +59,107 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
-/// The colours of one look, as `0x00BBGGRR` like `COLORREF`.
+/// `from` moved `permille` thousandths of the way to `to`, channel by channel (both `0x00BBGGRR`),
+/// rounded to the nearest step.
+const fn mix(from: u32, to: u32, permille: i32) -> u32 {
+    let mut out = 0;
+    let mut shift = 0;
+    while shift < 24 {
+        let a = (from >> shift & 0xff) as i32;
+        let b = (to >> shift & 0xff) as i32;
+        let d = (b - a) * permille;
+        let v = a + (d + if d < 0 { -500 } else { 500 }) / 1000;
+        out |= (v as u32) << shift;
+        shift += 8;
+    }
+    out
+}
+
+/// The colours of one look, as `0x00BBGGRR` like `COLORREF`: the tokens of the viewer's design
+/// system (named in backticks below). A look is set by three seeds, its `neutral`, its `ink` and
+/// its accent: every grey is a step from the neutral towards the ink, so the ladder keeps its
+/// order in both looks, and what is drawn in the accent is the accent or a mix of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
-    /// The window's background (and its title bar).
+    /// `surface`: the window's background (and its title bar).
     pub window: u32,
-    /// Buttons, fields, lists and the chosen tab.
-    pub surface: u32,
-    pub surface_hot: u32,
-    pub surface_pressed: u32,
-    /// Outlines of buttons and boxes, the line under the tab strip, the window's frame.
+    /// `paper`, the neutral itself: edit fields, lists, an empty check box. A step below the
+    /// window, so a place to type or pick reads as sunk into it.
+    pub field: u32,
+    /// `surface-2`: a push button at rest, the cards of the image info window. A step above the
+    /// window.
+    pub button: u32,
+    /// A button, check box or menu bar title under the pointer.
+    pub button_hot: u32,
+    /// A button held down, an open menu bar title.
+    pub button_pressed: u32,
+    /// `line`: outlines of buttons and boxes, the line under the tab strip. Firmer than a
+    /// hairline on a web page: GDI draws it one pixel wide and not anti-aliased.
     pub border: u32,
+    /// `ink`.
     pub text: u32,
-    /// Text of controls that are turned off, and of the tabs not chosen.
+    /// `faint`: text of controls that are turned off, and of the tabs not chosen.
     pub text_dim: u32,
-    /// The chosen tab's underline, a ticked box, slider fills, the frame of the focused control.
+    /// `accent`: a ticked box, slider fills and the ring of a slider thumb, the frame of the
+    /// focused control.
     pub accent: u32,
-    /// The hovered or dragged slider thumb: lighter than the accent in the dark look, deeper in
-    /// the light one, so it stands out from the window either way.
+    /// `accent-hover`: the ring of the hovered or dragged slider thumb. A tenth of the way to
+    /// white in the dark look and to black in the light one, so it stands out from the window
+    /// either way.
     pub accent_light: u32,
+    /// `accent-soft`: the chosen tab. The accent at a low strength over the window, mixed here
+    /// because GDI has no alpha.
+    pub accent_soft: u32,
     /// Unfilled slider rail.
     pub track: u32,
-    /// What is drawn on the accent: the tick of a ticked box, the ring of a slider thumb.
+    /// `on-accent`: what is drawn on the accent, the tick of a ticked box.
     pub on_accent: u32,
 }
 
-/// WinUI 3 dark. The window is a little lighter than the viewer's default background
-/// (26, 26, 28), so the two stay apart when a window sits on top of it.
+const DARK_NEUTRAL: u32 = rgb(17, 17, 19);
+const DARK_INK: u32 = rgb(232, 232, 234);
+/// A warm orange: the one colour of the dark look.
+const DARK_ACCENT: u32 = rgb(235, 149, 80);
+
+/// The dark look: near-black neutrals and an orange accent. The window is one step lighter than
+/// the neutral (and than the viewer's default background, 26, 26, 28), so the two stay apart when
+/// a window sits on top of the viewer.
 pub const DARK: Palette = Palette {
-    window: rgb(32, 32, 35),
-    surface: rgb(48, 48, 52),
-    surface_hot: rgb(60, 60, 66),
-    surface_pressed: rgb(72, 72, 79),
-    border: rgb(82, 82, 89),
-    text: rgb(232, 232, 232),
-    text_dim: rgb(138, 138, 144),
-    accent: rgb(42, 120, 214),
-    accent_light: rgb(96, 165, 250),
-    track: rgb(70, 70, 78),
-    on_accent: rgb(232, 232, 232),
+    window: mix(DARK_NEUTRAL, DARK_INK, 45),
+    field: DARK_NEUTRAL,
+    button: mix(DARK_NEUTRAL, DARK_INK, 95),
+    button_hot: mix(DARK_NEUTRAL, DARK_INK, 140),
+    button_pressed: mix(DARK_NEUTRAL, DARK_INK, 185),
+    border: mix(DARK_NEUTRAL, DARK_INK, 180),
+    text: DARK_INK,
+    text_dim: rgb(139, 139, 141),
+    accent: DARK_ACCENT,
+    accent_light: mix(DARK_ACCENT, rgb(255, 255, 255), 100),
+    accent_soft: mix(mix(DARK_NEUTRAL, DARK_INK, 45), DARK_ACCENT, 180),
+    track: mix(DARK_NEUTRAL, DARK_INK, 200),
+    on_accent: rgb(0, 0, 0),
 };
 
-/// WinUI 3 light: the Mica light base for windows, near-white controls with a hairline frame,
-/// near-black text and the deep Fluent blue.
+const LIGHT_NEUTRAL: u32 = rgb(248, 248, 249);
+const LIGHT_INK: u32 = rgb(25, 25, 27);
+/// The blue of the application icon's sky, deep enough to carry white text.
+const LIGHT_ACCENT: u32 = rgb(34, 89, 201);
+
+/// The light look: near-white neutrals, near-black text and a sky-blue accent. The steps run the
+/// same way as in the dark look, towards the ink: the window is a little darker than the fields.
 pub const LIGHT: Palette = Palette {
-    window: rgb(243, 243, 243),
-    surface: rgb(251, 251, 251),
-    surface_hot: rgb(238, 238, 240),
-    surface_pressed: rgb(226, 226, 230),
-    border: rgb(190, 190, 196),
-    text: rgb(27, 27, 27),
-    text_dim: rgb(108, 108, 114),
-    accent: rgb(0, 95, 184),
-    accent_light: rgb(0, 74, 152),
-    track: rgb(160, 160, 166),
+    window: mix(LIGHT_NEUTRAL, LIGHT_INK, 35),
+    field: LIGHT_NEUTRAL,
+    button: mix(LIGHT_NEUTRAL, LIGHT_INK, 80),
+    button_hot: mix(LIGHT_NEUTRAL, LIGHT_INK, 125),
+    button_pressed: mix(LIGHT_NEUTRAL, LIGHT_INK, 170),
+    border: mix(LIGHT_NEUTRAL, LIGHT_INK, 200),
+    text: LIGHT_INK,
+    text_dim: rgb(115, 115, 117),
+    accent: LIGHT_ACCENT,
+    accent_light: mix(LIGHT_ACCENT, rgb(0, 0, 0), 100),
+    accent_soft: mix(mix(LIGHT_NEUTRAL, LIGHT_INK, 35), LIGHT_ACCENT, 130),
+    track: mix(LIGHT_NEUTRAL, LIGHT_INK, 250),
     on_accent: rgb(255, 255, 255),
 };
 
@@ -123,8 +170,8 @@ thread_local! {
     static DARK_ACTIVE: Cell<bool> = const { Cell::new(true) };
     static WINDOW_BRUSH_DARK: Cell<isize> = const { Cell::new(0) };
     static WINDOW_BRUSH_LIGHT: Cell<isize> = const { Cell::new(0) };
-    static SURFACE_BRUSH_DARK: Cell<isize> = const { Cell::new(0) };
-    static SURFACE_BRUSH_LIGHT: Cell<isize> = const { Cell::new(0) };
+    static FIELD_BRUSH_DARK: Cell<isize> = const { Cell::new(0) };
+    static FIELD_BRUSH_LIGHT: Cell<isize> = const { Cell::new(0) };
     /// Cached menu-bar font and the DPI it was created for (`WM_UAHDRAWMENUITEM`).
     static MENU_FONT: Cell<(u32, isize)> = const { Cell::new((0, 0)) };
 }
@@ -203,8 +250,8 @@ pub fn window_brush() -> HBRUSH {
 }
 
 /// The fields' background brush in the palette in use.
-pub fn surface_brush() -> HBRUSH {
-    if is_dark() { brush(&SURFACE_BRUSH_DARK, DARK.surface) } else { brush(&SURFACE_BRUSH_LIGHT, LIGHT.surface) }
+pub fn field_brush() -> HBRUSH {
+    if is_dark() { brush(&FIELD_BRUSH_DARK, DARK.field) } else { brush(&FIELD_BRUSH_LIGHT, LIGHT.field) }
 }
 
 /// `HIGHCONTRASTW` (declared here: the `Win32_UI_Accessibility` feature would bring in far more).
@@ -413,9 +460,9 @@ fn menu_bar_item_colours(state: u32, p: Palette) -> (u32, u32) {
     let hot = state & ODS_HOTLIGHT.0 != 0;
     let dimmed = state & (ODS_INACTIVE.0 | ODS_GRAYED.0 | ODS_DISABLED.0) != 0;
     let back = if selected {
-        p.surface_pressed
+        p.button_pressed
     } else if hot {
-        p.surface_hot
+        p.button_hot
     } else {
         p.window
     };
@@ -561,8 +608,8 @@ pub fn theme_list_view(list: HWND) {
     let dark = is_dark();
     unsafe {
         let _ = SetWindowTheme(list, if dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, PCWSTR::null());
-        SendMessageW(list, LVM_SETBKCOLOR, None, Some(LPARAM(p.surface as isize)));
-        SendMessageW(list, LVM_SETTEXTBKCOLOR, None, Some(LPARAM(p.surface as isize)));
+        SendMessageW(list, LVM_SETBKCOLOR, None, Some(LPARAM(p.field as isize)));
+        SendMessageW(list, LVM_SETTEXTBKCOLOR, None, Some(LPARAM(p.field as isize)));
         SendMessageW(list, LVM_SETTEXTCOLOR, None, Some(LPARAM(p.text as isize)));
         let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut _);
         if !header.is_invalid() {
@@ -574,12 +621,12 @@ pub fn theme_list_view(list: HWND) {
     }
 }
 
-/// Gives a classic (unthemed) progress bar the palette's accent on its surface colour.
+/// Gives a classic (unthemed) progress bar the palette's accent on its field colour.
 pub fn theme_progress(bar: HWND) {
     let p = palette();
     unsafe {
         SendMessageW(bar, PBM_SETBARCOLOR, None, Some(LPARAM(p.accent as isize)));
-        SendMessageW(bar, PBM_SETBKCOLOR, None, Some(LPARAM(p.surface as isize)));
+        SendMessageW(bar, PBM_SETBKCOLOR, None, Some(LPARAM(p.field as isize)));
     }
 }
 
@@ -673,7 +720,7 @@ pub fn ctl_color(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let text = if enabled { p.text } else { p.text_dim };
     let (back, brush) = match msg {
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => (p.window, window_brush()),
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => (p.surface, surface_brush()),
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => (p.field, field_brush()),
         _ => return None,
     };
     unsafe {
@@ -755,9 +802,9 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
         k if k == BS_PUSHBUTTON || k == BS_DEFPUSHBUTTON => {
             let fill = match () {
                 _ if disabled => p.window,
-                _ if pressed => p.surface_pressed,
-                _ if hot => p.surface_hot,
-                _ => p.surface,
+                _ if pressed => p.button_pressed,
+                _ if hot => p.button_hot,
+                _ => p.button,
             };
             let line = if focused { p.accent } else { p.border };
             let inner = RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 };
@@ -774,9 +821,9 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
             let (fill, line) = match () {
                 _ if disabled => (None, p.text_dim),
                 _ if checked => (Some(p.accent), p.accent),
-                _ if hot || pressed => (Some(p.surface_hot), p.text_dim),
+                _ if hot || pressed => (Some(p.button_hot), p.text_dim),
                 // the light look needs a firmer outline for an empty box to read as one
-                _ => (Some(p.surface), if is_dark() { p.border } else { p.text_dim }),
+                _ => (Some(p.field), if is_dark() { p.border } else { p.text_dim }),
             };
             rounded(hdc, &bx, fill, line, px(4), 1);
             if checked {
@@ -811,9 +858,9 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
     Some(LRESULT(CDRF_SKIPDEFAULT as isize))
 }
 
-/// Draws a trackbar (slider) in the WinUI-inspired look of the palette in use: a thin rounded rail with an accent
-/// fill (from zero on signed ranges like -100..100, or from the left end on positive ranges) and
-/// a circular thumb.
+/// Draws a trackbar (slider) in the palette in use: a thin rounded rail with an accent fill (from
+/// zero on signed ranges like -100..100, or from the left end on positive ranges) and a circular
+/// thumb, the field colour ringed in the accent.
 ///
 /// # Safety
 /// `lp` is the `NMCUSTOMDRAW` of an `NM_CUSTOMDRAW` notification from a trackbar.
@@ -866,12 +913,14 @@ pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
                     let radius = px(7).max(5);
                     let state = cd.uItemState;
                     let active = state.contains(CDIS_HOT) || state.contains(CDIS_SELECTED);
-                    let fill = match () {
-                        _ if !enabled => p.surface,
+                    // a disc of the field colour ringed in the accent: the ring changes under
+                    // the pointer
+                    let fill = if enabled { p.field } else { p.window };
+                    let ring = match () {
+                        _ if !enabled => p.text_dim,
                         _ if active => p.accent_light,
                         _ => p.accent,
                     };
-                    let ring = if enabled { p.on_accent } else { p.text_dim };
                     unsafe {
                         let pen = CreatePen(PS_SOLID, px(2).max(1), COLORREF(ring));
                         let brush = CreateSolidBrush(COLORREF(fill));
@@ -893,7 +942,8 @@ pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
 }
 
 /// Paints a tab control's strip in the palette in use from then on: every title on the window's
-/// background, the chosen one on the field colour with an accent line under it.
+/// background, the chosen one on a rounded patch of the soft accent, with an accent line under it
+/// while the strip has the keyboard focus.
 pub fn tab_strip(tabs: HWND) {
     unsafe {
         let _ = SetWindowSubclass(tabs, Some(tabs_proc), 1, 0);
@@ -953,9 +1003,11 @@ fn paint_tabs(tabs: HWND, hdc: HDC) {
         // every title takes the full height of the strip, down to the line
         let mut cell = RECT { top: client.top, bottom: client.bottom - 1, ..r };
         if chosen {
-            solid(&cell, p.surface);
-            let under = px(if focused { 3 } else { 2 });
-            solid(&RECT { top: cell.bottom - under, ..cell }, p.accent);
+            let patch = RECT { top: cell.top + px(2), bottom: cell.bottom - px(3), ..cell };
+            rounded(hdc, &patch, Some(p.accent_soft), p.accent_soft, px(6), 1);
+            if focused {
+                solid(&RECT { top: cell.bottom - px(2), ..cell }, p.accent);
+            }
         }
         let colour = if chosen { p.text } else { p.text_dim };
         draw_text(hdc, tabs, &mut buf[..len], &mut cell, colour, true);
@@ -982,20 +1034,24 @@ mod tests {
     #[test]
     fn colours_keep_readable_contrast() {
         for (name, p) in [("dark", DARK), ("light", LIGHT)] {
-            for back in [p.window, p.surface, p.surface_hot, p.surface_pressed] {
+            for back in [p.window, p.field, p.button, p.button_hot, p.button_pressed, p.accent_soft] {
                 let c = contrast(p.text, back);
                 assert!(c >= 4.5, "{name}: text on {back:06x}: {c:.2}");
             }
-            for back in [p.window, p.surface] {
+            // the labels of the info window's cards stay dim under the pointer
+            for back in [p.window, p.field, p.button, p.button_hot] {
                 let c = contrast(p.text_dim, back);
                 assert!(c >= 3.0, "{name}: dim text on {back:06x}: {c:.2}");
             }
             assert!(contrast(p.on_accent, p.accent) >= 3.0, "{name}: the tick on a ticked box");
             assert!(contrast(p.accent, p.window) >= 3.0, "{name}: the accent line on the window");
+            assert!(contrast(p.accent, p.field) >= 3.0, "{name}: the ring of a slider thumb on its disc");
             assert!(contrast(p.accent_light, p.window) >= 4.5, "{name}: the hovered slider thumb");
             assert!(contrast(p.track, p.window) >= 1.3, "{name}: the slider rail stands out from the window");
             assert!(contrast(p.border, p.window) >= 1.3, "{name}: button outlines show");
-            assert!(contrast(p.surface, p.window) >= 1.02, "{name}: fields stand apart from the window");
+            assert!(contrast(p.field, p.window) >= 1.02, "{name}: fields stand apart from the window");
+            assert!(contrast(p.button, p.window) >= 1.02, "{name}: buttons stand apart from the window");
+            assert!(contrast(p.accent_soft, p.window) >= 1.1, "{name}: the chosen tab stands apart from the strip");
         }
         // the dark window stays apart from the viewer's default background behind it
         let viewer = rgb(26, 26, 28);
@@ -1003,6 +1059,42 @@ mod tests {
         // the two looks really are dark and light
         assert!(lum(DARK.window) < 0.05 && lum(LIGHT.window) > 0.8);
         assert!(lum(DARK.track) > lum(DARK.window) && lum(LIGHT.track) < lum(LIGHT.window));
+    }
+
+    /// The palettes are the design system's tokens: the seeds as written there, and every other
+    /// colour a step from them, in the same order in both looks.
+    #[test]
+    fn the_palettes_are_the_design_tokens() {
+        assert_eq!(mix(rgb(0, 0, 0), rgb(255, 255, 255), 0), rgb(0, 0, 0));
+        assert_eq!(mix(rgb(0, 0, 0), rgb(255, 255, 255), 1000), rgb(255, 255, 255));
+        assert_eq!(mix(rgb(0, 0, 0), rgb(255, 255, 255), 500), rgb(128, 128, 128));
+        assert_eq!(mix(rgb(255, 255, 255), rgb(0, 0, 0), 500), rgb(127, 127, 127));
+        // each channel on its own
+        assert_eq!(mix(rgb(10, 200, 30), rgb(110, 100, 30), 250), rgb(35, 175, 30));
+
+        // dark: #111113 paper, #1b1b1d surface, #252527 surface-2, #e8e8ea ink, #eb9550 accent
+        assert_eq!((DARK.field, DARK.window, DARK.button), (rgb(17, 17, 19), rgb(27, 27, 29), rgb(37, 37, 39)));
+        assert_eq!((DARK.text, DARK.text_dim), (rgb(232, 232, 234), rgb(139, 139, 141)));
+        assert_eq!((DARK.accent, DARK.accent_light), (rgb(235, 149, 80), rgb(237, 160, 98)));
+        assert_eq!((DARK.accent_soft, DARK.on_accent), (rgb(64, 49, 38), rgb(0, 0, 0)));
+        assert_eq!((DARK.button_hot, DARK.button_pressed), (rgb(47, 47, 49), rgb(57, 57, 59)));
+        assert_eq!((DARK.border, DARK.track), (rgb(56, 56, 58), rgb(60, 60, 62)));
+        // light: #f8f8f9 paper, #f0f0f1 surface, #e6e6e7 surface-2, #19191b ink, #2259c9 accent
+        assert_eq!(
+            (LIGHT.field, LIGHT.window, LIGHT.button),
+            (rgb(248, 248, 249), rgb(240, 240, 241), rgb(230, 230, 231))
+        );
+        assert_eq!((LIGHT.text, LIGHT.text_dim), (rgb(25, 25, 27), rgb(115, 115, 117)));
+        assert_eq!((LIGHT.accent, LIGHT.accent_light), (rgb(34, 89, 201), rgb(31, 80, 181)));
+        assert_eq!((LIGHT.accent_soft, LIGHT.on_accent), (rgb(213, 220, 236), rgb(255, 255, 255)));
+        assert_eq!((LIGHT.button_hot, LIGHT.button_pressed), (rgb(220, 220, 221), rgb(210, 210, 211)));
+        assert_eq!((LIGHT.border, LIGHT.track), (rgb(203, 203, 205), rgb(192, 192, 193)));
+
+        // the ladder: field, window, button, hovered, held, each a step nearer the text
+        for (name, p) in [("dark", DARK), ("light", LIGHT)] {
+            let steps = [p.field, p.window, p.button, p.button_hot, p.button_pressed].map(|c| contrast(c, p.text));
+            assert!(steps.windows(2).all(|w| w[0] > w[1]), "{name}: {steps:?}");
+        }
     }
 
     #[test]
@@ -1035,15 +1127,15 @@ mod tests {
 
         // one brush per palette colour, kept: switching back and forth makes no new ones
         set_mode(ThemeMode::Dark);
-        let (dark_window, dark_surface) = (window_brush(), surface_brush());
+        let (dark_window, dark_field) = (window_brush(), field_brush());
         set_mode(ThemeMode::Light);
-        let (light_window, light_surface) = (window_brush(), surface_brush());
+        let (light_window, light_field) = (window_brush(), field_brush());
         assert_ne!(dark_window, light_window);
-        assert_ne!(dark_surface, light_surface);
+        assert_ne!(dark_field, light_field);
         set_mode(ThemeMode::Dark);
-        assert_eq!((window_brush(), surface_brush()), (dark_window, dark_surface));
+        assert_eq!((window_brush(), field_brush()), (dark_window, dark_field));
         set_mode(ThemeMode::Light);
-        assert_eq!((window_brush(), surface_brush()), (light_window, light_surface));
+        assert_eq!((window_brush(), field_brush()), (light_window, light_field));
         set_mode(ThemeMode::Dark);
     }
 
@@ -1074,9 +1166,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(UahMenuItem, i_position), 0);
 
         assert_eq!(menu_bar_item_colours(0, DARK), (DARK.window, DARK.text));
-        assert_eq!(menu_bar_item_colours(ODS_HOTLIGHT.0, DARK), (DARK.surface_hot, DARK.text));
-        assert_eq!(menu_bar_item_colours(ODS_SELECTED.0, DARK), (DARK.surface_pressed, DARK.text));
+        assert_eq!(menu_bar_item_colours(ODS_HOTLIGHT.0, DARK), (DARK.button_hot, DARK.text));
+        assert_eq!(menu_bar_item_colours(ODS_SELECTED.0, DARK), (DARK.button_pressed, DARK.text));
         assert_eq!(menu_bar_item_colours(ODS_INACTIVE.0, DARK), (DARK.window, DARK.text_dim));
-        assert_eq!(menu_bar_item_colours(ODS_GRAYED.0 | ODS_HOTLIGHT.0, DARK), (DARK.surface_hot, DARK.text_dim));
+        assert_eq!(menu_bar_item_colours(ODS_GRAYED.0 | ODS_HOTLIGHT.0, DARK), (DARK.button_hot, DARK.text_dim));
     }
 }

@@ -249,10 +249,10 @@ mod tests {
             WINDOW.with(|c| *c.borrow_mut() = Some(w));
             theme::set_mode(crate::settings::ThemeMode::Light);
             apply_theme();
-            assert_eq!(back(list), theme::LIGHT.surface);
+            assert_eq!(back(list), theme::LIGHT.field);
             theme::set_mode(crate::settings::ThemeMode::Dark);
             apply_theme();
-            assert_eq!(back(list), theme::DARK.surface);
+            assert_eq!(back(list), theme::DARK.field);
             WINDOW.with(|c| c.borrow_mut().take());
             unsafe { DestroyWindow(hwnd).unwrap() };
         } else {

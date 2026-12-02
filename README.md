@@ -104,6 +104,7 @@ cargo build --release --workspace
 - [로드맵 (docs/ROADMAP.md)](docs/ROADMAP.md) — 단계별 개선 계획
 - [변경 기록 (CHANGELOG.md)](CHANGELOG.md) — 버전별 변경 사항
 - [아키텍처 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) — 구조와 설계
+- [디자인 기준 (DESIGN.md)](DESIGN.md) — 색 토큰, 유리 HUD, 컴포넌트 상태, 시안과 구현의 차이
 - [개발 규칙 (AGENTS.md)](AGENTS.md) — 빌드·테스트·캐시 관리 규칙
 
 ## 라이선스

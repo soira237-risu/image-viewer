@@ -77,4 +77,5 @@ Cargo는 옛 빌드 결과물을 지우지 않는다(rust-lang/cargo#13136). 의
 
 - 문서·README는 한국어, 코드·주석·커밋 메시지는 영어
 - 화면에 보이는 문구는 `crates/iv-win/src/i18n.rs`의 `Strings`에 한국어·영어 둘 다 추가 (빠지면 컴파일 오류)
+- 색·모양·크기는 [DESIGN.md](DESIGN.md)가 기준. 바꿀 때는 그 문서의 "바꿀 때" 순서대로: 문서 → `win/theme.rs`의 `Palette`(창과 컨트롤)·`hud.rs`의 `Style`(이미지 위 HUD) → 값 고정·대비 테스트. 색을 컨트롤 코드에 직접 쓰지 않고 팔레트의 역할로 쓴다
 - 디코더·인코더는 `iv-codec`의 레지스트리에, 편집 연산은 `iv-ops`에, 화면 그리기는 `iv-win/src/raster.rs`에. 플랫폼 독립 부분은 창 없이 테스트한다

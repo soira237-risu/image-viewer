@@ -66,7 +66,7 @@ pub(super) fn register_class(instance: HINSTANCE) {
 fn colours() -> (u32, u32, u32) {
     if themed() {
         let p = theme::palette();
-        (p.surface, p.border, p.text)
+        (p.field, p.border, p.text)
     } else {
         let text = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
         (unsafe { GetSysColor(COLOR_WINDOW) }, text, text)
