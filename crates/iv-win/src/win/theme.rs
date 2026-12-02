@@ -25,8 +25,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontIndirectW, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS,
     DT_HIDEPREFIX, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetStockObject, GetWindowDC, HBRUSH, HDC, HFONT, HGDIOBJ, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, Polyline,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, RoundRect, SelectObject,
+    GetStockObject, GetWindowDC, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PS_SOLID,
+    Polyline, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, RoundRect, SelectObject,
     SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
@@ -860,7 +860,8 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
 
 /// Draws a trackbar (slider) in the palette in use: a thin rounded rail with an accent fill (from
 /// zero on signed ranges like -100..100, or from the left end on positive ranges) and a circular
-/// thumb, the field colour ringed in the accent.
+/// thumb, the field colour ringed in the accent. Both reach outside the rectangle the control
+/// repaints when its thumb moves, so a trackbar drawn here also needs [`slider`].
 ///
 /// # Safety
 /// `lp` is the `NMCUSTOMDRAW` of an `NM_CUSTOMDRAW` notification from a trackbar.
@@ -869,10 +870,11 @@ pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
     let hwnd = cd.hdr.hwndFrom;
     let hdc = cd.hdc;
     match cd.dwDrawStage {
-        CDDS_PREPAINT => {
-            unsafe { FillRect(hdc, &cd.rc, window_brush()) };
-            Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize))
-        }
+        // Nothing is filled here: the control fills its own background (the parent's
+        // `WM_CTLCOLORSTATIC` brush), and a fill of the whole control at this stage left the
+        // slider blank when it was repainted with nothing moved (seen with the common controls 5
+        // the tests run with).
+        CDDS_PREPAINT => Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize)),
         CDDS_ITEMPREPAINT => {
             let enabled = unsafe { IsWindowEnabled(hwnd) }.as_bool();
             let p = palette();
@@ -939,6 +941,44 @@ pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
         }
         _ => Some(LRESULT(CDRF_DODEFAULT as isize)),
     }
+}
+
+/// Makes a trackbar drawn by [`custom_draw_trackbar`] repaint whole from then on.
+///
+/// When its thumb moves or lights up under the pointer the control repaints only the thumb's own
+/// rectangle, the old one and the new one: enough for the standard look, whose rail never
+/// changes. Ours changes outside it: the rail's accent fill follows the thumb, and the round
+/// thumb is wider than that rectangle. Left alone, a drag leaves the old fill and a crescent of
+/// every thumb it passed. The control paints itself in a buffer, so painting all of it does not
+/// flicker.
+pub fn slider(bar: HWND) {
+    unsafe {
+        let _ = SetWindowSubclass(bar, Some(slider_proc), 3, 0);
+    }
+}
+
+unsafe extern "system" fn slider_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_PAINT {
+        // widens what this paint covers to the whole control
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+/// Stops `bar` repainting whole ([`slider`]); whether it did. (Asking without taking it off is
+/// `GetWindowSubclass`, which the common controls a test runs with do not export by name.)
+#[cfg(test)]
+pub fn take_whole_slider(bar: HWND) -> bool {
+    unsafe { windows::Win32::UI::Shell::RemoveWindowSubclass(bar, Some(slider_proc), 3) }.as_bool()
 }
 
 /// Paints a tab control's strip in the palette in use from then on: every title on the window's
@@ -1170,5 +1210,193 @@ mod tests {
         assert_eq!(menu_bar_item_colours(ODS_SELECTED.0, DARK), (DARK.button_pressed, DARK.text));
         assert_eq!(menu_bar_item_colours(ODS_INACTIVE.0, DARK), (DARK.window, DARK.text_dim));
         assert_eq!(menu_bar_item_colours(ODS_GRAYED.0 | ODS_HOTLIGHT.0, DARK), (DARK.button_hot, DARK.text_dim));
+    }
+
+    /// A window nobody sees (fully transparent, never activated, clicked through) holding one
+    /// slider drawn by [`custom_draw_trackbar`], and what is on the slider's own surface: its
+    /// pixels as they stand, nothing repainted for the reading.
+    mod slider_surface {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+            DeleteDC, DeleteObject, GetDC, HGDIOBJ, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, SRCCOPY,
+            SelectObject, UpdateWindow,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Controls::{NM_CUSTOMDRAW, NMHDR, TBS_NOTICKS, TRACKBAR_CLASSW};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, LWA_ALPHA, MSG, PM_REMOVE,
+            PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow, WINDOW_STYLE,
+            WM_NOTIFY, WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+            WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        use super::super::{controls, ctl_color, custom_draw_trackbar, window_brush};
+
+        extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_NOTIFY {
+                let header = unsafe { &*(lp.0 as *const NMHDR) };
+                if header.code == NM_CUSTOMDRAW
+                    && let Some(r) = unsafe { custom_draw_trackbar(lp) }
+                {
+                    return r;
+                }
+            }
+            if let Some(r) = ctl_color(msg, wp, lp) {
+                return r;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        /// The host window and its slider (0..=100).
+        pub fn create() -> (HWND, HWND) {
+            controls::init_common_controls();
+            unsafe {
+                let instance = GetModuleHandleW(None).expect("module handle");
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(host_proc),
+                    hInstance: instance.into(),
+                    lpszClassName: w!("iv-test-slider-host"),
+                    hbrBackground: window_brush(),
+                    ..Default::default()
+                };
+                RegisterClassW(&class);
+                let host = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                    w!("iv-test-slider-host"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    360,
+                    48,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .expect("host window");
+                SetLayeredWindowAttributes(host, Default::default(), 0, LWA_ALPHA).expect("transparent");
+                let bar = CreateWindowExW(
+                    Default::default(),
+                    TRACKBAR_CLASSW,
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(TBS_NOTICKS),
+                    8,
+                    8,
+                    344,
+                    32,
+                    Some(host),
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .expect("slider");
+                controls::trackbar_init(bar, 0, 100, 10);
+                let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
+                (host, bar)
+            }
+        }
+
+        /// Lets the windows of this thread paint what they have asked to.
+        pub fn settle(host: HWND) {
+            unsafe {
+                let _ = UpdateWindow(host);
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        /// Repaints all of `bar`, as nothing in the program does on its own.
+        pub fn repaint(bar: HWND) {
+            unsafe {
+                let _ = RedrawWindow(Some(bar), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+            }
+        }
+
+        /// The pixels on `bar`'s surface (`0x00RRGGBB`, rows from the top) and its width.
+        pub fn read(bar: HWND) -> (Vec<u32>, usize) {
+            unsafe {
+                let mut client = Default::default();
+                GetClientRect(bar, &mut client).expect("client");
+                let (w, h) = (client.right, client.bottom);
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let window = GetDC(Some(bar));
+                let memory = CreateCompatibleDC(Some(window));
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0).expect("bitmap");
+                let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+                BitBlt(memory, 0, 0, w, h, Some(window), 0, 0, SRCCOPY).expect("read the surface");
+                let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize)
+                    .iter()
+                    .map(|p| p & 0x00ff_ffff)
+                    .collect();
+                SelectObject(memory, old);
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(memory);
+                ReleaseDC(Some(bar), window);
+                (pixels, w as usize)
+            }
+        }
+
+        pub fn destroy(host: HWND) {
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+        }
+    }
+
+    /// Moving a slider leaves nothing of where it was: after a walk across the range, the way a
+    /// drag moves it, its surface is what painting all of it afresh gives. (The control repaints
+    /// only the thumb's own rectangle; the accent fill and the round thumb reach outside it.)
+    #[test]
+    fn a_moved_slider_leaves_no_trail() {
+        // `0x00BBGGRR` as the surface's `0x00RRGGBB`
+        let on_surface = |c: u32| (c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff);
+        let accent = on_surface(palette().accent);
+        for (from, to) in [(90, 20), (10, 80)] {
+            let (host, bar) = slider_surface::create();
+            slider(bar);
+            controls::trackbar_set(bar, from);
+            slider_surface::settle(host);
+            slider_surface::repaint(bar);
+            let steps: Vec<i32> = if from > to { (to..from).rev().collect() } else { (from + 1..=to).collect() };
+            for v in steps {
+                controls::trackbar_set(bar, v);
+                slider_surface::settle(host);
+            }
+            let (seen, width) = slider_surface::read(bar);
+            slider_surface::repaint(bar);
+            let (fresh, _) = slider_surface::read(bar);
+            slider_surface::destroy(host);
+
+            // the surface is the slider as drawn: the accent fill ends at the thumb
+            let columns = |pixels: &[u32]| -> Vec<usize> {
+                let mut c: Vec<usize> =
+                    pixels.iter().enumerate().filter(|(_, p)| **p == accent).map(|(i, _)| i % width).collect();
+                c.sort_unstable();
+                c.dedup();
+                c
+            };
+            let drawn = columns(&fresh);
+            assert!(!drawn.is_empty(), "the slider did not paint on its surface");
+            assert!(*drawn.last().unwrap() < width * (to as usize + 12) / 100, "{from} to {to}: {drawn:?}");
+            let stale = seen.iter().zip(&fresh).filter(|(a, b)| a != b).count();
+            assert_eq!(stale, 0, "{from} to {to}: {stale} pixels left behind, accent in columns {:?}", columns(&seen));
+        }
     }
 }

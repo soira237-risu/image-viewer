@@ -161,6 +161,7 @@
 
 - 한 창에서 강조색으로 채운 것이 여러 개 보이면 줄인다. 강조색은 "지금 여기"를 가리키는 데만 쓴다.
 - 원형인 것은 그려진 원 안에서만 눌린다: 화살표의 네모 귀퉁이는 이미지 끌기로 넘어간다.
+- 슬라이더는 다시 그릴 때마다 전체를 그린다(`theme::slider`). 컨트롤이 스스로 다시 그리는 범위는 손잡이의 좁은 사각형뿐이라, 그보다 넓은 원과 손잡이를 따라가는 채움이 잔상으로 남기 때문이다. 직접 그리는 슬라이더를 새로 만들면 `theme::slider`를 함께 붙인다.
 - 고대비 모드(`SPI_GETHIGHCONTRAST`)에서는 이 기준을 하나도 적용하지 않고 시스템 색을 쓴다.
 
 ## 시안과 구현이 다른 곳
@@ -183,7 +184,7 @@
 4. 시안 캔버스의 `iv.css`를 같은 값으로 맞춘다
 5. 표준 명령 세 개([AGENTS.md](AGENTS.md))를 돌리고, 실제 창을 캡처해 본다
 
-실제 창 확인은 [AGENTS.md](AGENTS.md)의 "실제 창 테스트 규칙"을 따른다: 임시 `settings.toml`에 `theme = "dark"`(또는 `"light"`)와 `floating_hud = true`를 넣고 `--no-activate --settings <그 파일>`로 띄운 뒤, `F2`(설정)·`E`(편집)·`I`(이미지 정보)·`F1`(도움말)을 `PostMessage`로 보내고 뷰어의 창만 `PrintWindow`로 캡처한다.
+실제 창 확인은 [AGENTS.md](AGENTS.md)의 "실제 창 테스트 규칙"을 따른다: 임시 `settings.toml`에 `theme = "dark"`(또는 `"light"`)와 `floating_hud = true`를 넣고 `--no-activate --settings <그 파일>`로 띄운 뒤, `F2`(설정)·`E`(편집)·`I`(이미지 정보)·`F1`(도움말)을 `PostMessage`로 보내고 뷰어의 창만 `PrintWindow`로 캡처한다. `PrintWindow`는 창을 새로 그리게 하므로 다시 그리지 못해 남은 잔상은 보이지 않는다: 그런 결함은 그 창의 표면을 그대로 읽어 확인한다(그 창의 DC에서 `BitBlt`).
 
 ## 검증
 
@@ -191,6 +192,8 @@
 |---|---|
 | `win::theme::tests::colours_keep_readable_contrast` | 글자·흐린 글자·강조 표시·테두리의 대비, 두 룩이 실제로 어둡고 밝은지 |
 | `win::theme::tests::the_palettes_are_the_design_tokens` | 이 문서의 색 표와 같은 값인지, 면의 단계 순서 |
+| `win::theme::tests::a_moved_slider_leaves_no_trail` | 슬라이더를 움직인 뒤 창 표면이 새로 그린 것과 같은지(잔상 없음) |
+| `win::panel::tests::every_slider_repaints_whole` | 편집 패널의 슬라이더 13개가 모두 전체를 다시 그리는지 |
 | `hud::tests::the_pressed_fill_is_the_palette_accent` | HUD 눌림 색 = 팔레트 강조색 |
 | `hud::tests::a_pressed_button_is_the_accent_with_its_own_ink` | 눌린 버튼이 어떤 이미지 위에서도 강조색이고 아이콘이 읽히는지 |
 | `hud::tests::the_hdr_badge_is_neutral_with_inverted_letters` | HDR 배지가 무채색이고 글자가 반대 밝기인지 |
