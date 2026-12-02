@@ -43,6 +43,15 @@ impl HudRect {
     pub fn is_empty(self) -> bool {
         self.w <= 0 || self.h <= 0
     }
+
+    /// Whether `(px, py)` is on the disc inscribed in the rectangle: the round side arrows are
+    /// hit where they are drawn, not in the corners of their box.
+    pub fn disc_contains(self, px: f64, py: f64) -> bool {
+        let r = f64::from(self.w.min(self.h)) / 2.0;
+        let (dx, dy) =
+            (px - (f64::from(self.x) + f64::from(self.w) / 2.0), py - (f64::from(self.y) + f64::from(self.h) / 2.0));
+        r > 0.0 && dx * dx + dy * dy <= r * r
+    }
 }
 
 /// Computed positions of the floating HUD elements for the current viewport and DPI.
@@ -61,12 +70,12 @@ impl HudLayout {
     /// Returns the interactive button under `(x, y)`, if any.
     pub fn hit_test(&self, x: f64, y: f64) -> Option<HudAction> {
         if let Some(r) = self.prev_arrow
-            && r.contains(x, y)
+            && r.disc_contains(x, y)
         {
             return Some(HudAction::Prev);
         }
         if let Some(r) = self.next_arrow
-            && r.contains(x, y)
+            && r.disc_contains(x, y)
         {
             return Some(HudAction::Next);
         }
@@ -82,8 +91,8 @@ impl HudLayout {
     /// and prevents starting an accidental image pan).
     pub fn hits_any(&self, x: f64, y: f64) -> bool {
         (!self.capsule.is_empty() && self.capsule.contains(x, y))
-            || self.prev_arrow.is_some_and(|r| r.contains(x, y))
-            || self.next_arrow.is_some_and(|r| r.contains(x, y))
+            || self.prev_arrow.is_some_and(|r| r.disc_contains(x, y))
+            || self.next_arrow.is_some_and(|r| r.disc_contains(x, y))
     }
 }
 
@@ -124,9 +133,15 @@ struct Style {
     icon: [u8; 3],
     icon_hot: [u8; 3],
     hover_fill: ([u8; 3], u32),
+    /// A button held down: the accent of the look (`win::theme`'s), nearly opaque so it stays
+    /// the accent over any image.
     pressed_fill: ([u8; 3], u32),
+    /// The icon on the pressed fill: the palette's `on_accent`.
+    icon_pressed: [u8; 3],
     separator: ([u8; 3], u32),
-    badge: [u8; 3],
+    /// The "HDR" pill and its letters: the text colour of the look with the glass colour of the
+    /// other one on it. Neutral, so it is never taken for the accent.
+    badge: ([u8; 3], [u8; 3]),
 }
 
 /// WinUI 3 dark Acrylic: translucent smoky glass (under half opaque, the image shows through
@@ -140,9 +155,10 @@ const DARK_STYLE: Style = Style {
     icon: [232, 232, 238],
     icon_hot: [255, 255, 255],
     hover_fill: ([255, 255, 255], 36),
-    pressed_fill: ([42, 120, 214], 150),
+    pressed_fill: ([235, 149, 80], 235),
+    icon_pressed: [0, 0, 0],
     separator: ([255, 255, 255], 38),
-    badge: [226, 122, 24],
+    badge: ([246, 246, 250], [20, 20, 24]),
 };
 
 /// WinUI 3 light Acrylic: translucent frosted white glass (about half opaque), a very faint dark
@@ -156,19 +172,18 @@ const LIGHT_STYLE: Style = Style {
     icon: [36, 36, 42],
     icon_hot: [10, 10, 14],
     hover_fill: ([0, 0, 0], 20),
-    pressed_fill: ([0, 95, 184], 56),
+    pressed_fill: ([34, 89, 201], 235),
+    icon_pressed: [255, 255, 255],
     separator: ([0, 0, 0], 34),
-    badge: [242, 140, 28],
+    badge: ([20, 20, 24], [246, 246, 250]),
 };
 
 fn style(dark: bool) -> &'static Style {
     if dark { &DARK_STYLE } else { &LIGHT_STYLE }
 }
 
-/// The side arrows' size and corner radius at 96 DPI.
-const ARROW_W: i32 = 32;
-const ARROW_H: i32 = 44;
-const ARROW_RADIUS: i32 = 12;
+/// The side arrows' diameter at 96 DPI: round buttons as tall as the capsule.
+const ARROW_SIZE: i32 = 40;
 
 fn px(v: i32, dpi: u32) -> i32 {
     (v * dpi as i32 + 48) / 96
@@ -181,14 +196,13 @@ pub fn layout(input: &HudInput<'_>) -> HudLayout {
     let s = |v: i32| px(v, dpi);
     let mut out = HudLayout::default();
 
-    // Side navigation arrows: slim pills centred vertically when the window is big enough
+    // Side navigation arrows: round buttons centred vertically when the window is big enough
     if input.can_navigate && vw >= s(320) && vh >= s(180) {
-        let aw = s(ARROW_W);
-        let ah = s(ARROW_H);
+        let size = s(ARROW_SIZE);
         let margin = s(14);
-        let ay = (vh - ah) / 2;
-        out.prev_arrow = Some(HudRect { x: margin, y: ay, w: aw, h: ah });
-        out.next_arrow = Some(HudRect { x: vw - margin - aw, y: ay, w: aw, h: ah });
+        let ay = (vh - size) / 2;
+        out.prev_arrow = Some(HudRect { x: margin, y: ay, w: size, h: size });
+        out.next_arrow = Some(HudRect { x: vw - margin - size, y: ay, w: size, h: size });
     }
 
     // Bottom floating capsule
@@ -277,7 +291,7 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
     {
         let hovered = input.hovered == Some(action);
         let pressed = input.pressed == Some(action);
-        let radius = s(ARROW_RADIUS) as f32;
+        let radius = rect.w.min(rect.h) as f32 * 0.5;
         let tint = st.arrow[if pressed { 2 } else { usize::from(hovered) }];
         draw_acrylic_panel(frame, rect, radius, blur_r, tint, st.arrow_rim, dpi);
         let icon_col = if hovered || pressed { st.icon_hot } else { st.icon };
@@ -300,7 +314,7 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
 
     // 4. HDR badge
     if let Some(badge) = layout.hdr_badge {
-        draw_hdr_badge(frame, badge, st.badge, dpi);
+        draw_hdr_badge(frame, badge, st.badge.0, st.badge.1, dpi);
     }
 
     // 5. Subtle vertical separator
@@ -320,7 +334,11 @@ pub fn draw(frame: &mut Frame, layout: &HudLayout, input: &HudInput<'_>) {
         } else if hovered {
             draw_rounded_fill(frame, rect, s(7) as f32, st.hover_fill.0, st.hover_fill.1);
         }
-        let icon_col = if hovered || pressed { st.icon_hot } else { st.icon };
+        let icon_col = match () {
+            _ if pressed => st.icon_pressed,
+            _ if hovered => st.icon_hot,
+            _ => st.icon,
+        };
         match action {
             HudAction::RotateCw => draw_rotate_icon(frame, rect, icon_col, dpi),
             HudAction::ToggleFit => draw_fit_icon(frame, rect, input.is_fitted, icon_col, dpi),
@@ -669,8 +687,8 @@ fn draw_label_at(frame: &mut Frame, label: &Label, pos: (i32, i32), col: [u8; 3]
     }
 }
 
-/// Draws a warm amber-orange rounded "HDR" pill in `colour` with crisp dark vector strokes.
-fn draw_hdr_badge(frame: &mut Frame, rect: HudRect, colour: [u8; 3], dpi: u32) {
+/// Draws a rounded "HDR" pill in `colour` with crisp vector strokes in `ink`.
+fn draw_hdr_badge(frame: &mut Frame, rect: HudRect, colour: [u8; 3], ink: [u8; 3], dpi: u32) {
     let radius = px(5, dpi) as f32;
     draw_rounded_fill(frame, rect, radius, colour, 235);
     // Crisp vector strokes for "H D R" inside the badge
@@ -680,7 +698,6 @@ fn draw_hdr_badge(frame: &mut Frame, rect: HudRect, colour: [u8; 3], dpi: u32) {
     let gh = rect.h as f32 * 0.46;
     let gw = rect.w as f32 * 0.17;
     let step = rect.w as f32 * 0.245;
-    let ink = [20, 16, 12];
 
     // H
     draw_segment(frame, (x0, y0), (x0, y0 + gh), stroke, ink);
@@ -908,10 +925,17 @@ mod tests {
             ]
         );
 
+        // the arrows are discs: hit in the middle and near the rim, not in the corners of the box
         let prev = lay.prev_arrow.unwrap();
-        assert_eq!(lay.hit_test(f64::from(prev.x + 5), f64::from(prev.y + 5)), Some(HudAction::Prev));
+        let mid = |r: HudRect| (f64::from(r.x) + f64::from(r.w) / 2.0, f64::from(r.y) + f64::from(r.h) / 2.0);
+        assert_eq!(lay.hit_test(mid(prev).0, mid(prev).1), Some(HudAction::Prev));
+        assert_eq!(lay.hit_test(f64::from(prev.x + 2), mid(prev).1), Some(HudAction::Prev));
+        assert_eq!(lay.hit_test(f64::from(prev.x + 2), f64::from(prev.y + 2)), None);
+        assert!(!lay.hits_any(f64::from(prev.x + 2), f64::from(prev.y + 2)));
         let next = lay.next_arrow.unwrap();
-        assert_eq!(lay.hit_test(f64::from(next.x + 5), f64::from(next.y + 5)), Some(HudAction::Next));
+        assert_eq!(lay.hit_test(mid(next).0, mid(next).1), Some(HudAction::Next));
+        assert_eq!(lay.hit_test(mid(next).0, f64::from(next.y + next.h - 2)), Some(HudAction::Next));
+        assert_eq!(lay.hit_test(f64::from(next.x + next.w - 2), f64::from(next.y + next.h - 2)), None);
         for &(action, r) in &lay.buttons {
             assert_eq!(lay.hit_test(f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2)), Some(action));
         }
@@ -966,6 +990,11 @@ mod tests {
     /// The capsule over a uniform backdrop `back`, drawn in the dark or light look: the frame,
     /// the layout and where the label is.
     fn drawn_over(back: u32, dark: bool) -> (Frame, HudLayout) {
+        drawn_with(back, dark, None)
+    }
+
+    /// The same with one of the capsule's buttons held down.
+    fn drawn_with(back: u32, dark: bool, pressed: Option<HudAction>) -> (Frame, HudLayout) {
         let mut frame = Frame::new(480, 240);
         frame.set_hdr(Some(HdrTarget { headroom: 4.0, sdr_white: 2.5 }));
         {
@@ -984,12 +1013,78 @@ mod tests {
             can_navigate: true,
             is_fitted: false,
             hovered: None,
-            pressed: None,
+            pressed,
             dark,
         };
         let lay = layout(&input);
         draw(&mut frame, &lay, &input);
         (frame, lay)
+    }
+
+    /// The "HDR" pill is neutral in both looks, light with dark letters on the dark glass and
+    /// the other way round on the light one: it is not the accent, which marks a pressed button.
+    #[test]
+    fn the_hdr_badge_is_neutral_with_inverted_letters() {
+        for (dark, back) in [(true, 0x001a_1a1c), (true, 0x00f0_f0f0), (false, 0x001a_1a1c), (false, 0x00f0_f0f0)] {
+            let at = format!("dark {dark} over {back:06x}");
+            let (frame, lay) = drawn_over(back, dark);
+            let r = lay.hdr_badge.unwrap();
+            // above the letters, clear of the rounded corners
+            let fill = frame.rgb((r.x + r.w / 2) as u32, (r.y + 2) as u32);
+            let (low, high) = (*fill.iter().min().unwrap(), *fill.iter().max().unwrap());
+            assert!(high - low <= 8, "{at}: a neutral pill, not a coloured one: {fill:?}");
+            if dark {
+                assert!(luma(fill) > 215, "{at}: a light pill: {fill:?}");
+            } else {
+                assert!(luma(fill) < 50, "{at}: a dark pill: {fill:?}");
+            }
+            // the letters are the far end from the pill
+            let inside = (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x as u32, y as u32)));
+            let lumas: Vec<u32> = inside.map(|(x, y)| luma(frame.rgb(x, y))).collect();
+            let letters = if dark { *lumas.iter().min().unwrap() } else { *lumas.iter().max().unwrap() };
+            assert!(letters.abs_diff(luma(fill)) > 120, "{at}: letters {letters} on {fill:?}");
+        }
+    }
+
+    /// A button held down is filled with the accent of its look (orange on the dark glass, blue
+    /// on the light one) whatever is behind the glass, and its icon is drawn in the colour that
+    /// reads on the accent.
+    #[test]
+    fn a_pressed_button_is_the_accent_with_its_own_ink() {
+        for (dark, back) in [(true, 0x001a_1a1c), (true, 0x00f0_f0f0), (false, 0x001a_1a1c), (false, 0x00f0_f0f0)] {
+            let at = format!("dark {dark} over {back:06x}");
+            let (frame, lay) = drawn_with(back, dark, Some(HudAction::ToggleMetadata));
+            let (_, r) = *lay.buttons.iter().find(|(a, _)| *a == HudAction::ToggleMetadata).unwrap();
+            let (cx, cy) = ((r.x + r.w / 2) as u32, (r.y + r.h / 2) as u32);
+            // above the icon, clear of the rounded corners
+            let [red, green, blue] = frame.rgb(cx, r.y as u32 + 2).map(i32::from);
+            if dark {
+                assert!(red > green && green > blue && red - blue > 100, "{at}: orange: {red}, {green}, {blue}");
+            } else {
+                assert!(blue > green && green > red && blue - red > 100, "{at}: blue: {red}, {green}, {blue}");
+            }
+            // the stem of the "i": black on the orange, white on the blue
+            let fill = luma(frame.rgb(cx, r.y as u32 + 2));
+            let stem = luma(frame.rgb(cx, cy + 2));
+            assert!(if dark { stem + 60 < fill } else { stem > fill + 60 }, "{at}: stem {stem} on {fill}");
+            // the buttons beside it are left as they were
+            let (_, other) = *lay.buttons.iter().find(|(a, _)| *a == HudAction::Settings).unwrap();
+            let (plain, _) = drawn_over(back, dark);
+            let corner = ((other.x + 2) as u32, (other.y + 2) as u32);
+            assert_eq!(frame.rgb(corner.0, corner.1), plain.rgb(corner.0, corner.1), "{at}");
+        }
+    }
+
+    /// The glass takes its accent from the windows' palette: one accent per look, everywhere.
+    #[cfg(windows)]
+    #[test]
+    fn the_pressed_fill_is_the_palette_accent() {
+        use crate::win::theme::{DARK, LIGHT};
+        let bytes = |c: u32| [c as u8, (c >> 8) as u8, (c >> 16) as u8];
+        for (style, palette) in [(&DARK_STYLE, DARK), (&LIGHT_STYLE, LIGHT)] {
+            assert_eq!(style.pressed_fill.0, bytes(palette.accent));
+            assert_eq!(style.icon_pressed, bytes(palette.on_accent));
+        }
     }
 
     /// The info button's "i": a ring, a dot above the centre and a stem below it, in the icon
@@ -1062,11 +1157,11 @@ mod tests {
         assert!(luma(rim) < luma(glass), "rim {rim:?} vs glass {glass:?}");
     }
 
-    /// The side arrows are slim pills (32 × 44 at 96 DPI, scaled with the DPI) inset from the
-    /// edges, and so faint at rest that most of the image shows through; hovering and pressing
-    /// make them more solid.
+    /// The side arrows are round (40 × 40 at 96 DPI, scaled with the DPI, the glass drawn as a
+    /// disc) and inset from the edges, and so faint at rest that most of the image shows through;
+    /// hovering and pressing make them more solid.
     #[test]
-    fn side_arrows_are_slim_faint_and_brighten_when_pointed_at() {
+    fn side_arrows_are_round_faint_and_brighten_when_pointed_at() {
         for dpi in [96, 144, 192] {
             let input = HudInput {
                 viewport: (1200, 800),
@@ -1081,7 +1176,7 @@ mod tests {
             };
             let lay = layout(&input);
             let (prev, next) = (lay.prev_arrow.unwrap(), lay.next_arrow.unwrap());
-            assert_eq!((prev.w, prev.h), (px(32, dpi), px(44, dpi)), "at {dpi} DPI");
+            assert_eq!((prev.w, prev.h), (px(40, dpi), px(40, dpi)), "at {dpi} DPI");
             assert_eq!((next.w, next.h), (prev.w, prev.h));
             assert!(prev.x >= px(12, dpi) && 1200 - (next.x + next.w) == prev.x, "inset evenly at {dpi} DPI");
             assert_eq!(prev.y + prev.h / 2, 400, "centred");
@@ -1119,6 +1214,17 @@ mod tests {
         let hovered = luma(frame.rgb(at.0, at.1));
         assert!(rest > 170, "faint at rest: {rest}");
         assert!(hovered + 40 < rest, "more solid when hovered: {hovered} vs {rest}");
+
+        // a disc: the glass reaches the rim on both axes and leaves the corners of its box alone
+        let canvas = luma([0xf0; 3]);
+        let (cx, cy) = ((prev.x + prev.w / 2) as u32, (prev.y + prev.h / 2) as u32);
+        let glass = |x: u32, y: u32| luma(frame.rgb(x, y)) + 40 < canvas;
+        assert!(glass(prev.x as u32 + 3, cy) && glass((prev.x + prev.w) as u32 - 4, cy), "left and right of the disc");
+        assert!(glass(cx, prev.y as u32 + 3) && glass(cx, (prev.y + prev.h) as u32 - 4), "top and bottom of the disc");
+        for (x, y) in [(0, 0), (prev.w - 1, 0), (0, prev.h - 1), (prev.w - 1, prev.h - 1)] {
+            let at = ((prev.x + x) as u32, (prev.y + y) as u32);
+            assert!(luma(frame.rgb(at.0, at.1)).abs_diff(canvas) <= 12, "corner {x}, {y} is not glass");
+        }
     }
 
     /// Text is blended in linear light: full coverage is exactly the ink, none leaves the glass,

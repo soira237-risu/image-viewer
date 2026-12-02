@@ -25,7 +25,7 @@ zip 안에 포함된 [`install.ps1`](scripts/install.ps1)을 실행하면 관리
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1                  # 푼 zip 설치 또는 최신 버전 업그레이드
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.6.1  # 특정 버전 설치
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.7.0  # 특정 버전 설치
 powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall       # 제거
 ```
 
@@ -104,6 +104,7 @@ cargo build --release --workspace
 - [로드맵 (docs/ROADMAP.md)](docs/ROADMAP.md) — 단계별 개선 계획
 - [변경 기록 (CHANGELOG.md)](CHANGELOG.md) — 버전별 변경 사항
 - [아키텍처 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) — 구조와 설계
+- [디자인 기준 (DESIGN.md)](DESIGN.md) — 색 토큰, 유리 HUD, 컴포넌트 상태, 시안과 구현의 차이
 - [개발 규칙 (AGENTS.md)](AGENTS.md) — 빌드·테스트·캐시 관리 규칙
 
 ## 라이선스

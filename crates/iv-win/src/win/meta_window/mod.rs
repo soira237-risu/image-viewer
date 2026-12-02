@@ -444,7 +444,8 @@ fn paint_chrome(hwnd: HWND) {
             let s = |v: i32| scale(v, dpi);
             let (win_col, card_col, border_col, accent_col) = if themed {
                 let p = theme::palette();
-                (p.window, p.surface, p.border, p.accent)
+                // the cards are the colour of the fields they hold
+                (p.window, p.field, p.border, p.accent)
             } else {
                 let text = GetSysColor(COLOR_WINDOWTEXT);
                 (GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_WINDOW), text, text)
@@ -710,7 +711,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(0)
         }
-        // read-only fields send WM_CTLCOLORSTATIC: they keep the card surface colour
+        // read-only fields send WM_CTLCOLORSTATIC: they keep the card's field colour
         WM_CTLCOLORSTATIC if THEMED.with(Cell::get) && is_edit(HWND(lp.0 as *mut _)) => {
             theme::ctl_color(WM_CTLCOLOREDIT, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
         }
