@@ -9,8 +9,7 @@ use iv_codec::{Metadata, default_registry};
 use iv_core::{CancelToken, FormatId, ImageBuf, PixelFormat, Source};
 use png::text_metadata::ITXtChunk;
 
-#[path = "support/gain_map.rs"]
-mod gain_map;
+use crate::support::gain_map;
 
 const W: u32 = 256;
 const H: u32 = 160;

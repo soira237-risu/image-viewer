@@ -41,6 +41,7 @@ Cargo는 옛 빌드 결과물을 지우지 않는다(rust-lang/cargo#13136). 의
    - 자동 실행: `.claude/settings.json`의 SessionStart 훅이 세션마다 백그라운드로 `-Auto`를 돌린다 (target 15 GB 초과 또는 여유 30 GB 미만일 때만 정리)
    - 에이전트는 **긴 작업(의존성·기능·프로필 변경, `-p` 빌드 여러 번)을 마치면 직접 한 번 실행**한다
    - 다른 cargo/rustc가 돌고 있거나 명령이 실패하면 아무것도 지우지 않는다 (종료 코드 2)
+   - 증분 컴파일 캐시(`target/debug/incremental`)는 살아 있는 유닛과 함께 쓰인 것(그 유닛의 fingerprint 직전 몇 분 안)만 남긴다. 버전을 올릴 때마다 우리 크레이트 전부의 캐시가 한 벌씩 새로 생겨, 이전에는 일주일 만에 1000개·18 GB가 쌓였다
    - 릴리스 빌드는 7일 동안 안 쓰면 통째로 지운다. 계속 쓰는 중이면 `-IncludeRelease`로 같은 방식 정리
    - `target/package-build`: 패키지 실행이 강제 종료돼 남은 것(`.package-run`의 프로세스가 없고 `.package-kept` 표시도 없음)은 바로, `-KeepBuild`로 남긴 것은 7일 동안 안 쓰면 지운다. 실행 중인 패키지 빌드는 건드리지 않는다
    - `target/dist`: 가장 최근에 만든 버전의 zip만 남기고 이전 버전과 중단된 실행의 임시 폴더를 지운다. 이 두 가지는 cargo 명령이 필요 없어 `-Auto`가 한도 아래일 때도 정리한다
@@ -55,13 +56,15 @@ Cargo는 옛 빌드 결과물을 지우지 않는다(rust-lang/cargo#13136). 의
 
    - 모든 빌드에 공통인 컴파일러 플래그(C 런타임 정적 링크)는 `.cargo/config.toml`에만 둔다. `RUSTFLAGS`·`CARGO_ENCODED_RUSTFLAGS` 환경 변수는 쓰지 않는다: 설정 파일의 플래그를 덧붙이지 않고 대체하며(정적 CRT가 빠짐), 플래그가 바뀌면 모든 유닛의 지문이 바뀌어 target/이 한 벌 더 생긴다. 한 번만 다른 플래그가 필요하면 `--config`로 덧붙이고 별도 `--target-dir`에 빌드한 뒤 지운다(`scripts/package.ps1`이 그렇게 함)
 
-6. **예제·벤치마크는 필요할 때만** `--example <이름>`으로 빌드한다 (`crates/iv-win/examples/`, `iv bench`)
+6. **통합 테스트는 크레이트마다 바이너리 하나.** `tests/`의 파일 하나하나가 모든 코덱을 링크한 실행 파일(수십 MB)이 되므로 새 테스트는 `tests/it/`에 모듈로 넣고 `tests/it/main.rs`에 `mod`를 추가한다. 프로세스 전역 상태를 바꾸는 테스트(`iv-win/tests/crash.rs`의 패닉 훅)만 따로 둔다
 
-7. **큰 테스트 파일은 저장소 밖이나 `testdata/local/`(git 제외)에.** 생성한 이미지·로그는 임시 폴더에 두고 끝나면 지운다. 커밋하는 테스트 데이터는 작고 합성된 것만
+7. **예제·벤치마크는 필요할 때만** `--example <이름>`으로 빌드한다 (`crates/iv-win/examples/`, `iv bench`)
 
-8. **증상으로 디스크 부족을 의심할 것:** `no space on device`, `os error 112`, rustc가 메시지 없이 종료 코드 101/0xC0000409로 실패 → `pwsh -File scripts/cache.ps1 -Report`로 확인, 가득 찼으면 `-Clean`
+8. **큰 테스트 파일은 저장소 밖이나 `testdata/local/`(git 제외)에.** 생성한 이미지·로그는 임시 폴더에 두고 끝나면 지운다. 커밋하는 테스트 데이터는 작고 합성된 것만
 
-9. **지워도 되는 것은 `target/`뿐.** `~/.cargo`(레지스트리 캐시는 Cargo가 스스로 정리), 사용자 파일, 다른 프로젝트는 건드리지 않는다
+9. **증상으로 디스크 부족을 의심할 것:** `no space on device`, `os error 112`, rustc가 메시지 없이 종료 코드 101/0xC0000409로 실패 → `pwsh -File scripts/cache.ps1 -Report`로 확인, 가득 찼으면 `-Clean`
+
+10. **지워도 되는 것은 `target/`뿐.** `~/.cargo`(레지스트리 캐시는 Cargo가 스스로 정리), 사용자 파일, 다른 프로젝트는 건드리지 않는다
 
 ## 실제 창 테스트 규칙
 

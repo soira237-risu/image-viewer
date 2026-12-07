@@ -1,9 +1,13 @@
 name: CI
 
+# Changes to documentation alone build nothing; no code reads these files (the release workflow
+# reads CHANGELOG.md, and runs its own tests when CI skipped the tagged commit)
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE', '.claude/**']
   pull_request:
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE', '.claude/**']
   workflow_dispatch:
 
 permissions:
@@ -44,7 +48,15 @@ jobs:
           cmake --version
           if (-not (cmake --help | Select-String -SimpleMatch "Visual Studio 17 2022")) { throw "CMake has no Visual Studio 17 2022 generator" }
 
+      # cache-workspace-crates: also keep this workspace's own units, above all the build-script
+      # output of iv-libjxl (libjxl compiled with CMake, about 2.5 minutes, needed once for clippy
+      # and once for the test build); without it both builds run again on every push.
+      # save-if: only main writes the cache (pull requests restore it): caches of merged pull
+      # requests are never read again and only push main's out of the 10 GB quota.
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all --check
