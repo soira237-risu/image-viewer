@@ -12,9 +12,10 @@ The sweep asks Cargo which units the standard commands use — `build`, `clippy`
 all with `--workspace --all-targets` (`cargo test` uses the units of `build --all-targets`) —
 from their JSON messages, and deletes every other unit folder. Executables and libraries that
 Cargo copies to target/<profile>/ are hard links into their unit folders; those folders are
-found through the links. Incremental caches untouched for -StaleDays are deleted, and so is a
-release build untouched for -StaleDays (release builds are only for measuring; use
--IncludeRelease to sweep it like debug instead).
+found through the links. An incremental cache is kept when it was written together with a live
+unit (within minutes before the unit's fingerprint) and deleted otherwise. A release build
+untouched for -StaleDays is deleted (release builds are only for measuring; use -IncludeRelease
+to sweep it like debug instead).
 
 scripts/package.ps1 deletes its build tree (target/package-build) whenever its run ends. A tree
 whose run was killed (no live owner in .package-run, no .package-kept mark) is deleted here, one
@@ -183,7 +184,12 @@ function Get-LiveSet([string]$Profile, $Commands) {
             }
         }
     }
-    return @{ Units = $units; Files = $files }
+    # the workspace's own packages: the only ones Cargo compiles incrementally
+    Push-Location $root
+    try { $meta = & $cargo metadata --no-deps --format-version 1 --locked 2>$null; $code = $LASTEXITCODE } finally { Pop-Location }
+    if ($code -ne 0) { throw "cargo metadata failed (exit $code)" }
+    $members = @(($meta | ConvertFrom-Json).packages.name)
+    return @{ Units = $units; Files = $files; Members = $members }
 }
 
 function Invoke-Sweep([string]$Profile, $Live) {
@@ -213,13 +219,32 @@ function Invoke-Sweep([string]$Profile, $Live) {
             if (-not $Live.Files.ContainsKey($f.FullName) -and -not $liveStems.ContainsKey($stem)) { Remove-Item-Safe $f.FullName; $removed++ }
         }
     }
-    # incremental caches of units not compiled for a while
+    # Incremental caches (incremental/<crate>-<hash>/, kept for this workspace's own crates only).
+    # Their names do not lead to a unit, and every version bump changes all of the workspace's
+    # units, leaving a full set of caches behind (1000+ folders, 18 GB within a week). rustc writes
+    # a unit's cache while compiling it, and Cargo writes the unit's fingerprint right after
+    # (linking is the only step between), so a cache last written within minutes before a live
+    # unit's fingerprint belongs to a live unit of that crate; every other cache is stale. The
+    # crate is the target name in the fingerprint's file name (test-integration-test-it.json,
+    # lib-iv_ops.json, bin-image-viewer.json: crates `it`, `iv_ops`, `image_viewer`).
     $inc = Join-Path $profileDir 'incremental'
     if (Test-Path $inc) {
-        $cutoff = (Get-Date).AddDays(-$StaleDays)
+        $compiled = @{}
+        foreach ($key in $Live.Units.Keys) {
+            if ($key.Split('\')[0] -notin $Live.Members) { continue }
+            foreach ($fp in Get-ChildItem (Join-Path $build "$key\fingerprint") -File -Filter *.json -Force -ErrorAction SilentlyContinue) {
+                if ($fp.Name -notmatch '^(?:test-|bench-)?(?:integration-test-|lib-|bin-|example-|build-script-)(?<name>.+)\.json$') { continue }
+                $crate = $Matches.name -replace '-', '_'
+                if (-not $compiled.ContainsKey($crate)) { $compiled[$crate] = [Collections.Generic.List[datetime]]::new() }
+                $compiled[$crate].Add($fp.LastWriteTime)
+            }
+        }
         foreach ($d in Get-ChildItem $inc -Directory) {
-            $newest = Get-ChildItem $d.FullName -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            if (-not $newest -or $newest.LastWriteTime -lt $cutoff) { Remove-Item-Safe $d.FullName; $removed++ }
+            $times = $compiled[($d.Name -replace '-[^-]+$', '')]
+            $newest = Get-ChildItem $d.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $live = $times -and $newest -and ($times | Where-Object {
+                    $gap = ($_ - $newest.LastWriteTime).TotalMinutes; $gap -ge -1 -and $gap -le 5 } | Select-Object -First 1)
+            if (-not $live) { Remove-Item-Safe $d.FullName; $removed++ }
         }
     }
     return $removed

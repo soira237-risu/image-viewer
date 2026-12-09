@@ -120,10 +120,7 @@ fn bt601_avif_colours_are_right() {
     }
 }
 
-#[path = "support/avif_props.rs"]
-mod avif_props;
-
-use avif_props::{colr_icc, colr_nclx, imir, irot, with_properties};
+use crate::support::avif_props::{colr_icc, colr_nclx, imir, irot, with_properties};
 use iv_codec::encode::{EncodeOptions, Encoders, Metadata, prepare};
 use iv_core::Orientation;
 

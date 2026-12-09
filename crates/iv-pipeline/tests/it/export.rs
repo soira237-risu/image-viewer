@@ -718,7 +718,7 @@ fn jxl_falls_back_to_a_pixel_encode() {
     assert_eq!((d.image.width(), d.image.height()), (48, 64));
 }
 
-#[path = "../../iv-codec/tests/support/avif_props.rs"]
+#[path = "../../../iv-codec/tests/it/support/avif_props.rs"]
 mod avif_props;
 
 use avif_props::{colr_icc, colr_nclx, imir, irot, with_properties};

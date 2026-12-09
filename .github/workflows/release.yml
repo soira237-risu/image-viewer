@@ -1,7 +1,7 @@
 name: Release
 
 # Pushing a tag v<version> (the version in Cargo.toml) builds, checks and publishes the portable
-# zip as a GitHub release. Run by hand (workflow_dispatch) it does everything except publishing,
+# zip as a GitHub release, once CI has passed on the tagged commit. Run by hand (workflow_dispatch) it does everything except publishing,
 # and keeps the files as a workflow artifact; that holds on a tag too ("Use workflow from" a tag
 # checks the tag against the version but never publishes: only a push event does). The steps
 # themselves are in scripts/package.ps1, so a local run checks the same things.
@@ -34,6 +34,8 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: write
+      # reading the CI runs of the tagged commit
+      actions: read
     steps:
       - uses: actions/checkout@v5
 
@@ -66,9 +68,6 @@ jobs:
 
       # no build cache on purpose: a release is built from scratch, nothing carried over
 
-      - name: Test
-        run: cargo test --workspace --locked --no-fail-fast
-
       - name: Package
         shell: pwsh
         env:
@@ -78,6 +77,37 @@ jobs:
           $tag = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME } else { '' }
           pwsh -NoProfile -File scripts/package.ps1 -Tag $tag -OutDir dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The tests of this commit: CI (ci.yml) runs them on every push to main, so a release tagged
+      # on main waits for that run (it usually ends while the package builds) instead of testing
+      # the same commit again from scratch. Without a CI run for the commit (a tag off main, docs-
+      # only changes, a cancelled run) the tests run here.
+      - name: Wait for CI on this commit
+        id: ci
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          $deadline = (Get-Date).AddMinutes(40)
+          while ($true) {
+            $runs = @(gh run list --workflow ci.yml --commit $env:SHA --json status,conclusion,url | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $passed = @($runs | Where-Object { $_.conclusion -eq 'success' })
+            $failed = @($runs | Where-Object { $_.conclusion -eq 'failure' })
+            $pending = @($runs | Where-Object { $_.status -ne 'completed' })
+            if ($passed) { "CI passed on $env:SHA`: $($passed[0].url)"; "tested=true" >> $env:GITHUB_OUTPUT; break }
+            if ($failed -and -not $pending) { Write-Host "::error::CI failed on $env:SHA`: $($failed[0].url)"; exit 1 }
+            if (-not $pending) { "No finished CI run for $env:SHA; testing here"; "tested=false" >> $env:GITHUB_OUTPUT; break }
+            if ((Get-Date) -gt $deadline) { Write-Host "::error::CI on $env:SHA did not finish in time: $($pending[0].url)"; exit 1 }
+            "waiting for CI: $($pending[0].url)"
+            Start-Sleep -Seconds 30
+          }
+
+      - name: Test (no CI run for this commit)
+        if: steps.ci.outputs.tested == 'false'
+        run: cargo test --workspace --locked --no-fail-fast
 
       - uses: actions/upload-artifact@v7
         with:

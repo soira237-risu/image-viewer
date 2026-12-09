@@ -107,7 +107,7 @@ fn float_images_are_kept_tone_mapped_with_their_hdr_gain() {
     }
 }
 
-#[path = "../../iv-codec/tests/support/gain_map.rs"]
+#[path = "../../../iv-codec/tests/it/support/gain_map.rs"]
 mod gain_map;
 
 /// An Ultra HDR JPEG is already the 8-bit SDR picture: the pipeline keeps it as decoded (no tone

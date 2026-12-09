@@ -6,8 +6,7 @@ use iv_codec::cicp::{self, pq_inverse_eotf};
 use iv_codec::{Decoded, default_registry};
 use iv_core::{CancelToken, FormatId, HdrGain, ImageBuf, PixelFormat, Source};
 
-#[path = "support/gain_map.rs"]
-mod gain_map;
+use crate::support::gain_map;
 
 fn decode(name: &str, bytes: Vec<u8>) -> Decoded {
     default_registry().decode(&Source::from_bytes(name, bytes), &CancelToken::never()).unwrap()
