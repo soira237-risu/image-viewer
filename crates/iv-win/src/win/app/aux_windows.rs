@@ -228,17 +228,47 @@ impl App {
     pub(super) fn toggle_batch(&mut self) {
         self.batch_open = !self.batch_open;
         self.trace.mark(&format!("batch window: {}", if self.batch_open { "open" } else { "closed" }));
-        match (self.batch_open, self.hwnd) {
-            (true, Some(h)) => {
-                let (source, out_dir) = batch::start_folders(self.current.as_ref().map(|c| c.path.as_path()));
-                let start = batch_window::Start { source, out_dir, quality: self.panel.quality };
-                let choices = batch::formats(&self.encoders);
-                if let Err(e) = batch_window::show(h, self.t(), choices, &start, !self.no_activate) {
-                    self.batch_open = false;
-                    self.set_notice(e);
-                }
+        if self.batch_open {
+            let (source, out_dir) = batch::start_folders(self.current.as_ref().map(|c| c.path.as_path()));
+            self.show_batch(source, out_dir);
+        } else {
+            batch_window::hide();
+        }
+    }
+
+    /// Opens the batch conversion window on the image being viewed alone (or brings it up on
+    /// it when it is open), so one file gets every option a batch has. While a conversion runs
+    /// the window stays on it. Unsaved edits are not converted (the file is read as it is on
+    /// disk): the window says so, as Save As is what writes them.
+    pub(super) fn convert_current(&mut self) {
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else { return };
+        self.trace.mark(&format!("convert this file: {}", path.display()));
+        self.batch_open = true;
+        let (source, out_dir) = batch::start_file(&path);
+        // a new job: what the last run left in the bar and the status line is not about this file
+        if self.show_batch(source, out_dir) && self.batch.is_none() {
+            let note = if self.edits.is_empty() { "" } else { self.t().convert_unsaved_edits };
+            batch_window::set_progress(0, 0);
+            batch_window::set_status(note);
+        }
+    }
+
+    /// Shows the batch window starting on `source` and `out_dir`; `false` (with the reason in
+    /// the title bar) when it could not be made.
+    fn show_batch(&mut self, source: String, out_dir: String) -> bool {
+        let Some(h) = self.hwnd else {
+            self.batch_open = false;
+            return false;
+        };
+        let start = batch_window::Start { source, out_dir, quality: self.panel.quality };
+        let choices = batch::formats(&self.encoders);
+        match batch_window::show(h, self.t(), choices, &start, !self.no_activate) {
+            Ok(()) => true,
+            Err(e) => {
+                self.batch_open = false;
+                self.set_notice(e);
+                false
             }
-            _ => batch_window::hide(),
         }
     }
 

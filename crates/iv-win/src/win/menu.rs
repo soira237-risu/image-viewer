@@ -21,6 +21,7 @@ const ITEMS: &[Option<Command>] = &[
     Some(Command::FileSaveAs),
     Some(Command::FileFixExtension),
     Some(Command::FileBatchConvert),
+    Some(Command::FileConvert),
     None,
     Some(Command::EditCopyImage),
     Some(Command::FileCopyFile),
@@ -77,6 +78,7 @@ const BAR: &[(Title, &[Option<Command>])] = &[
             Some(Command::FileSaveAs),
             Some(Command::FileFixExtension),
             Some(Command::FileBatchConvert),
+            Some(Command::FileConvert),
             None,
             Some(Command::FileCopyFile),
             Some(Command::FileCopyPath),
@@ -189,6 +191,7 @@ fn enabled(cmd: Command, s: &MenuState) -> bool {
         Command::FileSave => s.edited,
         Command::FileSaveAs
         | Command::FileFixExtension
+        | Command::FileConvert
         | Command::EditRotateCw
         | Command::EditRotateCcw
         | Command::EditFlipH

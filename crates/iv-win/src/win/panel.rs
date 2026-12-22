@@ -20,16 +20,14 @@ use iv_ops::{Adjust, Op};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::{SS_NOPREFIX, SS_RIGHT};
-use windows::Win32::UI::Controls::{
-    NM_CUSTOMDRAW, NMHDR, TBS_NOTICKS, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMRECT, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE, TRACKBAR_CLASSW, WC_TABCONTROLW,
-};
+use windows::Win32::System::SystemServices::SS_NOPREFIX;
+use windows::Win32::UI::Controls::{NMHDR, TCM_GETCURSEL, TCM_SETCURSEL, TCN_SELCHANGE};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, w};
 
-use super::controls::{self, Builder};
+use super::controls::{self, Builder, CONTROL_H, LABEL_DY, LINE_H, MARGIN, ROW_H, TABS_H};
+use super::theme::Role;
 use super::{UiEvent, post_ui, theme, wide};
 use crate::edit::AspectPreset;
 use crate::i18n::{Strings, fill};
@@ -96,16 +94,22 @@ const ID_SAVE_AS: i32 = 302;
 const ID_CANCEL: i32 = 2;
 
 /// Client size in 96-DPI units.
-const WIDTH: i32 = 340;
-const HEIGHT: i32 = 594;
-const MARGIN: i32 = 12;
+const WIDTH: i32 = 348;
+const HEIGHT: i32 = 604;
+/// The strip of tab titles, and where the pages start below it.
+const TABS_Y: i32 = 12;
+const TOP: i32 = TABS_Y + TABS_H + 12;
 const COLUMN_W: i32 = 152;
-const COLUMN2_X: i32 = MARGIN + COLUMN_W + MARGIN;
+const COLUMN2_X: i32 = MARGIN + COLUMN_W + 12;
 const ROW_W: i32 = WIDTH - 2 * MARGIN;
-const SLIDER_X: i32 = 6;
-const SLIDER_W: i32 = WIDTH - 2 * SLIDER_X;
+/// A slider's value, at the right end of the line naming it.
 const VALUE_W: i32 = 58;
 const VALUE_X: i32 = WIDTH - MARGIN - VALUE_W;
+/// A slider lies this far below the line naming it, and the next one starts this far below that.
+const SLIDER_DY: i32 = LINE_H;
+const SLIDER_H: i32 = SLIDER_DY + CONTROL_H + 4;
+/// What is on every page: comparing, undoing, and saving.
+const BAR_Y: i32 = 456;
 const _: () = assert!(COLUMN2_X + COLUMN_W + MARGIN == WIDTH);
 
 type Text = fn(&Strings) -> &'static str;
@@ -212,50 +216,6 @@ pub fn hwnd() -> Option<HWND> {
     PANEL.with(|p| p.borrow().as_ref().map(|p| p.hwnd))
 }
 
-fn set_combo_items(combo: HWND, items: &[&str], selected: usize) {
-    unsafe {
-        SendMessageW(combo, CB_RESETCONTENT, None, None);
-        for item in items {
-            let text = wide(item);
-            SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
-        }
-        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None);
-    }
-}
-
-fn combo_selected(combo: HWND) -> Option<usize> {
-    usize::try_from(unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 }).ok()
-}
-
-fn set_tab_title(tabs: HWND, index: usize, title: &str, insert: bool) {
-    let mut text = wide(title);
-    let item = TCITEMW { mask: TCIF_TEXT, pszText: PWSTR(text.as_mut_ptr()), ..Default::default() };
-    let msg = if insert { TCM_INSERTITEMW } else { TCM_SETITEMW };
-    unsafe {
-        SendMessageW(tabs, msg, Some(WPARAM(index)), Some(LPARAM(&item as *const TCITEMW as isize)));
-    }
-}
-
-fn fit_tabs(tabs: HWND) {
-    unsafe {
-        let mut item = RECT::default();
-        SendMessageW(tabs, TCM_GETITEMRECT, Some(WPARAM(0)), Some(LPARAM(&mut item as *mut RECT as isize)));
-        let mut r = RECT::default();
-        let _ = GetWindowRect(tabs, &mut r);
-        if item.bottom > 0 {
-            let _ = SetWindowPos(
-                tabs,
-                None,
-                0,
-                0,
-                r.right - r.left,
-                item.bottom + 2,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
-}
-
 fn show_page(p: &Panel, page: usize) {
     let page = page.min(TABS.len() - 1);
     PAGE.with(|c| c.set(page));
@@ -313,203 +273,157 @@ fn create(owner: HWND, dpi: u32, s: &'static Strings) -> windows::core::Result<P
             theme::style_window(hwnd, theme::Backdrop::Mica);
         }
 
-        let b = Builder::new(hwnd, dpi);
+        let b = Builder::new(hwnd, dpi, themed);
         let texts = RefCell::new(Vec::<(HWND, Text)>::new());
         let pages = RefCell::new(Vec::<(HWND, usize)>::new());
         let image_controls = RefCell::new(Vec::<HWND>::new());
+        let page = Cell::new(TAB_BASIC);
 
-        let on_page = |h: HWND, page: usize| -> HWND {
-            pages.borrow_mut().push((h, page));
+        // the controls below are on the page set last, unless they are added without `on_page`
+        let on_page = |h: HWND| -> HWND {
+            pages.borrow_mut().push((h, page.get()));
             h
         };
         let needs_image = |h: HWND| -> HWND {
             image_controls.borrow_mut().push(h);
             h
         };
-        let push_style = (BS_PUSHBUTTON | WS_TABSTOP.0 as i32) as u32;
-        let check_style = (BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32) as u32;
-        let slider_style = TBS_NOTICKS | WS_TABSTOP.0;
-        let combo_style = (CBS_DROPDOWNLIST | WS_TABSTOP.0 as i32 | WS_VSCROLL.0 as i32) as u32;
-
-        let button = |text: Text, x, y, w, h, id| -> windows::core::Result<HWND> {
-            let ctrl = b.add(w!("BUTTON"), text(s), push_style, x, y, w, h, id)?;
-            texts.borrow_mut().push((ctrl, text));
-            Ok(ctrl)
+        let keep = |h: HWND, text: Text| -> HWND {
+            texts.borrow_mut().push((h, text));
+            h
         };
-        let check = |text: Text, x, y, w, id| -> windows::core::Result<HWND> {
-            let ctrl = b.add(w!("BUTTON"), text(s), check_style, x, y, w, 22, id)?;
-            texts.borrow_mut().push((ctrl, text));
-            Ok(ctrl)
+        let button = |text: Text, x, y, w, id| -> windows::core::Result<HWND> {
+            Ok(keep(b.button(text(s), x, y, w, id)?, text))
         };
-        let label = |text: Text, x, y, w| -> windows::core::Result<HWND> {
-            let ctrl = b.add(w!("STATIC"), text(s), SS_NOPREFIX.0, x, y, w, 18, 0)?;
-            texts.borrow_mut().push((ctrl, text));
-            Ok(ctrl)
+        let check = |text: Text, y, id| -> windows::core::Result<HWND> {
+            Ok(keep(b.check(text(s), MARGIN, y, ROW_W, id)?, text))
         };
-        let value_lbl = |x, y, w| b.add(w!("STATIC"), "", SS_RIGHT.0, x, y, w, 18, 0);
-        let slider = |y, h, id| -> windows::core::Result<HWND> {
-            let bar = b.add(TRACKBAR_CLASSW, "", slider_style, SLIDER_X, y, SLIDER_W, h, id)?;
-            if themed {
-                theme::slider(bar);
-            }
-            Ok(bar)
+        let heading = |text: Text, y| -> windows::core::Result<HWND> {
+            Ok(on_page(keep(b.heading(text(s), MARGIN, y, ROW_W)?, text)))
+        };
+        let note = |text: Text, y| -> windows::core::Result<HWND> {
+            Ok(on_page(keep(b.note(text(s), SS_NOPREFIX, MARGIN, y, ROW_W)?, text)))
+        };
+        // a slider under the line naming it, with its value at that line's end
+        let slider = |text: Text, y, id, min, max, step| -> windows::core::Result<(HWND, HWND)> {
+            on_page(keep(b.heading(text(s), MARGIN, y, ROW_W - VALUE_W - 6)?, text));
+            let value = on_page(b.value(VALUE_X, y, VALUE_W)?);
+            let bar = needs_image(on_page(b.slider(MARGIN, y + SLIDER_DY, ROW_W, id)?));
+            controls::trackbar_init(bar, min, max, step);
+            Ok((bar, value))
         };
 
-        // Tab strip at the top
-        let tabs = b.add(WC_TABCONTROLW, "", WS_TABSTOP.0 | WS_CLIPSIBLINGS.0, MARGIN, 8, ROW_W, 28, ID_TABS)?;
-        for (i, title) in TABS.iter().enumerate() {
-            set_tab_title(tabs, i, title(s), true);
-        }
-        fit_tabs(tabs);
-        if themed {
-            theme::tab_strip(tabs);
-        }
+        let tabs = b.tabs(TABS.iter().map(|t| t(s)), TABS_Y, ROW_W, ID_TABS)?;
 
         // ==================== TAB 0: Basic · Crop ====================
-        needs_image(on_page(button(|s| s.rotate_ccw, MARGIN, 46, COLUMN_W, 26, ID_ROTATE_LEFT)?, TAB_BASIC));
-        needs_image(on_page(button(|s| s.rotate_cw, COLUMN2_X, 46, COLUMN_W, 26, ID_ROTATE_RIGHT)?, TAB_BASIC));
-        needs_image(on_page(button(|s| s.flip_h, MARGIN, 78, COLUMN_W, 26, ID_FLIP_H)?, TAB_BASIC));
-        needs_image(on_page(button(|s| s.flip_v, COLUMN2_X, 78, COLUMN_W, 26, ID_FLIP_V)?, TAB_BASIC));
+        let y = TOP;
+        needs_image(on_page(button(|s| s.rotate_ccw, MARGIN, y, COLUMN_W, ID_ROTATE_LEFT)?));
+        needs_image(on_page(button(|s| s.rotate_cw, COLUMN2_X, y, COLUMN_W, ID_ROTATE_RIGHT)?));
+        needs_image(on_page(button(|s| s.flip_h, MARGIN, y + ROW_H, COLUMN_W, ID_FLIP_H)?));
+        needs_image(on_page(button(|s| s.flip_v, COLUMN2_X, y + ROW_H, COLUMN_W, ID_FLIP_V)?));
 
-        on_page(label(|s| s.straighten, MARGIN, 114, ROW_W - VALUE_W - 6)?, TAB_BASIC);
-        let straighten_value = on_page(value_lbl(VALUE_X, 114, VALUE_W)?, TAB_BASIC);
-        let straighten_slider = needs_image(on_page(slider(132, 26, ID_STRAIGHTEN_SLIDER)?, TAB_BASIC));
-        controls::trackbar_init(straighten_slider, -450, 450, 50);
-        let straighten_auto_crop = needs_image(on_page(
-            check(|s| s.straighten_auto_crop, MARGIN, 160, ROW_W, ID_STRAIGHTEN_AUTO_CROP)?,
-            TAB_BASIC,
-        ));
-        let straighten_reset = needs_image(on_page(
-            button(|s| s.straighten_reset, MARGIN, 186, ROW_W, 26, ID_STRAIGHTEN_RESET)?,
-            TAB_BASIC,
-        ));
+        let y = TOP + 2 * ROW_H + 6;
+        let (straighten_slider, straighten_value) = slider(|s| s.straighten, y, ID_STRAIGHTEN_SLIDER, -450, 450, 50)?;
+        let y = y + SLIDER_H;
+        let straighten_auto_crop = needs_image(on_page(check(|s| s.straighten_auto_crop, y, ID_STRAIGHTEN_AUTO_CROP)?));
+        let straighten_reset =
+            needs_image(on_page(button(|s| s.straighten_reset, MARGIN, y + 30, ROW_W, ID_STRAIGHTEN_RESET)?));
 
-        on_page(label(|s| s.crop_label, MARGIN, 226, 72)?, TAB_BASIC);
-        let aspect_combo = needs_image(on_page(
-            b.add(w!("COMBOBOX"), "", combo_style, MARGIN + 76, 222, ROW_W - 76, 180, ID_ASPECT_COMBO)?,
-            TAB_BASIC,
-        ));
-        set_combo_items(aspect_combo, &aspect_labels(s), 0);
-        if themed {
-            theme::theme_control(aspect_combo);
-        }
-        let crop_mode = needs_image(on_page(
-            b.add(w!("BUTTON"), s.crop_mode_off, push_style, MARGIN, 254, COLUMN_W, 26, ID_CROP_MODE)?,
-            TAB_BASIC,
-        ));
-        let crop_apply = on_page(button(|s| s.crop_apply, COLUMN2_X, 254, COLUMN_W, 26, ID_CROP_APPLY)?, TAB_BASIC);
-        let trim_basic =
-            needs_image(on_page(button(|s| s.trim_alpha, MARGIN, 286, ROW_W, 26, ID_TRIM_BASIC)?, TAB_BASIC));
+        let y = y + 30 + CONTROL_H + 14;
+        on_page(keep(b.label(s.crop_label, MARGIN, y, 72)?, |s| s.crop_label));
+        let aspect_combo = needs_image(on_page(b.combo(MARGIN + 76, y, ROW_W - 76, 180, ID_ASPECT_COMBO)?));
+        controls::set_items(aspect_combo, &aspect_labels(s), 0);
+        let y = y + ROW_H;
+        let crop_mode = needs_image(on_page(b.button(s.crop_mode_off, MARGIN, y, COLUMN_W, ID_CROP_MODE)?));
+        let crop_apply = on_page(button(|s| s.crop_apply, COLUMN2_X, y, COLUMN_W, ID_CROP_APPLY)?);
+        let y = y + ROW_H;
+        let trim_basic = needs_image(on_page(button(|s| s.trim_alpha, MARGIN, y, ROW_W, ID_TRIM_BASIC)?));
 
-        on_page(label(|s| s.resize, MARGIN, 322, 160)?, TAB_BASIC);
-        let edit_style = (ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP.0 as i32 | WS_BORDER.0 as i32) as u32;
-        let width = needs_image(on_page(b.add(w!("EDIT"), "", edit_style, MARGIN, 342, 100, 24, ID_WIDTH)?, TAB_BASIC));
-        on_page(b.add(w!("STATIC"), "×", 0, MARGIN + 107, 345, 14, 18, 0)?, TAB_BASIC);
-        let height =
-            needs_image(on_page(b.add(w!("EDIT"), "", edit_style, MARGIN + 126, 342, 100, 24, ID_HEIGHT)?, TAB_BASIC));
-        if themed {
-            theme::theme_control(width);
-            theme::theme_control(height);
-        }
-        needs_image(on_page(
-            b.add(w!("BUTTON"), "50%", push_style, MARGIN + 236, 341, ROW_W - 236, 26, ID_HALF)?,
-            TAB_BASIC,
-        ));
-        let keep_aspect =
-            needs_image(on_page(check(|s| s.keep_aspect, MARGIN, 374, COLUMN_W, ID_KEEP_ASPECT)?, TAB_BASIC));
-        let resize_apply = on_page(button(|s| s.apply, COLUMN2_X, 372, COLUMN_W, 26, ID_RESIZE_APPLY)?, TAB_BASIC);
+        let y = y + CONTROL_H + 12;
+        heading(|s| s.resize, y)?;
+        let y = y + LINE_H + 2;
+        let width = needs_image(on_page(b.edit(MARGIN, y, 100, ID_WIDTH, true)?));
+        on_page(b.label("×", MARGIN + 107, y, 14)?);
+        let height = needs_image(on_page(b.edit(MARGIN + 126, y, 100, ID_HEIGHT, true)?));
+        needs_image(on_page(b.button("50%", MARGIN + 236, y, ROW_W - 236, ID_HALF)?));
+        let y = y + ROW_H;
+        let keep_aspect_box = b.check(s.keep_aspect, MARGIN, y, COLUMN_W, ID_KEEP_ASPECT)?;
+        let keep_aspect = needs_image(on_page(keep(keep_aspect_box, |s| s.keep_aspect)));
+        let resize_apply = on_page(button(|s| s.apply, COLUMN2_X, y, COLUMN_W, ID_RESIZE_APPLY)?);
 
         // ==================== TAB 1: Tone · Filter ====================
+        page.set(TAB_TONE);
         let tone_names: [Text; 5] =
             [|s| s.brightness, |s| s.contrast, |s| s.saturation, |s| s.gamma, |s| s.temperature];
         let mut sliders = [HWND::default(); 5];
         let mut values = [HWND::default(); 5];
         for (i, name) in tone_names.into_iter().enumerate() {
-            let y = 46 + 46 * i as i32;
-            on_page(label(name, MARGIN, y, ROW_W - VALUE_W - 6)?, TAB_TONE);
-            values[i] = on_page(value_lbl(VALUE_X, y, VALUE_W)?, TAB_TONE);
-            sliders[i] = needs_image(on_page(slider(y + 18, 24, ID_TONE_SLIDER_BASE + i as i32)?, TAB_TONE));
-            controls::trackbar_init(sliders[i], -100, 100, 10);
+            let (y, id) = (TOP + SLIDER_H * i as i32, ID_TONE_SLIDER_BASE + i as i32);
+            (sliders[i], values[i]) = slider(name, y, id, -100, 100, 10)?;
         }
-        needs_image(on_page(button(|s| s.auto_enhance, MARGIN, 278, COLUMN_W, 26, ID_AUTO_ENHANCE)?, TAB_TONE));
-        needs_image(on_page(button(|s| s.reset_adjustments, COLUMN2_X, 278, COLUMN_W, 26, ID_RESET)?, TAB_TONE));
-
-        on_page(label(|s| s.sharpen, MARGIN, 316, ROW_W - VALUE_W - 6)?, TAB_TONE);
-        let sharpen_value = on_page(value_lbl(VALUE_X, 316, VALUE_W)?, TAB_TONE);
-        let sharpen_slider = needs_image(on_page(slider(334, 24, ID_SHARPEN_SLIDER)?, TAB_TONE));
-        controls::trackbar_init(sharpen_slider, 0, 200, 20);
-
-        on_page(label(|s| s.blur, MARGIN, 368, ROW_W - VALUE_W - 6)?, TAB_TONE);
-        let blur_value = on_page(value_lbl(VALUE_X, 368, VALUE_W)?, TAB_TONE);
-        let blur_slider = needs_image(on_page(slider(386, 24, ID_BLUR_SLIDER)?, TAB_TONE));
-        controls::trackbar_init(blur_slider, 0, (25.0 * BLUR_STEPS_PER_PX) as i32, 4);
+        let y = TOP + 5 * SLIDER_H + 2;
+        needs_image(on_page(button(|s| s.auto_enhance, MARGIN, y, COLUMN_W, ID_AUTO_ENHANCE)?));
+        needs_image(on_page(button(|s| s.reset_adjustments, COLUMN2_X, y, COLUMN_W, ID_RESET)?));
+        let y = y + CONTROL_H + 14;
+        let (sharpen_slider, sharpen_value) = slider(|s| s.sharpen, y, ID_SHARPEN_SLIDER, 0, 200, 20)?;
+        let most_blur = (25.0 * BLUR_STEPS_PER_PX) as i32;
+        let (blur_slider, blur_value) = slider(|s| s.blur, y + SLIDER_H, ID_BLUR_SLIDER, 0, most_blur, 4)?;
 
         // ==================== TAB 2: Cutout ====================
-        on_page(label(|s| s.cutout_hint, MARGIN, 48, ROW_W)?, TAB_CUTOUT);
-        needs_image(on_page(button(|s| s.cutout_auto_border, MARGIN, 76, ROW_W, 28, ID_CUTOUT_AUTO)?, TAB_CUTOUT));
-        let cutout_wand = needs_image(on_page(
-            b.add(w!("BUTTON"), s.cutout_wand_off, push_style, MARGIN, 112, ROW_W, 28, ID_CUTOUT_WAND)?,
-            TAB_CUTOUT,
-        ));
-        on_page(label(|s| s.cutout_tolerance, MARGIN, 154, ROW_W - VALUE_W - 6)?, TAB_CUTOUT);
-        let cutout_tol_value = on_page(value_lbl(VALUE_X, 154, VALUE_W)?, TAB_CUTOUT);
-        let cutout_tol_slider = needs_image(on_page(slider(172, 26, ID_CUTOUT_TOL)?, TAB_CUTOUT));
-        controls::trackbar_init(cutout_tol_slider, 1, 100, 5);
-
-        on_page(label(|s| s.cutout_feather, MARGIN, 206, ROW_W - VALUE_W - 6)?, TAB_CUTOUT);
-        let cutout_feather_value = on_page(value_lbl(VALUE_X, 206, VALUE_W)?, TAB_CUTOUT);
-        let cutout_feather_slider = needs_image(on_page(slider(224, 26, ID_CUTOUT_FEATHER)?, TAB_CUTOUT));
-        controls::trackbar_init(cutout_feather_slider, 0, 10, 1);
-
-        let cutout_contiguous =
-            needs_image(on_page(check(|s| s.cutout_contiguous, MARGIN, 260, ROW_W, ID_CUTOUT_CONTIGUOUS)?, TAB_CUTOUT));
-        let cutout_decontam = needs_image(on_page(
-            check(|s| s.cutout_decontaminate, MARGIN, 288, ROW_W, ID_CUTOUT_DECONTAM)?,
-            TAB_CUTOUT,
-        ));
-        let trim_cutout =
-            needs_image(on_page(button(|s| s.trim_alpha, MARGIN, 322, ROW_W, 28, ID_TRIM_CUTOUT)?, TAB_CUTOUT));
-        on_page(label(|s| s.cutout_brush_tip, MARGIN, 362, ROW_W)?, TAB_CUTOUT);
+        page.set(TAB_CUTOUT);
+        note(|s| s.cutout_hint, TOP)?;
+        let y = TOP + LINE_H + 8;
+        needs_image(on_page(button(|s| s.cutout_auto_border, MARGIN, y, ROW_W, ID_CUTOUT_AUTO)?));
+        let y = y + ROW_H;
+        let cutout_wand = needs_image(on_page(b.button(s.cutout_wand_off, MARGIN, y, ROW_W, ID_CUTOUT_WAND)?));
+        let y = y + CONTROL_H + 14;
+        let (cutout_tol_slider, cutout_tol_value) = slider(|s| s.cutout_tolerance, y, ID_CUTOUT_TOL, 1, 100, 5)?;
+        let y = y + SLIDER_H;
+        let (cutout_feather_slider, cutout_feather_value) =
+            slider(|s| s.cutout_feather, y, ID_CUTOUT_FEATHER, 0, 10, 1)?;
+        let y = y + SLIDER_H;
+        let cutout_contiguous = needs_image(on_page(check(|s| s.cutout_contiguous, y, ID_CUTOUT_CONTIGUOUS)?));
+        let cutout_decontam = needs_image(on_page(check(|s| s.cutout_decontaminate, y + 28, ID_CUTOUT_DECONTAM)?));
+        let y = y + 28 + ROW_H + 4;
+        let trim_cutout = needs_image(on_page(button(|s| s.trim_alpha, MARGIN, y, ROW_W, ID_TRIM_CUTOUT)?));
+        note(|s| s.cutout_brush_tip, y + CONTROL_H + 10)?;
 
         // ==================== TAB 3: Brush ====================
-        on_page(label(|s| s.brush_hint, MARGIN, 48, ROW_W)?, TAB_BRUSH);
-        on_page(label(|s| s.brush_tool_label, MARGIN, 82, 92)?, TAB_BRUSH);
-        let brush_combo = needs_image(on_page(
-            b.add(w!("COMBOBOX"), "", combo_style, MARGIN + 96, 78, ROW_W - 96, 150, ID_BRUSH_COMBO)?,
-            TAB_BRUSH,
-        ));
-        set_combo_items(brush_combo, &brush_labels(s), 0);
-        if themed {
-            theme::theme_control(brush_combo);
-        }
-        on_page(label(|s| s.brush_size, MARGIN, 120, ROW_W - VALUE_W - 6)?, TAB_BRUSH);
-        let brush_radius_value = on_page(value_lbl(VALUE_X, 120, VALUE_W)?, TAB_BRUSH);
-        let brush_radius_slider = needs_image(on_page(slider(138, 26, ID_BRUSH_RADIUS)?, TAB_BRUSH));
-        controls::trackbar_init(brush_radius_slider, 4, 120, 4);
-
+        page.set(TAB_BRUSH);
+        note(|s| s.brush_hint, TOP)?;
+        let y = TOP + LINE_H + 8;
+        on_page(keep(b.label(s.brush_tool_label, MARGIN, y, 92)?, |s| s.brush_tool_label));
+        let brush_combo = needs_image(on_page(b.combo(MARGIN + 96, y, ROW_W - 96, 150, ID_BRUSH_COMBO)?));
+        controls::set_items(brush_combo, &brush_labels(s), 0);
+        let y = y + CONTROL_H + 14;
+        let (brush_radius_slider, brush_radius_value) = slider(|s| s.brush_size, y, ID_BRUSH_RADIUS, 4, 120, 4)?;
+        // what this one sets depends on the brush, so it is not one of the fixed texts
+        let y = y + SLIDER_H;
         let strength_text = strength_label(s, BrushTool::default());
-        let brush_strength_label = on_page(
-            b.add(w!("STATIC"), strength_text, SS_NOPREFIX.0, MARGIN, 174, ROW_W - VALUE_W - 6, 18, 0)?,
-            TAB_BRUSH,
-        );
-        let brush_strength_value = on_page(value_lbl(VALUE_X, 174, VALUE_W)?, TAB_BRUSH);
-        let brush_strength_slider = needs_image(on_page(slider(192, 26, ID_BRUSH_STRENGTH)?, TAB_BRUSH));
+        let brush_strength_label = on_page(b.heading(strength_text, MARGIN, y, ROW_W - VALUE_W - 6)?);
+        let brush_strength_value = on_page(b.value(VALUE_X, y, VALUE_W)?);
+        let brush_strength_slider = needs_image(on_page(b.slider(MARGIN, y + SLIDER_DY, ROW_W, ID_BRUSH_STRENGTH)?));
         controls::trackbar_init(brush_strength_slider, 4, 48, 2);
-
-        let brush_done =
-            needs_image(on_page(button(|s| s.brush_done, MARGIN, 236, ROW_W, 28, ID_BRUSH_DONE)?, TAB_BRUSH));
-        on_page(label(|s| s.brush_pan_tip, MARGIN, 276, ROW_W)?, TAB_BRUSH);
+        let y = y + SLIDER_H + 8;
+        let brush_done = needs_image(on_page(button(|s| s.brush_done, MARGIN, y, ROW_W, ID_BRUSH_DONE)?));
+        note(|s| s.brush_pan_tip, y + CONTROL_H + 10)?;
 
         // ==================== Fixed Bottom Bar ====================
-        let compare = check(|s| s.compare_original, MARGIN, 430, ROW_W, ID_COMPARE)?;
-        let undo = button(|s| s.undo, MARGIN, 458, COLUMN_W, 26, ID_UNDO)?;
-        let redo = button(|s| s.redo, COLUMN2_X, 458, COLUMN_W, 26, ID_REDO)?;
-        label(|s| s.save_quality, MARGIN, 494, 150)?;
-        let quality_value = value_lbl(VALUE_X, 494, VALUE_W)?;
-        let quality = slider(512, 26, ID_QUALITY)?;
+        b.divider(BAR_Y, WIDTH)?;
+        let y = BAR_Y + 8;
+        let compare = check(|s| s.compare_original, y, ID_COMPARE)?;
+        let y = y + 30;
+        let undo = button(|s| s.undo, MARGIN, y, COLUMN_W, ID_UNDO)?;
+        let redo = button(|s| s.redo, COLUMN2_X, y, COLUMN_W, ID_REDO)?;
+        // the quality on one line: its name, the slider, its value
+        let y = y + ROW_H;
+        keep(b.label(s.save_quality, MARGIN, y, 84)?, |s| s.save_quality);
+        let quality = b.slider(MARGIN + 96, y, ROW_W - 96 - 40, ID_QUALITY)?;
         controls::trackbar_init(quality, 1, 100, 5);
-        let save = button(|s| s.save, MARGIN, 548, COLUMN_W, 28, ID_SAVE)?;
-        button(|s| s.save_as, COLUMN2_X, 548, COLUMN_W, 28, ID_SAVE_AS)?;
+        let quality_value = b.value(WIDTH - MARGIN - 28, y + LABEL_DY, 28)?;
+        let y = HEIGHT - MARGIN - CONTROL_H;
+        let save = keep(b.primary(s.save, MARGIN, y, COLUMN_W, ID_SAVE)?, |s| s.save);
+        button(|s| s.save_as, COLUMN2_X, y, COLUMN_W, ID_SAVE_AS)?;
 
         let panel = Panel {
             hwnd,
@@ -588,16 +502,15 @@ pub fn set_language(s: &'static Strings) {
         SYNCING.with(|c| c.set(true));
         controls::set_text(p.hwnd, s.panel_title);
         for (i, title) in TABS.iter().enumerate() {
-            set_tab_title(p.tabs, i, title(s), false);
+            controls::set_tab_title(p.tabs, i, title(s));
         }
-        fit_tabs(p.tabs);
         for (h, text) in &p.texts {
             controls::set_text(*h, text(s));
         }
-        let a_sel = combo_selected(p.aspect_combo).unwrap_or(0);
-        set_combo_items(p.aspect_combo, &aspect_labels(s), a_sel);
-        let b_sel = combo_selected(p.brush_combo).unwrap_or(0);
-        set_combo_items(p.brush_combo, &brush_labels(s), b_sel);
+        let a_sel = controls::selected(p.aspect_combo).unwrap_or(0);
+        controls::set_items(p.aspect_combo, &aspect_labels(s), a_sel);
+        let b_sel = controls::selected(p.brush_combo).unwrap_or(0);
+        controls::set_items(p.brush_combo, &brush_labels(s), b_sel);
         let tool = BrushTool::ALL.get(b_sel).copied().unwrap_or_default();
         controls::set_text(p.brush_strength_label, strength_label(s, tool));
         SYNCING.with(|c| c.set(false));
@@ -631,6 +544,15 @@ fn adjust_text(i: usize, a: &Adjust) -> String {
     }
 }
 
+/// Shows whether the tool a button switches is on: in its text, of `[off, on]`, and in its face.
+fn set_switch(button: HWND, on: bool, texts: [&str; 2]) {
+    let text = texts[usize::from(on)];
+    if controls::text(button) != text {
+        controls::set_text(button, text);
+    }
+    theme::set_role(button, if on { Role::On } else { Role::Plain });
+}
+
 /// Shows `st` and `cx` in the controls without reporting anything back.
 pub fn sync(st: &PanelState, cx: &PanelContext) {
     let s = STRINGS.with(Cell::get);
@@ -655,12 +577,10 @@ pub fn sync(st: &PanelState, cx: &PanelContext) {
         controls::enable(p.trim_basic, has_image && cx.transparent);
         controls::enable(p.trim_cutout, has_image && cx.transparent);
         let a_idx = AspectPreset::ALL.iter().position(|&a| a == st.aspect).unwrap_or(0);
-        if combo_selected(p.aspect_combo) != Some(a_idx) {
-            unsafe {
-                SendMessageW(p.aspect_combo, CB_SETCURSEL, Some(WPARAM(a_idx)), None);
-            }
+        if controls::selected(p.aspect_combo) != Some(a_idx) {
+            controls::select(p.aspect_combo, a_idx);
         }
-        controls::set_text(p.crop_mode, if st.tool == CanvasTool::Crop { s.crop_mode_on } else { s.crop_mode_off });
+        set_switch(p.crop_mode, st.tool == CanvasTool::Crop, [s.crop_mode_off, s.crop_mode_on]);
         controls::enable(p.crop_apply, cx.has_selection);
         let (w, h) = st.resize;
         let shown = |v: u32| if has_image && v > 0 { v.to_string() } else { String::new() };
@@ -692,10 +612,7 @@ pub fn sync(st: &PanelState, cx: &PanelContext) {
         controls::set_text(p.blur_value, &format!("{:.1} px", st.blur_radius));
 
         // Tab 2: Cutout
-        controls::set_text(
-            p.cutout_wand,
-            if st.tool == CanvasTool::MagicWand { s.cutout_wand_on } else { s.cutout_wand_off },
-        );
+        set_switch(p.cutout_wand, st.tool == CanvasTool::MagicWand, [s.cutout_wand_off, s.cutout_wand_on]);
         controls::trackbar_set(p.cutout_tol_slider, i32::from(st.cutout_tolerance));
         controls::set_text(p.cutout_tol_value, &st.cutout_tolerance.to_string());
         controls::trackbar_set(p.cutout_feather_slider, i32::from(st.cutout_feather));
@@ -705,10 +622,8 @@ pub fn sync(st: &PanelState, cx: &PanelContext) {
 
         // Tab 3: Brush
         let b_idx = BrushTool::ALL.iter().position(|&k| k == st.brush_tool).unwrap_or(0);
-        if combo_selected(p.brush_combo) != Some(b_idx) {
-            unsafe {
-                SendMessageW(p.brush_combo, CB_SETCURSEL, Some(WPARAM(b_idx)), None);
-            }
+        if controls::selected(p.brush_combo) != Some(b_idx) {
+            controls::select(p.brush_combo, b_idx);
         }
         controls::trackbar_set(p.brush_radius_slider, st.brush_radius as i32);
         controls::set_text(p.brush_radius_value, &format!("{} px", st.brush_radius));
@@ -746,6 +661,11 @@ fn straighten_action(p: &Panel, degrees: Option<f32>) -> PanelAction {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if THEMED.with(Cell::get)
+        && let Some(r) = theme::message(msg, wp, lp)
+    {
+        return r;
+    }
     let syncing = SYNCING.with(Cell::get);
     match msg {
         WM_COMMAND if !syncing => {
@@ -762,7 +682,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     PANEL.with(|p| p.borrow().as_ref().map(|p| straighten_action(p, Some(0.0))))
                 }
                 (ID_ASPECT_COMBO, CBN_SELCHANGE) => PANEL.with(|p| {
-                    let i = p.borrow().as_ref().and_then(|p| combo_selected(p.aspect_combo))?;
+                    let i = p.borrow().as_ref().and_then(|p| controls::selected(p.aspect_combo))?;
                     AspectPreset::ALL.get(i).copied().map(PanelAction::SetAspect)
                 }),
                 (ID_CROP_MODE, BN_CLICKED) => Some(PanelAction::SetTool(CanvasTool::Crop)),
@@ -796,7 +716,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     Some(PanelAction::CutoutDecontaminate(on))
                 }
                 (ID_BRUSH_COMBO, CBN_SELCHANGE) => PANEL.with(|p| {
-                    let i = p.borrow().as_ref().and_then(|p| combo_selected(p.brush_combo))?;
+                    let i = p.borrow().as_ref().and_then(|p| controls::selected(p.brush_combo))?;
                     BrushTool::ALL.get(i).copied().map(PanelAction::BrushTool)
                 }),
                 (ID_BRUSH_DONE, BN_CLICKED) => Some(PanelAction::SetTool(CanvasTool::Pan)),
@@ -860,7 +780,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     report(PanelAction::BrushRadius(v));
                 } else if bar == p.brush_strength_slider {
                     let v = controls::trackbar_get(p.brush_strength_slider).clamp(4, 48) as u32;
-                    let tool = combo_selected(p.brush_combo).and_then(|i| BrushTool::ALL.get(i).copied());
+                    let tool = controls::selected(p.brush_combo).and_then(|i| BrushTool::ALL.get(i).copied());
                     controls::set_text(p.brush_strength_value, &strength_value(tool.unwrap_or_default(), v));
                     report(PanelAction::BrushStrength(v));
                 } else if bar == p.quality {
@@ -885,22 +805,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 return LRESULT(0);
             }
-            if header.code == NM_CUSTOMDRAW && THEMED.with(Cell::get) {
-                if theme::is_button(header.hwndFrom)
-                    && let Some(r) = unsafe { theme::custom_draw_button(lp) }
-                {
-                    return r;
-                }
-                if theme::is_trackbar(header.hwndFrom)
-                    && let Some(r) = unsafe { theme::custom_draw_trackbar(lp) }
-                {
-                    return r;
-                }
-            }
             LRESULT(0)
-        }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX if THEMED.with(Cell::get) => {
-            theme::ctl_color(msg, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
         }
         WM_CLOSE => {
             report(PanelAction::Closed);
@@ -910,8 +815,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             PANEL.with(|p| {
                 if let Some(p) = p.borrow().as_ref() {
                     SYNCING.with(|c| c.set(true));
-                    p.layout.dpi_changed(hwnd, wp, lp);
-                    fit_tabs(p.tabs);
+                    let dpi = p.layout.dpi_changed(hwnd, wp, lp);
+                    controls::fit_tabs(p.tabs, dpi);
                     SYNCING.with(|c| c.set(false));
                 }
             });
@@ -1020,6 +925,7 @@ mod tests {
             let px = |v: i32| controls::scale(v, dpi);
             for s in [&crate::i18n::KO, &crate::i18n::EN] {
                 let p = create(HWND::default(), dpi, s).expect("edit panel");
+                assert_eq!(theme::primaries(p.hwnd), 1, "one button is filled with the accent");
                 let client = RECT { left: 0, top: 0, right: px(WIDTH), bottom: px(HEIGHT) };
                 let check_w = unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXMENUCHECK, dpi) };
                 for tab in 0..TABS.len() {

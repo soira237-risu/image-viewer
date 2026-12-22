@@ -8,7 +8,7 @@ GPU 드라이버나 무거운 UI 툴킷 없이 순수 Win32 창으로 동작합�
 - **빠른 반응성**: 저해상도 미리보기 우선 표시, 방향 고려 나선형 미리 읽기, GC 없는 일정한 프레임
 - **폭넓은 형식**: JPEG, PNG/APNG, WebP, GIF, AVIF, HEIC, JPEG XL, TIFF, BMP, ICO, QOI, TGA, PNM, DDS, EXR, HDR, SVG, 카메라 RAW, 압축파일(ZIP/CBZ · 7z/CB7), ICC 색 관리
 - **HDR · 광색역 지원**: 10/12비트 PQ·HLG AVIF, PNG `cICP`, Ultra HDR JPEG(게인맵), 부동소수점 이미지(EXR · Radiance HDR · float JPEG XL)의 톤매핑 및 Windows HDR 모니터 하이라이트 출력, Windows 모니터 ICC 프로필 기반 Display P3·Adobe RGB 광색역 색 관리
-- **편집 및 변환**: 회전, 뒤집기, 자르기, 크기 변경, 밝기·대비·채도·감마 보정, 실행 취소/다시 실행, 확장자 바로잡기(`Ctrl+E`), 폴더 [일괄 변환](#일괄-변환)(`Ctrl+B` / `iv convert`)
+- **편집 및 변환**: 회전, 뒤집기, 자르기, 크기 변경, 밝기·대비·채도·감마 보정, 실행 취소/다시 실행, 확장자 바로잡기(`Ctrl+E`), 폴더 [일괄 변환](#일괄-변환)(`Ctrl+B` / `iv convert`), 지금 보는 파일만 같은 옵션으로 변환(`Ctrl+Shift+B`)
 - **Windows 통합**: 무설치 포터블 실행, 연결 프로그램·탐색기 썸네일 원클릭 등록(관리자 권한 불필요), 한국어/English 지원
 
 ## 설치
@@ -25,7 +25,7 @@ zip 안에 포함된 [`install.ps1`](scripts/install.ps1)을 실행하면 관리
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1                  # 푼 zip 설치 또는 최신 버전 업그레이드
-powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.7.1  # 특정 버전 설치
+powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.8.0  # 특정 버전 설치
 powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall       # 제거
 ```
 
@@ -58,7 +58,7 @@ HEIC/HEIF와 RAW는 Windows 이미지 코덱(WIC)을 사용하므로 Microsoft S
 | `Shift+드래그` → `C` | 영역 선택 및 자르기 |
 | `E` / `Ctrl+Z` / `Ctrl+Y` | 편집 패널 / 실행 취소 / 다시 실행 |
 | `Ctrl+S` / `Ctrl+Shift+S` | 저장 / 다른 이름으로 저장 |
-| `Ctrl+B` / `Ctrl+E` | 일괄 변환 창 / 잘못된 확장자 바로잡기 |
+| `Ctrl+B` / `Ctrl+Shift+B` / `Ctrl+E` | 일괄 변환 창 / 이 파일 변환 / 잘못된 확장자 바로잡기 |
 | `D` / `Shift+D` | 두 쪽 보기 / 읽는 방향 전환 |
 | `P` / `.` / `,` | 애니메이션 재생·일시정지 / 프레임 단위 이동 |
 | `F11` / `Ctrl+M` / `F2` / `F1` | 전체 화면 / 메뉴 표시줄 / 설정 / 단축키 도움말 |
@@ -68,6 +68,8 @@ HEIC/HEIF와 RAW는 Windows 이미지 코덱(WIC)을 사용하므로 Microsoft S
 ## 일괄 변환
 
 `Ctrl+B`(또는 우클릭 메뉴 **일괄 변환…**)로 폴더나 압축파일의 이미지를 한꺼번에 변환합니다. 변환 결과 미리 보기, 형식별 세부 설정(AVIF · JPEG XL · PNG), 백그라운드 실행과 중단/이어하기를 지원합니다.
+
+지금 보는 파일 하나만 바꾸려면 `Ctrl+Shift+B`(또는 우클릭 메뉴 **이 파일 변환…**)를 누릅니다. 같은 창이 그 파일 하나로 열려 형식·품질·무손실·긴 변·메타데이터·형식별 세부 설정과 미리 보기를 모두 쓸 수 있고, 결과는 원본 옆(압축파일 안의 페이지는 압축파일이 있는 폴더)에 저장됩니다. 디스크에 있는 파일을 변환하므로 저장하지 않은 편집은 들어가지 않습니다. 편집까지 담으려면 다른 이름으로 저장(`Ctrl+Shift+S`)을 씁니다.
 
 명령줄 도구 `iv.exe`로도 동일한 변환을 실행할 수 있습니다:
 

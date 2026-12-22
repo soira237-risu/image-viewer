@@ -132,6 +132,7 @@ const DEFAULTS: &[(&str, Command)] = &[
     ("Ctrl+Shift+S", Command::FileSaveAs),
     ("Ctrl+E", Command::FileFixExtension),
     ("Ctrl+B", Command::FileBatchConvert),
+    ("Ctrl+Shift+B", Command::FileConvert),
     ("Delete", Command::FileDelete),
     ("Ctrl+C", Command::EditCopyImage),
     ("Ctrl+Alt+C", Command::FileCopyFile),

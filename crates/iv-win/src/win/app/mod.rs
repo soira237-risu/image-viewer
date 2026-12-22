@@ -1333,6 +1333,7 @@ impl App {
             Command::FileSaveAs => self.save_as(None),
             Command::FileFixExtension => self.fix_extension(),
             Command::FileBatchConvert => self.toggle_batch(),
+            Command::FileConvert => self.convert_current(),
             Command::FileDelete => self.delete_current(),
             Command::FileCopyFile => self.copy_file(),
             Command::FileCopyPath => self.copy_path(),

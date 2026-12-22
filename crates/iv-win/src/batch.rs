@@ -212,11 +212,16 @@ pub fn folders(source: &str, out_dir: &str) -> Result<(PathBuf, Option<PathBuf>)
         return Err(FormError::NoSource);
     }
     let source = PathBuf::from(source);
-    if !source.exists() {
+    // a page inside an archive (the image being viewed) is not on disk itself: its archive is
+    let page_of = archive::split(&source).map(|(archive, _)| archive);
+    if !source.exists() && page_of.is_none() {
         return Err(FormError::SourceMissing(source.display().to_string()));
     }
-    let base =
-        if source.is_dir() { source.clone() } else { source.parent().map(Path::to_path_buf).unwrap_or_default() };
+    let base = if source.is_dir() {
+        source.clone()
+    } else {
+        page_of.as_deref().unwrap_or(&source).parent().map(Path::to_path_buf).unwrap_or_default()
+    };
     let out = Some(clean_path(out_dir)).filter(|s| !s.is_empty()).map(|s| {
         let p = PathBuf::from(s);
         if p.is_relative() { base.join(p) } else { p }
@@ -227,7 +232,8 @@ pub fn folders(source: &str, out_dir: &str) -> Result<(PathBuf, Option<PathBuf>)
 /// The conversion `form` describes.
 pub fn plan(form: &Form, encoders: &Encoders) -> Result<BatchPlan, FormError> {
     let (source, out_dir) = folders(&form.source, &form.out_dir)?;
-    if out_dir.is_none() && source.is_file() && archive::is_archive(&source) {
+    let in_archive = (source.is_file() && archive::is_archive(&source)) || archive::split(&source).is_some();
+    if out_dir.is_none() && in_archive {
         return Err(FormError::ArchiveNeedsOutput);
     }
     let encoder = encoders.for_format(form.format).ok_or(FormError::NotWritable(form.format))?;
@@ -281,6 +287,16 @@ pub fn start_folders(current: Option<&Path>) -> (String, String) {
     match archive::split(path) {
         Some((archive, _)) => (text(Some(&archive)), text(archive.parent())),
         None => (text(path.parent()), String::new()),
+    }
+}
+
+/// What the window starts on to convert the image at `current` alone: that file, written next
+/// to it; a page of an archive (which has no folder of its own) goes to the archive's folder.
+pub fn start_file(current: &Path) -> (String, String) {
+    let text = |p: &Path| p.display().to_string();
+    match archive::split(current) {
+        Some((archive, _)) => (text(current), archive.parent().map(text).unwrap_or_default()),
+        None => (text(current), String::new()),
     }
 }
 
@@ -692,6 +708,47 @@ mod tests {
         let page = zip.join("ch1").join("001.png");
         assert_eq!(start_folders(Some(&page)), (zip.display().to_string(), dir.path().display().to_string()));
         assert_eq!(start_folders(None), (String::new(), String::new()));
+    }
+
+    /// "Convert this file": the window starts on the image itself, and the form converts that
+    /// one file, also when it is a page inside an archive.
+    #[test]
+    fn the_window_can_start_on_the_image_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let enc = Encoders::default();
+        let photo = dir.path().join("photos").join("a.jpg");
+        std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        std::fs::write(&photo, b"x").unwrap();
+        let (source, out_dir) = start_file(&photo);
+        assert_eq!((source.as_str(), out_dir.as_str()), (photo.display().to_string().as_str(), ""));
+        let mut f = form(Path::new(&source));
+        f.out_dir = out_dir;
+        let p = plan(&f, &enc).unwrap();
+        assert_eq!((p.inputs.clone(), p.out_dir.clone()), (vec![photo.clone()], None), "written next to it");
+        let listed = iv_pipeline::batch::list(&p.inputs, p.recursive, p.out_dir.as_deref());
+        assert_eq!(listed.found.iter().map(|f| &f.path).collect::<Vec<_>>(), [&photo]);
+        assert_eq!(iv_pipeline::batch::destination(&listed.found[0], &p), photo.with_extension("webp"));
+
+        // an archive's page is not on disk itself: it goes to the archive's folder
+        let zip = dir.path().join("book.cbz");
+        std::fs::write(&zip, b"PK").unwrap();
+        let page = zip.join("ch1").join("001.png");
+        let (source, out_dir) = start_file(&page);
+        assert_eq!((source.clone(), out_dir.clone()), (page.display().to_string(), dir.path().display().to_string()));
+        let mut f = form(Path::new(&source));
+        f.out_dir = out_dir;
+        let p = plan(&f, &enc).unwrap();
+        assert_eq!((p.inputs.clone(), p.out_dir.clone()), (vec![page.clone()], Some(dir.path().to_path_buf())));
+        let listed = iv_pipeline::batch::list(&p.inputs, p.recursive, p.out_dir.as_deref());
+        assert_eq!(listed.found.len(), 1);
+        assert_eq!(iv_pipeline::batch::destination(&listed.found[0], &p), dir.path().join("001.webp"));
+        // a relative output folder is below the archive's folder, and a page needs one
+        assert_eq!(folders(&source, "out"), Ok((page.clone(), Some(dir.path().join("out")))));
+        f.out_dir = String::new();
+        assert_eq!(plan(&f, &enc).unwrap_err(), FormError::ArchiveNeedsOutput);
+        // a page of an archive that is not there is missing, like any file
+        let gone = dir.path().join("gone.zip").join("1.png");
+        assert!(matches!(folders(&gone.display().to_string(), ""), Err(FormError::SourceMissing(_))));
     }
 
     fn item_event(outcome: ItemOutcome) -> BatchEvent {

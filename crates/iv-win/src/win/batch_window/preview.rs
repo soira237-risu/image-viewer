@@ -7,10 +7,10 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BeginPaint, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DIB_RGB_COLORS,
-    DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-    GetSysColor, GetSysColorBrush, HALFTONE, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
-    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
+    BITMAPINFO, BITMAPINFOHEADER, COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, DIB_RGB_COLORS, DT_CALCRECT,
+    DT_CENTER, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, GetSysColor, GetSysColorBrush, HALFTONE, HDC, HGDIOBJ,
+    InvalidateRect, SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits,
+    TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, IDC_ARROW, LoadCursorW, RegisterClassW, WM_ERASEBKGND, WM_PAINT, WM_SETFONT,
@@ -25,7 +25,8 @@ use super::list::selected_row;
 use super::{ROWS, strings, themed, with_window};
 use crate::batch;
 use crate::i18n::fill;
-use crate::win::{UiEvent, controls, post_ui, theme};
+use crate::win::paint::{self, Ink};
+use crate::win::{UiEvent, controls, fields, post_ui, theme};
 
 /// The pane's window class.
 pub(super) const CLASS: PCWSTR = w!("iv-batch-preview");
@@ -88,73 +89,59 @@ pub(super) fn fitted(size: (i32, i32), room: (i32, i32)) -> (i32, i32) {
     (((f64::from(size.0) * scale) as i32).max(1), ((f64::from(size.1) * scale) as i32).max(1))
 }
 
-/// Paints the preview pane: its picture scaled to fit and centred, or its message, in a frame.
-fn paint_pane(hwnd: HWND) {
+/// Paints the preview pane: its picture scaled to fit and centred, or its message, in the frame
+/// every field has.
+fn paint_pane(hwnd: HWND, hdc: HDC, client: &RECT) {
     let (back, line, text) = colours();
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mut client = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client);
-        let brush = CreateSolidBrush(COLORREF(back));
-        FillRect(hdc, &client, brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-        PANE.with(|p| {
-            let p = p.borrow();
-            let (w, h) = p.size;
-            if w > 0 && h > 0 && p.pixels.len() == (w as usize) * (h as usize) * 4 {
-                // inside the frame
-                let (dw, dh) = fitted((w, h), ((client.right - 2).max(1), (client.bottom - 2).max(1)));
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h, // top-down rows
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        ..Default::default()
-                    },
+    let dpi = theme::dpi_of(hwnd);
+    let px = |v: i32| controls::scale(v, dpi);
+    let under = if themed() { theme::palette().window } else { unsafe { GetSysColor(COLOR_BTNFACE) } };
+    paint::rounded(hdc, client, px(fields::RADIUS), Ink { under, fill: back, line, width: px(1).max(1) });
+    PANE.with(|p| unsafe {
+        let p = p.borrow();
+        let (w, h) = p.size;
+        if w > 0 && h > 0 && p.pixels.len() == (w as usize) * (h as usize) * 4 {
+            // inside the frame, clear of its round corners
+            let (dw, dh) = fitted((w, h), pane_room((client.right, client.bottom), dpi));
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down rows
+                    biPlanes: 1,
+                    biBitCount: 32,
                     ..Default::default()
-                };
-                SetStretchBltMode(hdc, HALFTONE);
-                let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                StretchDIBits(
-                    hdc,
-                    (client.right - dw) / 2,
-                    (client.bottom - dh) / 2,
-                    dw,
-                    dh,
-                    0,
-                    0,
-                    w,
-                    h,
-                    Some(p.pixels.as_ptr().cast()),
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-            } else if !p.message.is_empty() {
-                let old = (p.font != 0).then(|| SelectObject(hdc, HGDIOBJ(p.font as *mut _)));
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, COLORREF(text));
-                let mut chars: Vec<u16> = p.message.encode_utf16().collect();
-                let margin = client.right / 12;
-                let mut r = RECT { left: margin, top: 0, right: client.right - margin, bottom: client.bottom };
-                let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
-                let mut measured = r;
-                let height = DrawTextW(hdc, &mut chars, &mut measured, flags | DT_CALCRECT);
-                r.top = ((client.bottom - height) / 2).max(0);
-                DrawTextW(hdc, &mut chars, &mut r, flags);
-                if let Some(old) = old {
-                    SelectObject(hdc, old);
-                }
+                },
+                ..Default::default()
+            };
+            let (x, y) = ((client.right - dw) / 2, (client.bottom - dh) / 2);
+            SetStretchBltMode(hdc, HALFTONE);
+            let _ = SetBrushOrgEx(hdc, 0, 0, None);
+            let pixels = Some(p.pixels.as_ptr().cast());
+            StretchDIBits(hdc, x, y, dw, dh, 0, 0, w, h, pixels, &bmi, DIB_RGB_COLORS, SRCCOPY);
+        } else if !p.message.is_empty() {
+            let old = (p.font != 0).then(|| SelectObject(hdc, HGDIOBJ(p.font as *mut _)));
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(text));
+            let mut chars: Vec<u16> = p.message.encode_utf16().collect();
+            let margin = client.right / 12;
+            let mut r = RECT { left: margin, top: 0, right: client.right - margin, bottom: client.bottom };
+            let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+            let mut measured = r;
+            let height = DrawTextW(hdc, &mut chars, &mut measured, flags | DT_CALCRECT);
+            r.top = ((client.bottom - height) / 2).max(0);
+            DrawTextW(hdc, &mut chars, &mut r, flags);
+            if let Some(old) = old {
+                SelectObject(hdc, old);
             }
-        });
-        let frame = CreateSolidBrush(COLORREF(line));
-        FrameRect(hdc, &client, frame);
-        let _ = DeleteObject(HGDIOBJ(frame.0));
-        let _ = EndPaint(hwnd, &ps);
-    }
+        }
+    });
+}
+
+/// The room for the picture in a pane of `size` pixels at `dpi`.
+fn pane_room(size: (i32, i32), dpi: u32) -> (i32, i32) {
+    let inset = 2 * controls::scale(3, dpi);
+    ((size.0 - inset).max(1), (size.1 - inset).max(1))
 }
 
 extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -165,10 +152,7 @@ extern "system" fn pane_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             PANE.with(|p| p.borrow_mut().font = wp.0 as isize);
             LRESULT(0)
         }
-        WM_PAINT => {
-            paint_pane(hwnd);
-            LRESULT(0)
-        }
+        WM_PAINT => fields::paint_whole(hwnd, |hdc, client| paint_pane(hwnd, hdc, client)),
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }

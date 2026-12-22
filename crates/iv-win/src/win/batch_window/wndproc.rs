@@ -1,12 +1,12 @@
 //! The window procedure: the controls' commands, the waits before listing and previewing, the
-//! list's notifications, the dark look's colours and drawing, and resizing.
+//! list's notifications, and resizing. How the controls look is [`theme::message`]'s.
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Controls::{NM_CUSTOMDRAW, NMHDR};
+use windows::Win32::UI::Controls::NMHDR;
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CBN_SELCHANGE, DefWindowProcW, EN_CHANGE, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, KillTimer,
-    MINMAXINFO, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NOTIFY, WM_SIZE, WM_TIMER,
+    MINMAXINFO, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NOTIFY,
+    WM_SIZE, WM_TIMER,
 };
 
 use super::form::{browse, read_form, request_list, show_options, slot_changed, sync_enabled};
@@ -95,18 +95,9 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     return r;
                 }
             }
-            // buttons and check boxes in the dark look
-            if header.code == NM_CUSTOMDRAW && themed() && theme::is_button(header.hwndFrom) {
-                // SAFETY: an NM_CUSTOMDRAW notification carries an NMCUSTOMDRAW
-                if let Some(r) = unsafe { theme::custom_draw_button(lp) } {
-                    return r;
-                }
-            }
-            LRESULT(0)
-        }
-        // labels, check boxes and fields in the dark look
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN if themed() => {
-            theme::ctl_color(msg, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+            // what every window answers its controls
+            let answer = if themed() { theme::message(msg, wp, lp) } else { None };
+            answer.unwrap_or(LRESULT(0))
         }
         WM_CLOSE => {
             post_ui(UiEvent::BatchClosed);
@@ -147,6 +138,9 @@ pub(super) extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             request_preview();
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        _ => {
+            let answer = if themed() { theme::message(msg, wp, lp) } else { None };
+            answer.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+        }
     }
 }

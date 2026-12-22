@@ -1,12 +1,15 @@
-//! The look of the viewer's own windows (settings, edit panel, help, batch conversion), matching
-//! the viewer: the palette of its design system in dark or light ([`ThemeMode`]), title bars to match,
-//! and buttons, check boxes, sliders and tab titles drawn by the program (the standard ones do
-//! not follow a dark palette). Plain GDI and documented messages: `WM_CTLCOLOR*` for labels and
-//! fields, `NM_CUSTOMDRAW` for buttons, check boxes and sliders (common controls 6, which the
-//! program's manifest asks for), a subclass painting the tab strip. Combo boxes, edit fields and
-//! list views take Windows' own dark theme (`DarkMode_CFD` / `DarkMode_Explorer`, what the file
-//! dialogs and Explorer use) in the dark palette and the standard one in the light palette; a
-//! Windows without the dark theme draws them as before.
+//! The look of the viewer's own windows (settings, edit panel, image info, help, batch
+//! conversion), matching the viewer: the palette of its design system in dark or light
+//! ([`ThemeMode`]), title bars to match, and every control drawn by the program in one shape (the
+//! standard ones do not follow a dark palette, and each has a border of its own). Plain GDI and
+//! documented messages: `WM_CTLCOLOR*` for labels and fields, `NM_CUSTOMDRAW` for buttons, check
+//! boxes, sliders and list rows (common controls 6, which the program's manifest asks for),
+//! `WM_DRAWITEM` for the rows of drop-down lists, and a subclass painting the tab strip. The
+//! frames of fields and lists are in [`super::fields`], the shapes themselves in [`super::paint`].
+//! Only scroll bars take a theme of Windows' (`DarkMode_Explorer` in the dark palette).
+//!
+//! A window asks [`message`] first for everything its controls send it, so a control looks the
+//! same in all of them.
 //!
 //! The palette in use is kept per thread (every window lives on the UI thread) and can change
 //! while windows are open: [`set_mode`] or [`refresh_system`] picks it, then each window calls
@@ -23,36 +26,37 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontIndirectW, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS,
-    DT_HIDEPREFIX, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetStockObject, GetWindowDC, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, NULL_BRUSH, PAINTSTRUCT, PS_SOLID,
-    Polyline, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, RoundRect, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    ClientToScreen, CreateFontIndirectW, CreateSolidBrush, DC_BRUSH, DT_CENTER, DT_END_ELLIPSIS, DT_HIDEPREFIX,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FillRect, GetStockObject, GetWindowDC, HBRUSH, HDC,
+    HFONT, HGDIOBJ, InvalidateRect, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC,
+    SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::{
-    BST_CHECKED, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT,
-    CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, COMBOBOXINFO, DRAWITEMSTRUCT, GetComboBoxInfo, LVM_GETHEADER,
-    LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, ODS_DISABLED, ODS_GRAYED,
-    ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED, PBM_SETBARCOLOR, PBM_SETBKCOLOR, SetWindowTheme,
-    TBCD_CHANNEL, TBCD_THUMB, TBCD_TICS, TBM_GETRANGEMAX, TBM_GETRANGEMIN, TCIF_TEXT, TCITEMW, TCM_GETCURSEL,
-    TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW,
+    BST_CHECKED, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_DODEFAULT, CDRF_SKIPDEFAULT,
+    DRAWITEMSTRUCT, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMCUSTOMDRAW_DRAW_STATE_FLAGS, NMHDR, NMLVCUSTOMDRAW, ODS_DISABLED,
+    ODS_GRAYED, ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED, ODT_COMBOBOX, TBM_GETRANGEMAX, TBM_GETRANGEMIN,
+    TCHITTESTINFO, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW, TCM_HITTEST,
+    WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi, SystemParametersInfoForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetFocus, IsWindowEnabled};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, EnumChildWindows,
-    GCLP_HBRBACKGROUND, GWL_STYLE, GetClassNameW, GetClientRect, GetMenu, GetMenuBarInfo, GetMenuItemInfoW,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, HMENU, MENUBARINFO, MENUITEMINFOW, MIIM_STRING, NONCLIENTMETRICSW,
-    OBJID_MENU, SM_CXMENUCHECK, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageW, SetClassLongPtrW, SystemParametersInfoW, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_GETFONT, WM_NOTIFY, WM_PAINT, WS_HSCROLL, WS_VSCROLL,
+    GCLP_HBRBACKGROUND, GWL_STYLE, GWLP_USERDATA, GetClassNameW, GetClientRect, GetMenu, GetMenuBarInfo,
+    GetMenuItemInfoW, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextW, HMENU, MENUBARINFO,
+    MENUITEMINFOW, MIIM_STRING, NONCLIENTMETRICSW, OBJID_MENU, SM_CXMENUCHECK, SPI_GETHIGHCONTRAST,
+    SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW,
+    SystemParametersInfoW, WM_CAPTURECHANGED, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+    WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND, WM_GETFONT, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NOTIFY, WM_PAINT, WM_SETFOCUS,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR, w};
 
-use super::controls;
+use super::paint::{self, Ink};
+use super::{controls, fields};
 use crate::settings::ThemeMode;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -93,26 +97,32 @@ pub struct Palette {
     pub button_hot: u32,
     /// A button held down, an open menu bar title.
     pub button_pressed: u32,
-    /// `line`: outlines of buttons and boxes, the line under the tab strip. Firmer than a
-    /// hairline on a web page: GDI draws it one pixel wide and not anti-aliased.
+    /// `line`: outlines of buttons and fields, the lines between the parts of a window. Firm
+    /// enough to be seen one pixel wide.
     pub border: u32,
     /// `ink`.
     pub text: u32,
-    /// `faint`: text of controls that are turned off, and of the tabs not chosen.
+    /// `muted`: text beside or under other text: hints, units, the values of sliders, column
+    /// titles, the tabs not chosen.
+    pub muted: u32,
+    /// `faint`: text of controls that are turned off, the labels of the info window's cards, the
+    /// outline of an empty check box.
     pub text_dim: u32,
+    /// `danger-ink`: text saying that something failed.
+    pub danger: u32,
     /// `accent`: a ticked box, slider fills and the ring of a slider thumb, the frame of the
-    /// focused control.
+    /// focused control, the button of what a window is for.
     pub accent: u32,
-    /// `accent-hover`: the ring of the hovered or dragged slider thumb. A tenth of the way to
-    /// white in the dark look and to black in the light one, so it stands out from the window
-    /// either way.
+    /// `accent-hover`: that button and the ring of a slider thumb under the pointer. A tenth of
+    /// the way to white in the dark look and to black in the light one, so it stands out from
+    /// the window either way.
     pub accent_light: u32,
-    /// `accent-soft`: the chosen tab. The accent at a low strength over the window, mixed here
-    /// because GDI has no alpha.
+    /// `accent-soft`: what is chosen, a tab or a row of a list, and a switch that is on. The
+    /// accent at a low strength over the window, mixed here because GDI has no alpha.
     pub accent_soft: u32,
-    /// Unfilled slider rail.
+    /// Unfilled rail of a slider or a progress bar.
     pub track: u32,
-    /// `on-accent`: what is drawn on the accent, the tick of a ticked box.
+    /// `on-accent`: what is drawn on the accent, the tick of a ticked box or a button's text.
     pub on_accent: u32,
 }
 
@@ -132,7 +142,9 @@ pub const DARK: Palette = Palette {
     button_pressed: mix(DARK_NEUTRAL, DARK_INK, 185),
     border: mix(DARK_NEUTRAL, DARK_INK, 180),
     text: DARK_INK,
+    muted: rgb(169, 169, 171),
     text_dim: rgb(139, 139, 141),
+    danger: rgb(214, 162, 156),
     accent: DARK_ACCENT,
     accent_light: mix(DARK_ACCENT, rgb(255, 255, 255), 100),
     accent_soft: mix(mix(DARK_NEUTRAL, DARK_INK, 45), DARK_ACCENT, 180),
@@ -155,7 +167,9 @@ pub const LIGHT: Palette = Palette {
     button_pressed: mix(LIGHT_NEUTRAL, LIGHT_INK, 170),
     border: mix(LIGHT_NEUTRAL, LIGHT_INK, 200),
     text: LIGHT_INK,
+    muted: rgb(87, 87, 88),
     text_dim: rgb(115, 115, 117),
+    danger: rgb(126, 68, 62),
     accent: LIGHT_ACCENT,
     accent_light: mix(LIGHT_ACCENT, rgb(0, 0, 0), 100),
     accent_soft: mix(mix(LIGHT_NEUTRAL, LIGHT_INK, 35), LIGHT_ACCENT, 130),
@@ -174,6 +188,10 @@ thread_local! {
     static FIELD_BRUSH_LIGHT: Cell<isize> = const { Cell::new(0) };
     /// Cached menu-bar font and the DPI it was created for (`WM_UAHDRAWMENUITEM`).
     static MENU_FONT: Cell<(u32, isize)> = const { Cell::new((0, 0)) };
+    /// The tab strip the pointer was last over, and the title it is on (-1: none).
+    static HOT_TAB: Cell<(isize, i32)> = const { Cell::new((0, -1)) };
+    /// The slider whose thumb is under the pointer (0: none).
+    static HOT_SLIDER: Cell<isize> = const { Cell::new(0) };
 }
 
 /// Whether Windows' apps are set to dark (Settings > Personalisation > Colours > "Choose your
@@ -454,7 +472,7 @@ fn menu_font(dpi: u32) -> HFONT {
     })
 }
 
-/// Colours for a dark menu-bar item from its `DRAWITEMSTRUCT::itemState` flags: `(back, text)`.
+/// Colours for a menu-bar item from its `DRAWITEMSTRUCT::itemState` flags: `(back, text)`.
 fn menu_bar_item_colours(state: u32, p: Palette) -> (u32, u32) {
     let selected = state & ODS_SELECTED.0 != 0;
     let hot = state & ODS_HOTLIGHT.0 != 0;
@@ -471,13 +489,13 @@ fn menu_bar_item_colours(state: u32, p: Palette) -> (u32, u32) {
 }
 
 /// Handles `WM_UAHDRAWMENU` / `WM_UAHDRAWMENUITEM` to paint the main window's menu bar in the
-/// dark palette. In light mode or high contrast mode, returns `None` so Windows paints its native
-/// menu bar unchanged.
+/// palette in use. In high contrast mode, returns `None` so Windows paints its native menu bar
+/// unchanged.
 pub fn menu_bar_message(hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if msg != WM_UAHDRAWMENU && msg != WM_UAHDRAWMENUITEM {
         return None;
     }
-    if !enabled() || !is_dark() || lp.0 == 0 {
+    if !enabled() || lp.0 == 0 {
         return None;
     }
     let p = palette();
@@ -521,15 +539,8 @@ pub fn menu_bar_message(hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option
             let state = udmi.dis.itemState.0;
             let (back, text) = menu_bar_item_colours(state, p);
             let hdc = udmi.um.hdc;
-            if back == p.window {
-                FillRect(hdc, &udmi.dis.rcItem, window_brush());
-            } else {
-                let b = CreateSolidBrush(COLORREF(back));
-                FillRect(hdc, &udmi.dis.rcItem, b);
-                let _ = DeleteObject(HGDIOBJ(b.0));
-            }
-            let dpi = GetDpiForWindow(hwnd).max(96);
-            let font = menu_font(dpi);
+            paint::fill(hdc, &udmi.dis.rcItem, back);
+            let font = menu_font(dpi_of(hwnd));
             let old_font = (!font.is_invalid()).then(|| SelectObject(hdc, HGDIOBJ(font.0)));
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, COLORREF(text));
@@ -549,9 +560,9 @@ pub fn menu_bar_message(hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option
 }
 
 /// Paints over the bright 1-logical-pixel separator line `DefWindowProcW` draws directly below
-/// a visible menu bar during `WM_NCPAINT` and `WM_NCACTIVATE` when the dark palette is active.
+/// a visible menu bar during `WM_NCPAINT` and `WM_NCACTIVATE`.
 pub fn paint_menu_bar_bottom_line(hwnd: HWND) {
-    if !enabled() || !is_dark() {
+    if !enabled() {
         return;
     }
     unsafe {
@@ -578,85 +589,93 @@ pub fn paint_menu_bar_bottom_line(hwnd: HWND) {
     }
 }
 
-/// Gives a combo box (and its drop-down list) or a single-line edit field the palette's theme:
-/// Windows' dark one in the dark palette, the standard one in the light palette.
-pub fn theme_control(hwnd: HWND) {
-    let dark = is_dark();
+/// What a control is for, where its class does not say. Kept in the control itself (its
+/// `GWLP_USERDATA`, which Windows leaves to the program), so whoever draws it can ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(isize)]
+pub enum Role {
+    /// A button, label or box like any other.
+    Plain = 0,
+    /// The button of what the window is for, filled with the accent: one in a window.
+    Primary = 1,
+    /// A button that switches something, while it is on.
+    On = 2,
+    /// A label beside or under another: a hint, a unit, a value.
+    Muted = 3,
+    /// An empty label drawn as a line between two parts of a window.
+    Line = 4,
+}
+
+/// Gives a control its [`Role`] (repainting it when that is new).
+pub fn set_role(hwnd: HWND, role: Role) {
     unsafe {
-        let _ = SetWindowTheme(hwnd, if dark { w!("DarkMode_CFD") } else { PCWSTR::null() }, PCWSTR::null());
-        let mut info = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
-        if GetComboBoxInfo(hwnd, &mut info).is_ok() && !info.hwndList.is_invalid() {
-            let list = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
-            let _ = SetWindowTheme(info.hwndList, list, PCWSTR::null());
+        if SetWindowLongPtrW(hwnd, GWLP_USERDATA, role as isize) != role as isize {
+            let _ = InvalidateRect(Some(hwnd), None, true);
         }
     }
 }
 
-/// Gives a scrollable multi-line edit field Windows' dark scroll bars in the dark palette and
-/// standard Explorer scroll bars in the light palette (`DarkMode_CFD` leaves scroll bars light).
-pub fn theme_scroll_edit(hwnd: HWND) {
-    let dark = is_dark();
-    unsafe {
-        let _ = SetWindowTheme(hwnd, if dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, PCWSTR::null());
+fn role_of(hwnd: HWND) -> Role {
+    match unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } {
+        1 => Role::Primary,
+        2 => Role::On,
+        3 => Role::Muted,
+        4 => Role::Line,
+        _ => Role::Plain,
     }
 }
 
-/// Gives a report list view the palette: its rows, scroll bars and header (whose titles are
-/// drawn in the palette's text colour: the header's own dark theme leaves them black).
-pub fn theme_list_view(list: HWND) {
-    let p = palette();
-    let dark = is_dark();
-    unsafe {
-        let _ = SetWindowTheme(list, if dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, PCWSTR::null());
-        SendMessageW(list, LVM_SETBKCOLOR, None, Some(LPARAM(p.field as isize)));
-        SendMessageW(list, LVM_SETTEXTBKCOLOR, None, Some(LPARAM(p.field as isize)));
-        SendMessageW(list, LVM_SETTEXTCOLOR, None, Some(LPARAM(p.text as isize)));
-        let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut _);
-        if !header.is_invalid() {
-            let theme = if dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") };
-            let _ = SetWindowTheme(header, theme, PCWSTR::null());
-        }
-        // the header reports its drawing to the list, not to the window
-        let _ = SetWindowSubclass(list, Some(list_view_proc), 2, 0);
+/// How many controls of the window `hwnd` are its [`Role::Primary`].
+#[cfg(test)]
+pub fn primaries(hwnd: HWND) -> usize {
+    use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT, GetWindow};
+    let mut next = unsafe { GetWindow(hwnd, GW_CHILD) }.ok();
+    let mut found = 0;
+    while let Some(h) = next {
+        found += usize::from(role_of(h) == Role::Primary);
+        next = unsafe { GetWindow(h, GW_HWNDNEXT) }.ok();
     }
+    found
 }
 
-/// Gives a classic (unthemed) progress bar the palette's accent on its field colour.
-pub fn theme_progress(bar: HWND) {
-    let p = palette();
-    unsafe {
-        SendMessageW(bar, PBM_SETBARCOLOR, None, Some(LPARAM(p.accent as isize)));
-        SendMessageW(bar, PBM_SETBKCOLOR, None, Some(LPARAM(p.field as isize)));
-    }
+/// The DPI `hwnd` is shown at.
+pub fn dpi_of(hwnd: HWND) -> u32 {
+    unsafe { GetDpiForWindow(hwnd) }.max(96)
 }
 
-fn class_of(hwnd: HWND) -> String {
-    let mut class = [0u16; 64];
+/// Whether `hwnd` is of the window class `name` (ASCII, in any case).
+fn is_class(hwnd: HWND, name: &str) -> bool {
+    let mut class = [0u16; 32];
     let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
-    String::from_utf16_lossy(&class[..n])
+    n == name.len()
+        && class[..n].iter().zip(name.bytes()).all(|(a, b)| u8::try_from(*a).is_ok_and(|a| a.eq_ignore_ascii_case(&b)))
+}
+
+/// Whether `hwnd` is a button control (push button or check box).
+#[cfg(test)]
+pub fn is_button(hwnd: HWND) -> bool {
+    is_class(hwnd, "button")
+}
+
+/// Whether `hwnd` is a trackbar (slider).
+#[cfg(test)]
+pub fn is_trackbar(hwnd: HWND) -> bool {
+    is_class(hwnd, "msctls_trackbar32")
 }
 
 unsafe extern "system" fn retheme_child(child: HWND, _: LPARAM) -> BOOL {
-    match class_of(child).to_ascii_lowercase().as_str() {
-        "edit" => {
-            let style = unsafe { GetWindowLongW(child, GWL_STYLE) } as u32;
-            if style & (WS_VSCROLL.0 | WS_HSCROLL.0) != 0 {
-                theme_scroll_edit(child);
-            } else {
-                theme_control(child);
-            }
-        }
-        "combobox" => theme_control(child),
-        "syslistview32" => theme_list_view(child),
-        "msctls_progress32" => theme_progress(child),
+    match () {
+        _ if is_class(child, "edit") => fields::theme_scroll_bars(child),
+        _ if is_class(child, "combobox") => fields::theme_combo(child),
+        _ if is_class(child, "syslistview32") => fields::theme_list_view(child),
         _ => {}
     }
     BOOL(1)
 }
 
 /// Brings an open window of the viewer's look into the palette in use (after [`set_mode`] or
-/// [`refresh_system`] changed it): its chrome and background, the themes of its fields, lists
-/// and progress bars, and a repaint of all of it, frame included.
+/// [`refresh_system`] changed it): its chrome and background, the colours of its lists and
+/// scroll bars, and a repaint of all of it, frames included.
 pub fn refresh_window(hwnd: HWND, backdrop: Backdrop) {
     if hwnd.is_invalid() {
         return;
@@ -668,61 +687,63 @@ pub fn refresh_window(hwnd: HWND, backdrop: Backdrop) {
     }
 }
 
-unsafe extern "system" fn list_view_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-    _id: usize,
-    _data: usize,
-) -> LRESULT {
-    if msg == WM_NOTIFY {
-        // SAFETY: WM_NOTIFY carries an NMHDR
-        let header = unsafe { &*(lp.0 as *const NMHDR) };
-        let from_header = unsafe { SendMessageW(hwnd, LVM_GETHEADER, None, None) }.0 == header.hwndFrom.0 as isize;
-        if from_header && header.code == NM_CUSTOMDRAW {
-            // SAFETY: an NM_CUSTOMDRAW notification carries an NMCUSTOMDRAW
-            let cd = unsafe { &*(lp.0 as *const NMCUSTOMDRAW) };
-            if cd.dwDrawStage == CDDS_PREPAINT {
-                return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+/// Answers what a window of the viewer's look is asked by its controls: their colours
+/// (`WM_CTLCOLOR*`), the drawing of buttons, check boxes, sliders and list rows
+/// (`NM_CUSTOMDRAW`) and the rows of drop-down lists (`WM_DRAWITEM`). `None`: some other message,
+/// left to the window. Every window's procedure asks here first, so a control looks the same
+/// wherever it is.
+pub fn message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_DRAWITEM => {
+            // SAFETY: WM_DRAWITEM carries a DRAWITEMSTRUCT
+            let kind = unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) }.CtlType;
+            // SAFETY: as above, from a combo box
+            (kind == ODT_COMBOBOX).then(|| unsafe { fields::draw_combo_item(lp) })
+        }
+        WM_NOTIFY => {
+            // SAFETY: WM_NOTIFY carries an NMHDR
+            let header = unsafe { &*(lp.0 as *const NMHDR) };
+            if header.code != NM_CUSTOMDRAW {
+                return None;
             }
-            if cd.dwDrawStage == CDDS_ITEMPREPAINT {
-                unsafe { SetTextColor(cd.hdc, COLORREF(palette().text)) };
-                return LRESULT(CDRF_DODEFAULT as isize);
+            // SAFETY: an NM_CUSTOMDRAW notification carries an NMCUSTOMDRAW, a list view's an
+            // NMLVCUSTOMDRAW
+            match header.hwndFrom {
+                h if is_class(h, "button") => unsafe { custom_draw_button(lp) },
+                h if is_class(h, "syslistview32") => {
+                    Some(fields::list_row(unsafe { &*(lp.0 as *const NMLVCUSTOMDRAW) }, None))
+                }
+                _ => None,
             }
         }
+        _ => ctl_color(msg, wp, lp),
     }
-    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
-/// Whether `hwnd` is a button control (push button or check box): the children [`custom_draw_button`] draws.
-pub fn is_button(hwnd: HWND) -> bool {
-    let mut class = [0u16; 16];
-    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
-    String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("button")
-}
-
-/// Whether `hwnd` is a trackbar (slider): the children [`custom_draw_trackbar`] draws.
-pub fn is_trackbar(hwnd: HWND) -> bool {
-    let mut class = [0u16; 32];
-    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
-    String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("msctls_trackbar32")
-}
-
-/// The answer to a `WM_CTLCOLOR*` message from a child: light text on the window's background
-/// (labels, check boxes) or on the field colour (edit fields, drop-down lists). `None` for other
-/// messages.
-pub fn ctl_color(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+/// The answer to a `WM_CTLCOLOR*` message from a child: the palette's text on the window's
+/// background (labels, check boxes) or on the field colour (edit fields, drop-down lists).
+/// `None` for other messages.
+fn ctl_color(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if !matches!(msg, WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
+        return None;
+    }
     let hdc = HDC(wp.0 as *mut _);
     let child = HWND(lp.0 as *mut _);
     let enabled = unsafe { IsWindowEnabled(child) }.as_bool();
+    let role = if msg == WM_CTLCOLORSTATIC { role_of(child) } else { Role::Plain };
     let p = palette();
-    let text = if enabled { p.text } else { p.text_dim };
-    let (back, brush) = match msg {
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => (p.window, window_brush()),
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => (p.field, field_brush()),
-        _ => return None,
+    if role == Role::Line {
+        unsafe { SetDCBrushColor(hdc, COLORREF(p.border)) };
+        return Some(LRESULT(unsafe { GetStockObject(DC_BRUSH) }.0 as isize));
+    }
+    let text = match () {
+        _ if !enabled => p.text_dim,
+        _ if role == Role::Muted => p.muted,
+        _ => p.text,
     };
+    // a field that only shows its text asks as a label does
+    let field = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) || enabled && is_class(child, "edit");
+    let (back, brush) = if field { (p.field, field_brush()) } else { (p.window, window_brush()) };
     unsafe {
         SetTextColor(hdc, COLORREF(text));
         SetBkColor(hdc, COLORREF(back));
@@ -753,22 +774,26 @@ fn draw_text(hdc: HDC, hwnd: HWND, text: &mut [u16], r: &mut RECT, colour: u32, 
     }
 }
 
-/// A rounded rectangle filled with `fill` (`None`: not filled), outlined in `line`.
-fn rounded(hdc: HDC, r: &RECT, fill: Option<u32>, line: u32, radius: i32, width: i32) {
-    unsafe {
-        let pen = CreatePen(PS_SOLID, width.max(1), COLORREF(line));
-        let fill_brush = fill.map(|c| CreateSolidBrush(COLORREF(c)));
-        let brush = fill_brush.map_or(HGDIOBJ(GetStockObject(NULL_BRUSH).0), |b| HGDIOBJ(b.0));
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let old_brush = SelectObject(hdc, brush);
-        let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        if let Some(b) = fill_brush {
-            let _ = DeleteObject(HGDIOBJ(b.0));
+/// How a push button is drawn: its face, its outline and its text.
+fn button_colours(p: Palette, role: Role, state: NMCUSTOMDRAW_DRAW_STATE_FLAGS) -> (u32, u32, u32) {
+    let (hot, pressed) = (state.contains(CDIS_HOT), state.contains(CDIS_SELECTED));
+    match role {
+        _ if state.contains(CDIS_DISABLED) => (p.window, p.border, p.text_dim),
+        Role::Primary => {
+            let fill = if hot && !pressed { p.accent_light } else { p.accent };
+            (fill, fill, p.on_accent)
         }
+        Role::On if !hot && !pressed => (p.accent_soft, p.accent, p.text),
+        _ if pressed => (p.button_pressed, p.border, p.text),
+        _ if hot => (p.button_hot, if role == Role::On { p.accent } else { p.border }, p.text),
+        _ => (p.button, p.border, p.text),
     }
+}
+
+/// The outline of a control with the focus: the accent, or the ink around what is filled with
+/// the accent.
+fn focus_line(p: Palette, fill: u32) -> u32 {
+    if fill == p.accent || fill == p.accent_light { p.text } else { p.accent }
 }
 
 /// Draws a push button or a check box in the palette in use, answering its `NM_CUSTOMDRAW`; other
@@ -776,7 +801,7 @@ fn rounded(hdc: HDC, r: &RECT, fill: Option<u32>, line: u32, radius: i32, width:
 ///
 /// # Safety
 /// `lp` is the `NMCUSTOMDRAW` of an `NM_CUSTOMDRAW` notification.
-pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
+unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
     let cd = unsafe { &*(lp.0 as *const NMCUSTOMDRAW) };
     if cd.dwDrawStage != CDDS_PREPAINT {
         return Some(LRESULT(CDRF_DODEFAULT as isize));
@@ -784,173 +809,68 @@ pub unsafe fn custom_draw_button(lp: LPARAM) -> Option<LRESULT> {
     let hwnd = cd.hdr.hwndFrom;
     let kind = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & BS_TYPEMASK;
     let state = cd.uItemState;
-    let (hot, pressed, disabled, focused) = (
-        state.contains(CDIS_HOT),
-        state.contains(CDIS_SELECTED),
-        state.contains(CDIS_DISABLED),
-        state.contains(CDIS_FOCUS),
-    );
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let (disabled, focused) = (state.contains(CDIS_DISABLED), state.contains(CDIS_FOCUS));
+    let dpi = dpi_of(hwnd);
     let px = |v: i32| controls::scale(v, dpi);
     let hdc = cd.hdc;
     let rc = cd.rc;
     let p = palette();
-    unsafe { FillRect(hdc, &rc, window_brush()) };
     let mut text = text_of(hwnd);
-    let colour = if disabled { p.text_dim } else { p.text };
     match kind {
         k if k == BS_PUSHBUTTON || k == BS_DEFPUSHBUTTON => {
-            let fill = match () {
-                _ if disabled => p.window,
-                _ if pressed => p.button_pressed,
-                _ if hot => p.button_hot,
-                _ => p.button,
-            };
-            let line = if focused { p.accent } else { p.border };
-            let inner = RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 };
-            rounded(hdc, &inner, Some(fill), line, px(6), if focused { px(2) } else { 1 });
-            let mut r = inner;
-            draw_text(hdc, hwnd, &mut text, &mut r, colour, true);
+            let (fill, line, ink) = button_colours(p, role_of(hwnd), state);
+            let line = if focused { focus_line(p, fill) } else { line };
+            let width = if focused { px(2) } else { px(1).max(1) };
+            paint::rounded(hdc, &rc, px(fields::RADIUS), Ink { under: p.window, fill, line, width });
+            let mut r = rc;
+            draw_text(hdc, hwnd, &mut text, &mut r, ink, true);
         }
         k if k == BS_AUTOCHECKBOX || k == BS_CHECKBOX => {
+            paint::fill(hdc, &rc, p.window);
             let checked = unsafe { SendMessageW(hwnd, BM_GETCHECK, None, None) }.0 as u32 == BST_CHECKED.0;
+            let hot = state.contains(CDIS_HOT) || state.contains(CDIS_SELECTED);
             // the box is as wide as Windows' own, so labels keep the room they had
             let side = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, dpi) }.max(px(13));
-            let top = rc.top + (rc.bottom - rc.top - side) / 2;
-            let bx = RECT { left: rc.left + 1, top, right: rc.left + 1 + side - 2, bottom: top + side - 2 };
+            let top = rc.top + (rc.bottom - rc.top - side + 1) / 2;
+            let bx = RECT { left: rc.left, top, right: rc.left + side - 1, bottom: top + side - 1 };
             let (fill, line) = match () {
-                _ if disabled => (None, p.text_dim),
-                _ if checked => (Some(p.accent), p.accent),
-                _ if hot || pressed => (Some(p.button_hot), p.text_dim),
-                // the light look needs a firmer outline for an empty box to read as one
-                _ => (Some(p.field), if is_dark() { p.border } else { p.text_dim }),
+                _ if disabled => (p.window, p.border),
+                _ if checked && hot => (p.accent_light, p.accent_light),
+                _ if checked => (p.accent, p.accent),
+                _ if hot => (p.button_hot, p.text_dim),
+                _ => (p.field, p.text_dim),
             };
-            rounded(hdc, &bx, fill, line, px(4), 1);
+            let line = if focused { focus_line(p, fill) } else { line };
+            let width = if focused { px(2) } else { px(1).max(1) };
+            paint::rounded(hdc, &bx, px(4), Ink { under: p.window, fill, line, width });
             if checked {
-                let (w, h) = (bx.right - bx.left, bx.bottom - bx.top);
-                let tick = [
-                    POINT { x: bx.left + w * 22 / 100, y: bx.top + h * 52 / 100 },
-                    POINT { x: bx.left + w * 42 / 100, y: bx.top + h * 72 / 100 },
-                    POINT { x: bx.left + w * 78 / 100, y: bx.top + h * 30 / 100 },
-                ];
-                unsafe {
-                    let pen = CreatePen(PS_SOLID, px(2), COLORREF(p.on_accent));
-                    let old = SelectObject(hdc, HGDIOBJ(pen.0));
-                    let _ = Polyline(hdc, &tick);
-                    SelectObject(hdc, old);
-                    let _ = DeleteObject(HGDIOBJ(pen.0));
-                }
+                let inner = RECT {
+                    left: bx.left + px(2),
+                    top: bx.top + px(2),
+                    right: bx.right - px(2),
+                    bottom: bx.bottom - px(2),
+                };
+                let (w, h) = ((inner.right - inner.left) as f32, (inner.bottom - inner.top) as f32);
+                let tick = [(0.14, 0.52), (0.40, 0.77), (0.86, 0.24)].map(|(x, y)| (w * x, h * y));
+                let ink = if disabled { p.text_dim } else { p.on_accent };
+                paint::stroke(hdc, &inner, fill, ink, 1.7 * dpi as f32 / 96.0, &tick);
             }
             let mut r = RECT { left: rc.left + side + px(5), ..rc };
-            draw_text(hdc, hwnd, &mut text, &mut r, colour, false);
-            if focused {
-                // a thin accent line under the label marks the focus
-                let line = RECT { left: r.left, top: rc.bottom - px(2), right: rc.right, bottom: rc.bottom - px(1) };
-                let b = unsafe { CreateSolidBrush(COLORREF(p.accent)) };
-                unsafe {
-                    FillRect(hdc, &line, b);
-                    let _ = DeleteObject(HGDIOBJ(b.0));
-                }
-            }
+            draw_text(hdc, hwnd, &mut text, &mut r, if disabled { p.text_dim } else { p.text }, false);
         }
         _ => return Some(LRESULT(CDRF_DODEFAULT as isize)),
     }
     Some(LRESULT(CDRF_SKIPDEFAULT as isize))
 }
 
-/// Draws a trackbar (slider) in the palette in use: a thin rounded rail with an accent fill (from
-/// zero on signed ranges like -100..100, or from the left end on positive ranges) and a circular
-/// thumb, the field colour ringed in the accent. Both reach outside the rectangle the control
-/// repaints when its thumb moves, so a trackbar drawn here also needs [`slider`].
+/// Draws a trackbar in the palette in use from then on: a thin rounded rail with an accent fill
+/// (from zero on signed ranges like -100..100, or from the left end on positive ranges) and a
+/// circular thumb, the field colour ringed in the accent.
 ///
-/// # Safety
-/// `lp` is the `NMCUSTOMDRAW` of an `NM_CUSTOMDRAW` notification from a trackbar.
-pub unsafe fn custom_draw_trackbar(lp: LPARAM) -> Option<LRESULT> {
-    let cd = unsafe { &*(lp.0 as *const NMCUSTOMDRAW) };
-    let hwnd = cd.hdr.hwndFrom;
-    let hdc = cd.hdc;
-    match cd.dwDrawStage {
-        // Nothing is filled here: the control fills its own background (the parent's
-        // `WM_CTLCOLORSTATIC` brush), and a fill of the whole control at this stage left the
-        // slider blank when it was repainted with nothing moved (seen with the common controls 5
-        // the tests run with).
-        CDDS_PREPAINT => Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize)),
-        CDDS_ITEMPREPAINT => {
-            let enabled = unsafe { IsWindowEnabled(hwnd) }.as_bool();
-            let p = palette();
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-            let px = |v: i32| controls::scale(v, dpi);
-            match cd.dwItemSpec as u32 {
-                TBCD_TICS => Some(LRESULT(CDRF_SKIPDEFAULT as isize)),
-                TBCD_CHANNEL => {
-                    let rc = cd.rc;
-                    let cy = (rc.top + rc.bottom) / 2;
-                    let half = px(2).max(2);
-                    let rail = RECT { left: rc.left, top: cy - half, right: rc.right, bottom: cy + half };
-                    rounded(hdc, &rail, Some(p.track), p.track, half * 2, 1);
-
-                    let min = unsafe { SendMessageW(hwnd, TBM_GETRANGEMIN, None, None) }.0 as i32;
-                    let max = unsafe { SendMessageW(hwnd, TBM_GETRANGEMAX, None, None) }.0 as i32;
-                    let pos = controls::trackbar_get(hwnd);
-                    if max > min && rail.right > rail.left {
-                        let span = (max - min) as f64;
-                        let width = (rail.right - rail.left) as f64;
-                        let x_of =
-                            |v: i32| rail.left + (((v.clamp(min, max) - min) as f64 / span) * width).round() as i32;
-                        let anchor = if min < 0 && max > 0 { x_of(0) } else { rail.left };
-                        let cur = x_of(pos);
-                        let (l, r) = (anchor.min(cur), anchor.max(cur));
-                        if r > l {
-                            let fill = if enabled { p.accent } else { p.text_dim };
-                            let active = RECT { left: l, top: rail.top, right: r, bottom: rail.bottom };
-                            rounded(hdc, &active, Some(fill), fill, half * 2, 1);
-                        }
-                    }
-                    Some(LRESULT(CDRF_SKIPDEFAULT as isize))
-                }
-                TBCD_THUMB => {
-                    let rc = cd.rc;
-                    let cx = (rc.left + rc.right) / 2;
-                    let cy = (rc.top + rc.bottom) / 2;
-                    let radius = px(7).max(5);
-                    let state = cd.uItemState;
-                    let active = state.contains(CDIS_HOT) || state.contains(CDIS_SELECTED);
-                    // a disc of the field colour ringed in the accent: the ring changes under
-                    // the pointer
-                    let fill = if enabled { p.field } else { p.window };
-                    let ring = match () {
-                        _ if !enabled => p.text_dim,
-                        _ if active => p.accent_light,
-                        _ => p.accent,
-                    };
-                    unsafe {
-                        let pen = CreatePen(PS_SOLID, px(2).max(1), COLORREF(ring));
-                        let brush = CreateSolidBrush(COLORREF(fill));
-                        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-                        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-                        let _ = Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
-                        SelectObject(hdc, old_pen);
-                        SelectObject(hdc, old_brush);
-                        let _ = DeleteObject(HGDIOBJ(pen.0));
-                        let _ = DeleteObject(HGDIOBJ(brush.0));
-                    }
-                    Some(LRESULT(CDRF_SKIPDEFAULT as isize))
-                }
-                _ => Some(LRESULT(CDRF_DODEFAULT as isize)),
-            }
-        }
-        _ => Some(LRESULT(CDRF_DODEFAULT as isize)),
-    }
-}
-
-/// Makes a trackbar drawn by [`custom_draw_trackbar`] repaint whole from then on.
-///
-/// When its thumb moves or lights up under the pointer the control repaints only the thumb's own
-/// rectangle, the old one and the new one: enough for the standard look, whose rail never
-/// changes. Ours changes outside it: the rail's accent fill follows the thumb, and the round
-/// thumb is wider than that rectangle. Left alone, a drag leaves the old fill and a crescent of
-/// every thumb it passed. The control paints itself in a buffer, so painting all of it does not
-/// flicker.
+/// The control still does everything but the drawing. Letting it draw too, with its parts handed
+/// over by `NM_CUSTOMDRAW`, left traces of every thumb a drag passed: it repaints only its own
+/// narrow thumb, and wipes only the strip its own thumb runs in. Here every paint is of the whole
+/// control, from its background up, in a buffer.
 pub fn slider(bar: HWND) {
     unsafe {
         let _ = SetWindowSubclass(bar, Some(slider_proc), 3, 0);
@@ -965,13 +885,99 @@ unsafe extern "system" fn slider_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    if msg == WM_PAINT {
-        // widens what this paint covers to the whole control
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
+    let key = hwnd.0 as isize;
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => return fields::paint_whole(hwnd, |hdc, client| paint_slider(hwnd, hdc, client)),
+        WM_MOUSEMOVE | WM_MOUSELEAVE => {
+            let mut client = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut client);
+            }
+            let rail = Rail::of(hwnd, &client);
+            let (x, y) = (i32::from(lp.0 as i16), i32::from((lp.0 >> 16) as i16));
+            let over = (x - rail.at).pow(2) + (y - rail.middle).pow(2) <= rail.radius.pow(2);
+            let now = if msg == WM_MOUSEMOVE && over { key } else { 0 };
+            if HOT_SLIDER.replace(now) != now {
+                if now != 0 {
+                    fields::track_leave(hwnd);
+                }
+                fields::repaint(hwnd);
+            }
         }
+        _ => {}
     }
-    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    let out = unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
+    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED) {
+        fields::repaint(hwnd);
+    }
+    out
+}
+
+/// Where a slider's rail and thumb are drawn, in its client pixels. The rail lies
+/// [`controls::RAIL_INSET`] inside the control and halfway down it, and the thumb stays within
+/// its ends: the control's own places for them follow its idea of a thumb, and stand off the
+/// middle.
+struct Rail {
+    left: i32,
+    right: i32,
+    middle: i32,
+    /// The thumb's radius and the middle of it.
+    radius: i32,
+    at: i32,
+    /// Where the accent fill starts: zero when the range has both signs, or the left end.
+    from: i32,
+}
+
+impl Rail {
+    fn of(bar: HWND, client: &RECT) -> Self {
+        let px = |v: i32| controls::scale(v, dpi_of(bar));
+        let (inset, radius) = (px(controls::RAIL_INSET), px(8).max(6));
+        let (left, right) = (client.left + inset, client.right - inset);
+        let min = unsafe { SendMessageW(bar, TBM_GETRANGEMIN, None, None) }.0 as i32;
+        let max = unsafe { SendMessageW(bar, TBM_GETRANGEMAX, None, None) }.0 as i32;
+        let x_of = |v: i32| {
+            let way = f64::from((right - left - 2 * radius).max(0));
+            let part = f64::from(v.clamp(min, max.max(min)) - min) / f64::from((max - min).max(1));
+            left + radius + (part * way).round() as i32
+        };
+        let from = if min < 0 && max > 0 { x_of(0) } else { left };
+        Self { left, right, middle: client.bottom / 2, radius, at: x_of(controls::trackbar_get(bar)), from }
+    }
+}
+
+fn paint_slider(bar: HWND, hdc: HDC, client: &RECT) {
+    let p = palette();
+    let px = |v: i32| controls::scale(v, dpi_of(bar));
+    let enabled = unsafe { IsWindowEnabled(bar) }.as_bool();
+    let Rail { left, right, middle, radius, at, from } = Rail::of(bar, client);
+    paint::fill(hdc, client, p.window);
+
+    let half = px(2).max(2);
+    let rail = RECT { left, top: middle - half, right, bottom: middle + half };
+    let pill = |c: u32| paint::rounded(hdc, &rail, half, Ink { under: p.window, fill: c, line: c, width: 0 });
+    pill(p.track);
+    let fill = if enabled { p.accent } else { p.text_dim };
+    paint::between(hdc, &rail, from.min(at), from.max(at), || pill(fill));
+
+    let disc = |radius: i32, ink: Ink| {
+        let r = RECT { left: at - radius, top: middle - radius, right: at + radius, bottom: middle + radius };
+        paint::rounded(hdc, &r, radius, ink);
+    };
+    // the focus is a halo around the thumb
+    let mut under = p.window;
+    if enabled && unsafe { GetFocus() } == bar {
+        disc(radius + px(3), Ink { under, fill: p.accent_soft, line: p.accent_soft, width: 0 });
+        under = p.accent_soft;
+    }
+    // the ring changes under the pointer and while the thumb is held
+    let active = HOT_SLIDER.get() == bar.0 as isize || unsafe { GetCapture() } == bar;
+    let line = match () {
+        _ if !enabled => p.text_dim,
+        _ if active => p.accent_light,
+        _ => p.accent,
+    };
+    disc(radius, Ink { under, fill: if enabled { p.field } else { p.window }, line, width: px(2).max(2) });
 }
 
 /// Stops `bar` repainting whole ([`slider`]); whether it did. (Asking without taking it off is
@@ -982,52 +988,58 @@ pub fn take_whole_slider(bar: HWND) -> bool {
 }
 
 /// Paints a tab control's strip in the palette in use from then on: every title on the window's
-/// background, the chosen one on a rounded patch of the soft accent, with an accent line under it
-/// while the strip has the keyboard focus.
+/// background, the chosen one on a rounded patch of the soft accent, outlined in the accent
+/// while the strip has the keyboard focus, and the one under the pointer on a patch like a
+/// button's.
 pub fn tab_strip(tabs: HWND) {
     unsafe {
         let _ = SetWindowSubclass(tabs, Some(tabs_proc), 1, 0);
     }
 }
 
-unsafe extern "system" fn tabs_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-    match msg {
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            paint_tabs(hwnd, hdc);
-            unsafe {
-                let _ = EndPaint(hwnd, &ps);
-            }
-            LRESULT(0)
-        }
-        _ => unsafe { DefSubclassProc(hwnd, msg, wp, lp) },
-    }
+/// The title at the point a mouse message's `lp` names (-1: none).
+fn tab_at(tabs: HWND, lp: LPARAM) -> i32 {
+    let pt = POINT { x: i32::from(lp.0 as i16), y: i32::from((lp.0 >> 16) as i16) };
+    let mut hit = TCHITTESTINFO { pt, ..Default::default() };
+    unsafe { SendMessageW(tabs, TCM_HITTEST, None, Some(LPARAM(&mut hit as *mut _ as isize))).0 as i32 }
 }
 
-fn paint_tabs(tabs: HWND, hdc: HDC) {
-    let dpi = unsafe { GetDpiForWindow(tabs) }.max(96);
+unsafe extern "system" fn tabs_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => return fields::paint_whole(hwnd, |hdc, client| paint_tabs(hwnd, hdc, client)),
+        WM_MOUSEMOVE | WM_MOUSELEAVE => {
+            let hot = if msg == WM_MOUSEMOVE { tab_at(hwnd, lp) } else { -1 };
+            let now = (hwnd.0 as isize, hot);
+            if HOT_TAB.replace(now) != now {
+                if hot >= 0 {
+                    fields::track_leave(hwnd);
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+fn paint_tabs(tabs: HWND, hdc: HDC, client: &RECT) {
+    let dpi = dpi_of(tabs);
     let px = |v: i32| controls::scale(v, dpi);
     let p = palette();
-    let mut client = RECT::default();
-    unsafe {
-        let _ = GetClientRect(tabs, &mut client);
-        FillRect(hdc, &client, window_brush());
-    }
+    paint::fill(hdc, client, p.window);
     let count = unsafe { SendMessageW(tabs, TCM_GETITEMCOUNT, None, None) }.0.max(0) as usize;
     let current = unsafe { SendMessageW(tabs, TCM_GETCURSEL, None, None) }.0;
     let focused = unsafe { GetFocus() } == tabs;
-    let solid = |r: &RECT, c: u32| unsafe {
-        let b = CreateSolidBrush(COLORREF(c));
-        FillRect(hdc, r, b);
-        let _ = DeleteObject(HGDIOBJ(b.0));
-    };
+    let (hot_strip, hot) = HOT_TAB.get();
     // the line under the strip
-    solid(&RECT { top: client.bottom - 1, ..client }, p.border);
+    let line = px(1).max(1);
+    paint::fill(hdc, &RECT { top: client.bottom - line, ..*client }, p.border);
     for i in 0..count {
         let mut r = RECT::default();
-        let mut buf = vec![0u16; 128];
+        let mut buf = [0u16; 128];
         let mut item = TCITEMW {
             mask: TCIF_TEXT,
             pszText: PWSTR(buf.as_mut_ptr()),
@@ -1040,22 +1052,24 @@ fn paint_tabs(tabs: HWND, hdc: HDC) {
         }
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         let chosen = i as isize == current;
-        // every title takes the full height of the strip, down to the line
-        let mut cell = RECT { top: client.top, bottom: client.bottom - 1, ..r };
-        if chosen {
-            let patch = RECT { top: cell.top + px(2), bottom: cell.bottom - px(3), ..cell };
-            rounded(hdc, &patch, Some(p.accent_soft), p.accent_soft, px(6), 1);
-            if focused {
-                solid(&RECT { top: cell.bottom - px(2), ..cell }, p.accent);
-            }
+        let pointed = hot_strip == tabs.0 as isize && hot == i as i32;
+        // a patch per title, a little apart, the first flush with the strip's left end
+        let left = if i == 0 { client.left } else { r.left };
+        let mut patch = RECT { left, top: client.top, right: r.right - px(2), bottom: client.bottom - line - px(5) };
+        if chosen || pointed {
+            let fill = if chosen { p.accent_soft } else { p.button };
+            let (line, width) = if chosen && focused { (p.accent, px(2)) } else { (fill, 0) };
+            paint::rounded(hdc, &patch, px(fields::RADIUS), Ink { under: p.window, fill, line, width });
         }
-        let colour = if chosen { p.text } else { p.text_dim };
-        draw_text(hdc, tabs, &mut buf[..len], &mut cell, colour, true);
+        let colour = if chosen || pointed { p.text } else { p.muted };
+        draw_text(hdc, tabs, &mut buf[..len], &mut patch, colour, true);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::controls::Builder;
+    use super::super::surface::Host;
     use super::*;
 
     /// Relative luminance (WCAG) of a `0x00BBGGRR` colour.
@@ -1078,12 +1092,23 @@ mod tests {
                 let c = contrast(p.text, back);
                 assert!(c >= 4.5, "{name}: text on {back:06x}: {c:.2}");
             }
+            for (what, c) in [("muted", p.muted), ("danger", p.danger)] {
+                for back in [p.window, p.field, p.button, p.accent_soft] {
+                    let c = contrast(c, back);
+                    assert!(c >= 4.5, "{name}: {what} text on {back:06x}: {c:.2}");
+                }
+            }
+            assert!(contrast(p.text, p.muted) >= 1.3, "{name}: a hint steps back from the text beside it");
             // the labels of the info window's cards stay dim under the pointer
             for back in [p.window, p.field, p.button, p.button_hot] {
                 let c = contrast(p.text_dim, back);
                 assert!(c >= 3.0, "{name}: dim text on {back:06x}: {c:.2}");
             }
-            assert!(contrast(p.on_accent, p.accent) >= 3.0, "{name}: the tick on a ticked box");
+            for face in [p.accent, p.accent_light] {
+                assert!(contrast(p.on_accent, face) >= 4.5, "{name}: the text of the primary button");
+            }
+            assert!(contrast(p.text_dim, p.window) >= 3.0, "{name}: the outline of an empty check box");
+            assert!(contrast(p.text, p.accent) >= 1.8, "{name}: the focus around what is filled with the accent");
             assert!(contrast(p.accent, p.window) >= 3.0, "{name}: the accent line on the window");
             assert!(contrast(p.accent, p.field) >= 3.0, "{name}: the ring of a slider thumb on its disc");
             assert!(contrast(p.accent_light, p.window) >= 4.5, "{name}: the hovered slider thumb");
@@ -1115,6 +1140,7 @@ mod tests {
         // dark: #111113 paper, #1b1b1d surface, #252527 surface-2, #e8e8ea ink, #eb9550 accent
         assert_eq!((DARK.field, DARK.window, DARK.button), (rgb(17, 17, 19), rgb(27, 27, 29), rgb(37, 37, 39)));
         assert_eq!((DARK.text, DARK.text_dim), (rgb(232, 232, 234), rgb(139, 139, 141)));
+        assert_eq!((DARK.muted, DARK.danger), (rgb(169, 169, 171), rgb(214, 162, 156)));
         assert_eq!((DARK.accent, DARK.accent_light), (rgb(235, 149, 80), rgb(237, 160, 98)));
         assert_eq!((DARK.accent_soft, DARK.on_accent), (rgb(64, 49, 38), rgb(0, 0, 0)));
         assert_eq!((DARK.button_hot, DARK.button_pressed), (rgb(47, 47, 49), rgb(57, 57, 59)));
@@ -1125,6 +1151,7 @@ mod tests {
             (rgb(248, 248, 249), rgb(240, 240, 241), rgb(230, 230, 231))
         );
         assert_eq!((LIGHT.text, LIGHT.text_dim), (rgb(25, 25, 27), rgb(115, 115, 117)));
+        assert_eq!((LIGHT.muted, LIGHT.danger), (rgb(87, 87, 88), rgb(126, 68, 62)));
         assert_eq!((LIGHT.accent, LIGHT.accent_light), (rgb(34, 89, 201), rgb(31, 80, 181)));
         assert_eq!((LIGHT.accent_soft, LIGHT.on_accent), (rgb(213, 220, 236), rgb(255, 255, 255)));
         assert_eq!((LIGHT.button_hot, LIGHT.button_pressed), (rgb(220, 220, 221), rgb(210, 210, 211)));
@@ -1212,191 +1239,61 @@ mod tests {
         assert_eq!(menu_bar_item_colours(ODS_GRAYED.0 | ODS_HOTLIGHT.0, DARK), (DARK.button_hot, DARK.text_dim));
     }
 
-    /// A window nobody sees (fully transparent, never activated, clicked through) holding one
-    /// slider drawn by [`custom_draw_trackbar`], and what is on the slider's own surface: its
-    /// pixels as they stand, nothing repainted for the reading.
-    mod slider_surface {
-        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-        use windows::Win32::Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-            DeleteDC, DeleteObject, GetDC, HGDIOBJ, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, SRCCOPY,
-            SelectObject, UpdateWindow,
-        };
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::Controls::{NM_CUSTOMDRAW, NMHDR, TBS_NOTICKS, TRACKBAR_CLASSW};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, LWA_ALPHA, MSG, PM_REMOVE,
-            PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow, WINDOW_STYLE,
-            WM_NOTIFY, WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-            WS_POPUP, WS_VISIBLE,
-        };
-        use windows::core::w;
-
-        use super::super::{controls, ctl_color, custom_draw_trackbar, window_brush};
-
-        extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-            if msg == WM_NOTIFY {
-                let header = unsafe { &*(lp.0 as *const NMHDR) };
-                if header.code == NM_CUSTOMDRAW
-                    && let Some(r) = unsafe { custom_draw_trackbar(lp) }
-                {
-                    return r;
-                }
-            }
-            if let Some(r) = ctl_color(msg, wp, lp) {
-                return r;
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-        }
-
-        /// The host window and its slider (0..=100).
-        pub fn create() -> (HWND, HWND) {
-            controls::init_common_controls();
-            unsafe {
-                let instance = GetModuleHandleW(None).expect("module handle");
-                let class = WNDCLASSW {
-                    lpfnWndProc: Some(host_proc),
-                    hInstance: instance.into(),
-                    lpszClassName: w!("iv-test-slider-host"),
-                    hbrBackground: window_brush(),
-                    ..Default::default()
-                };
-                RegisterClassW(&class);
-                let host = CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
-                    w!("iv-test-slider-host"),
-                    w!(""),
-                    WS_POPUP,
-                    0,
-                    0,
-                    360,
-                    48,
-                    None,
-                    None,
-                    Some(instance.into()),
-                    None,
-                )
-                .expect("host window");
-                SetLayeredWindowAttributes(host, Default::default(), 0, LWA_ALPHA).expect("transparent");
-                let bar = CreateWindowExW(
-                    Default::default(),
-                    TRACKBAR_CLASSW,
-                    w!(""),
-                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(TBS_NOTICKS),
-                    8,
-                    8,
-                    344,
-                    32,
-                    Some(host),
-                    None,
-                    Some(instance.into()),
-                    None,
-                )
-                .expect("slider");
-                controls::trackbar_init(bar, 0, 100, 10);
-                let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
-                (host, bar)
-            }
-        }
-
-        /// Lets the windows of this thread paint what they have asked to.
-        pub fn settle(host: HWND) {
-            unsafe {
-                let _ = UpdateWindow(host);
-                let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&msg);
-                }
-            }
-        }
-
-        /// Repaints all of `bar`, as nothing in the program does on its own.
-        pub fn repaint(bar: HWND) {
-            unsafe {
-                let _ = RedrawWindow(Some(bar), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
-            }
-        }
-
-        /// The pixels on `bar`'s surface (`0x00RRGGBB`, rows from the top) and its width.
-        pub fn read(bar: HWND) -> (Vec<u32>, usize) {
-            unsafe {
-                let mut client = Default::default();
-                GetClientRect(bar, &mut client).expect("client");
-                let (w, h) = (client.right, client.bottom);
-                let info = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let window = GetDC(Some(bar));
-                let memory = CreateCompatibleDC(Some(window));
-                let mut bits = std::ptr::null_mut();
-                let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0).expect("bitmap");
-                let old = SelectObject(memory, HGDIOBJ(bitmap.0));
-                BitBlt(memory, 0, 0, w, h, Some(window), 0, 0, SRCCOPY).expect("read the surface");
-                let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize)
-                    .iter()
-                    .map(|p| p & 0x00ff_ffff)
-                    .collect();
-                SelectObject(memory, old);
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                let _ = DeleteDC(memory);
-                ReleaseDC(Some(bar), window);
-                (pixels, w as usize)
-            }
-        }
-
-        pub fn destroy(host: HWND) {
-            unsafe {
-                let _ = DestroyWindow(host);
-            }
-        }
-    }
-
     /// Moving a slider leaves nothing of where it was: after a walk across the range, the way a
-    /// drag moves it, its surface is what painting all of it afresh gives. (The control repaints
-    /// only the thumb's own rectangle; the accent fill and the round thumb reach outside it.)
+    /// drag moves it, its surface is what painting all of it afresh gives. (The control asks for
+    /// its own narrow thumb only; the accent fill and the round thumb reach outside it.)
     #[test]
     fn a_moved_slider_leaves_no_trail() {
-        // `0x00BBGGRR` as the surface's `0x00RRGGBB`
-        let on_surface = |c: u32| (c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff);
-        let accent = on_surface(palette().accent);
-        for (from, to) in [(90, 20), (10, 80)] {
-            let (host, bar) = slider_surface::create();
-            slider(bar);
+        let accent = palette().accent;
+        for (from, to) in [(90, 20), (10, 80), (100, 0), (0, 100)] {
+            let host = Host::new(360, 48);
+            let b = Builder::new(host.0, 96, true);
+            let bar = b.slider(16, 8, 328, 1).expect("slider");
+            controls::trackbar_init(bar, 0, 100, 10);
             controls::trackbar_set(bar, from);
-            slider_surface::settle(host);
-            slider_surface::repaint(bar);
+            host.settle();
+            host.repaint(bar);
             let steps: Vec<i32> = if from > to { (to..from).rev().collect() } else { (from + 1..=to).collect() };
             for v in steps {
                 controls::trackbar_set(bar, v);
-                slider_surface::settle(host);
+                host.settle();
             }
-            let (seen, width) = slider_surface::read(bar);
-            slider_surface::repaint(bar);
-            let (fresh, _) = slider_surface::read(bar);
-            slider_surface::destroy(host);
+            let seen = host.read(bar);
+            host.repaint(bar);
+            let fresh = host.read(bar);
 
-            // the surface is the slider as drawn: the accent fill ends at the thumb
-            let columns = |pixels: &[u32]| -> Vec<usize> {
-                let mut c: Vec<usize> =
-                    pixels.iter().enumerate().filter(|(_, p)| **p == accent).map(|(i, _)| i % width).collect();
-                c.sort_unstable();
-                c.dedup();
-                c
-            };
-            let drawn = columns(&fresh);
+            // the surface is the slider as drawn: the accent ends with the thumb
+            let drawn = fresh.columns(accent);
             assert!(!drawn.is_empty(), "the slider did not paint on its surface");
-            assert!(*drawn.last().unwrap() < width * (to as usize + 12) / 100, "{from} to {to}: {drawn:?}");
-            let stale = seen.iter().zip(&fresh).filter(|(a, b)| a != b).count();
-            assert_eq!(stale, 0, "{from} to {to}: {stale} pixels left behind, accent in columns {:?}", columns(&seen));
+            let end = 4 + (328 - 16) * to as usize / 100 + 16;
+            assert!(drawn.last().unwrap().abs_diff(end) <= 2, "{from} to {to}: accent up to {drawn:?}, not {end}");
+            let stale = seen.at.iter().zip(&fresh.at).filter(|(a, b)| a != b).count();
+            assert_eq!(stale, 0, "{from} to {to}: {stale} pixels left behind, accent in {:?}", seen.columns(accent));
+        }
+    }
+
+    /// A slider's rail runs from edge to edge of the room it was given and halfway down its row,
+    /// with the thumb inside its ends, so it lines up with the buttons and the text around it.
+    #[test]
+    fn a_slider_lines_up_with_what_is_around_it() {
+        for (value, at_left) in [(0, true), (100, false)] {
+            let host = Host::new(360, 48);
+            let b = Builder::new(host.0, 96, true);
+            let bar = b.slider(16, 8, 328, 1).expect("slider");
+            controls::trackbar_init(bar, 0, 100, 10);
+            controls::trackbar_set(bar, value);
+            host.settle();
+            host.repaint(bar);
+            let seen = host.read(bar);
+            let inked: Vec<usize> = (0..seen.width)
+                .filter(|x| seen.at.iter().skip(*x).step_by(seen.width).any(|p| *p != DARK.window))
+                .collect();
+            // the control starts four units before its room
+            assert_eq!((inked[0], inked[inked.len() - 1]), (4, 4 + 328 - 1), "at {value}");
+            let ring = seen.columns(palette().accent);
+            assert_eq!(ring[0] < 100, value == 0 || !at_left, "at {value}: {ring:?}");
+            let rows = seen.rows(palette().accent);
+            assert_eq!(rows[0] + rows[rows.len() - 1], 26 - 1, "at {value}: the thumb is off the middle: {rows:?}");
         }
     }
 }

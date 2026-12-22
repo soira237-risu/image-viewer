@@ -10,23 +10,20 @@
 use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, CreateSolidBrush, DeleteObject, HBRUSH, HGDIOBJ};
+use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DC_BRUSH, GetStockObject, HBRUSH, HDC, SetDCBrushColor};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX, SS_PATHELLIPSIS, SS_SUNKEN};
-use windows::Win32::UI::Controls::{
-    NM_CUSTOMDRAW, NMHDR, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMRECT, TCM_INSERTITEMW, TCM_SETCURSEL,
-    TCM_SETITEMW, TCN_SELCHANGE, WC_TABCONTROLW,
-};
+use windows::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW, SS_PATHELLIPSIS, SS_SUNKEN};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, NMHDR, TCM_GETCURSEL, TCM_SETCURSEL, TCN_SELCHANGE};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, w};
 
-use super::controls::{self, Builder};
-use super::theme;
+use super::controls::{self, Builder, CONTROL_H, LINE_H, MARGIN, ROW_H, TABS_H};
 use super::{UiEvent, dialogs, post_ui, wide};
+use super::{fields, theme};
 use crate::assoc::Check;
 use crate::i18n::{Language, Strings};
 use crate::settings::{Choice, Settings, StartupWindow, ThemeMode};
@@ -68,36 +65,41 @@ const ID_CANCEL: i32 = 2;
 
 /// Client size in 96-DPI units.
 const WIDTH: i32 = 440;
-const HEIGHT: i32 = 460;
-/// Where the pages start, below the strip of tab titles.
-const TOP: i32 = 50;
-/// On the General page, under the "Open with" buttons: where the registration points.
-const REGISTRATION_Y: i32 = TOP + 182;
-/// The Explorer thumbnail row: its note, buttons (26 high) and the line saying where it points.
-const THUMBNAILS_TOP: i32 = TOP + 210;
-const THUMBNAILS_Y: i32 = THUMBNAILS_TOP + 54;
-/// The version, then the band for checking for updates: a row of buttons (26) and a status
-/// line (18) with the usual gaps.
-const VERSION_Y: i32 = TOP + 290;
-const UPDATE_Y: i32 = TOP + 316;
-const UPDATE_H: i32 = 52;
-/// The Save and Defaults buttons at the bottom of every page.
-const BUTTONS_Y: i32 = HEIGHT - 38;
-// each line (18 high) clears the next, and the update band ends above the buttons
-const _: () = assert!(
-    REGISTRATION_Y + 18 + 8 <= THUMBNAILS_TOP
-        && THUMBNAILS_TOP + 22 + 26 + 6 <= THUMBNAILS_Y
-        && THUMBNAILS_Y + 18 + 8 <= VERSION_Y
-        && VERSION_Y + 18 + 8 <= UPDATE_Y
-        && UPDATE_Y + UPDATE_H <= BUTTONS_Y
-);
+const HEIGHT: i32 = 512;
+/// The strip of tab titles, and where the pages start below it.
+const TABS_Y: i32 = 12;
+const TOP: i32 = TABS_Y + TABS_H + 12;
+/// A page starts with rows of a label and a value; row `i` is here.
+const fn row(i: i32) -> i32 {
+    TOP + ROW_H * i
+}
+/// From one check box to the next.
+const CHECK_H: i32 = 28;
+/// The General page's three groups (the "Open with" list, Explorer's thumbnails, the version and
+/// its updates), one like the other: a heading, a row of buttons and a line saying how things
+/// stand.
+const GROUPS_Y: i32 = row(2) + 2 * CHECK_H + 14;
+const GROUP_BUTTONS: i32 = LINE_H + 4;
+const GROUP_LINE: i32 = GROUP_BUTTONS + CONTROL_H + 6;
+const GROUP_H: i32 = GROUP_LINE + LINE_H + 16;
+const THUMBNAILS_Y: i32 = GROUPS_Y + GROUP_H;
+const VERSION_Y: i32 = THUMBNAILS_Y + GROUP_H;
+/// The band for checking for updates: the buttons and the line under them.
+const UPDATE_Y: i32 = VERSION_Y + GROUP_BUTTONS;
+const UPDATE_H: i32 = GROUP_LINE - GROUP_BUTTONS + LINE_H;
+/// The Defaults, Save and Cancel buttons at the bottom of every page, and the line above them.
+const BUTTONS_Y: i32 = HEIGHT - MARGIN - CONTROL_H;
+const DIVIDER_Y: i32 = BUTTONS_Y - 12;
+const BUTTON_W: i32 = 92;
+const GAP: i32 = 8;
+const _: () = assert!(UPDATE_Y + UPDATE_H + 8 <= DIVIDER_Y);
 /// Where the label and value columns start, and how wide they are.
-const LABEL_X: i32 = 16;
+const LABEL_X: i32 = MARGIN;
 const LABEL_W: i32 = 200;
 const VALUE_X: i32 = 224;
-const VALUE_W: i32 = 200;
+const VALUE_W: i32 = WIDTH - MARGIN - VALUE_X;
 /// A check box or note spanning both columns.
-const ROW_W: i32 = VALUE_X + VALUE_W - LABEL_X;
+const ROW_W: i32 = WIDTH - 2 * MARGIN;
 
 /// A label in the current language, so controls can be relabelled when it changes.
 type Text = fn(&Strings) -> &'static str;
@@ -236,7 +238,7 @@ thread_local! {
     static VALUE: RefCell<Settings> = RefCell::new(Settings::default());
     /// The settings when the window opened (or last saved): what Cancel goes back to.
     static ORIGINAL: RefCell<Option<Settings>> = const { RefCell::new(None) };
-    /// Whether the window has the dark look (see [`theme::enabled`]).
+    /// Whether the window has the viewer's look (see [`theme::enabled`]).
     static THEMED: Cell<bool> = const { Cell::new(false) };
     static SYNCING: Cell<bool> = const { Cell::new(false) };
     /// Save was pressed and the app has not answered yet ([`saved`] or [`save_failed`]): the
@@ -244,7 +246,8 @@ thread_local! {
     /// events, which waits while one of its modal dialogs is open, and an edit or Cancel queued
     /// behind the Save would otherwise change the live settings after the file was written.
     static SAVE_PENDING: Cell<bool> = const { Cell::new(false) };
-    static SWATCH_BRUSH: Cell<isize> = const { Cell::new(0) };
+    /// The background colour on show (`0x00BBGGRR`).
+    static SWATCH: Cell<u32> = const { Cell::new(0) };
     /// The page shown.
     static PAGE: Cell<usize> = const { Cell::new(GENERAL) };
     /// The last check for updates, and where the registration points (`None`: not known yet),
@@ -256,59 +259,6 @@ thread_local! {
 
 pub fn hwnd() -> Option<HWND> {
     WINDOW.with(|w| w.borrow().as_ref().map(|w| w.hwnd))
-}
-
-/// Replaces a drop-down list's items with `items`, selecting `selected`.
-fn set_items(combo: HWND, items: &[&str], selected: usize) {
-    unsafe {
-        SendMessageW(combo, CB_RESETCONTENT, None, None);
-        for item in items {
-            let text = wide(item);
-            SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
-        }
-        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None);
-    }
-}
-
-fn selected(combo: HWND) -> Option<usize> {
-    usize::try_from(unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 }).ok()
-}
-
-fn select(combo: HWND, index: usize) {
-    unsafe {
-        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
-    }
-}
-
-fn set_tab_title(tabs: HWND, index: usize, title: &str, insert: bool) {
-    let mut text = wide(title);
-    let item = TCITEMW { mask: TCIF_TEXT, pszText: PWSTR(text.as_mut_ptr()), ..Default::default() };
-    let msg = if insert { TCM_INSERTITEMW } else { TCM_SETITEMW };
-    unsafe {
-        SendMessageW(tabs, msg, Some(WPARAM(index)), Some(LPARAM(&item as *const TCITEMW as isize)));
-    }
-}
-
-/// Makes the tab control exactly as tall as its row of titles (plus the line under it), so
-/// none of its empty body shows. The titles' height follows the font and so the DPI.
-fn fit_tabs(tabs: HWND) {
-    unsafe {
-        let mut item = RECT::default();
-        SendMessageW(tabs, TCM_GETITEMRECT, Some(WPARAM(0)), Some(LPARAM(&mut item as *mut RECT as isize)));
-        let mut r = RECT::default();
-        let _ = GetWindowRect(tabs, &mut r);
-        if item.bottom > 0 {
-            let _ = SetWindowPos(
-                tabs,
-                None,
-                0,
-                0,
-                r.right - r.left,
-                item.bottom + 2,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
 }
 
 /// The window (hidden) over `owner`, laid out for `dpi` and labelled in `s`'s language.
@@ -356,7 +306,7 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
         if themed {
             theme::style_window(hwnd, theme::Backdrop::Mica);
         }
-        let b = Builder::new(hwnd, dpi);
+        let b = Builder::new(hwnd, dpi, themed);
         let texts = RefCell::new(Vec::<(HWND, Text)>::new());
         let combos = RefCell::new(Vec::<(HWND, Items)>::new());
         let pages = RefCell::new(Vec::<(HWND, usize)>::new());
@@ -371,119 +321,106 @@ fn create(owner: HWND, dpi: u32, s: &Strings) -> windows::core::Result<Window> {
             h
         };
         let label = |text: Text, y| -> windows::core::Result<HWND> {
-            Ok(on_page(keep(b.add(w!("STATIC"), text(s), 0, LABEL_X, y + 3, LABEL_W, 18, 0)?, text)))
+            Ok(on_page(keep(b.label(text(s), LABEL_X, y, LABEL_W)?, text)))
+        };
+        let heading = |text: Text, y| -> windows::core::Result<HWND> {
+            Ok(on_page(keep(b.heading(text(s), LABEL_X, y, ROW_W)?, text)))
         };
         let note = |text: Text, y| -> windows::core::Result<HWND> {
-            Ok(on_page(keep(b.add(w!("STATIC"), text(s), 0, LABEL_X, y, ROW_W, 18, 0)?, text)))
+            Ok(on_page(keep(b.note(text(s), SS_NOPREFIX, LABEL_X, y, ROW_W)?, text)))
         };
-        let field = |y, id, number: bool| -> windows::core::Result<HWND> {
-            let mut style = ES_AUTOHSCROLL | WS_TABSTOP.0 as i32 | WS_BORDER.0 as i32;
-            if number {
-                style |= ES_NUMBER;
-            }
-            let h = on_page(b.add(w!("EDIT"), "", style as u32, VALUE_X, y, 100, 24, id)?);
-            if themed {
-                theme::theme_control(h);
-            }
-            Ok(h)
-        };
+        let field =
+            |y, id, number| -> windows::core::Result<HWND> { Ok(on_page(b.edit(VALUE_X, y, 100, id, number)?)) };
         let check = |text: Text, y, id| -> windows::core::Result<HWND> {
-            let style = (BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32) as u32;
-            Ok(on_page(keep(b.add(w!("BUTTON"), text(s), style, LABEL_X, y, ROW_W, 22, id)?, text)))
+            Ok(on_page(keep(b.check(text(s), LABEL_X, y, ROW_W, id)?, text)))
         };
         let button = |text: Text, x, y, w, id| -> windows::core::Result<HWND> {
-            let style = (BS_PUSHBUTTON | WS_TABSTOP.0 as i32) as u32;
-            Ok(keep(b.add(w!("BUTTON"), text(s), style, x, y, w, 26, id)?, text))
+            Ok(keep(b.button(text(s), x, y, w, id)?, text))
         };
         let combo = |y, id, items: Items| -> windows::core::Result<HWND> {
-            let style = (CBS_DROPDOWNLIST | WS_TABSTOP.0 as i32 | WS_VSCROLL.0 as i32) as u32;
             // the height is the open list's: room for every item
-            let h = on_page(b.add(w!("COMBOBOX"), "", style, VALUE_X, y, VALUE_W, 160, id)?);
-            if themed {
-                theme::theme_control(h);
-            }
-            set_items(h, &items(s), 0);
+            let h = on_page(b.combo(VALUE_X, y, VALUE_W, 160, id)?);
+            controls::set_items(h, &items(s), 0);
             combos.borrow_mut().push((h, items));
             Ok(h)
         };
 
         // the strip of tab titles; the pages lie below it
-        let tab_style = WS_TABSTOP.0 | WS_CLIPSIBLINGS.0;
-        let tabs = b.add(WC_TABCONTROLW, "", tab_style, 8, 8, WIDTH - 16, 30, ID_TABS)?;
-        if themed {
-            theme::tab_strip(tabs);
-        }
-        for (i, title) in TABS.iter().enumerate() {
-            set_tab_title(tabs, i, title(s), true);
-        }
-        let top = TOP;
+        let tabs = b.tabs(TABS.iter().map(|t| t(s)), TABS_Y, ROW_W, ID_TABS)?;
 
         page.set(GENERAL);
-        label(|s| s.language, top)?;
-        let language = combo(top, ID_LANGUAGE, language_items)?;
-        label(|s| s.startup_window, top + 32)?;
-        let startup = combo(top + 32, ID_STARTUP, startup_items)?;
-        let wheel = check(|s| s.wheel_navigates, top + 66, ID_WHEEL)?;
-        let confirm_delete = check(|s| s.confirm_delete, top + 92, ID_CONFIRM_DELETE)?;
+        label(|s| s.language, row(0))?;
+        let language = combo(row(0), ID_LANGUAGE, language_items)?;
+        label(|s| s.startup_window, row(1))?;
+        let startup = combo(row(1), ID_STARTUP, startup_items)?;
+        let wheel = check(|s| s.wheel_navigates, row(2), ID_WHEEL)?;
+        let confirm_delete = check(|s| s.confirm_delete, row(2) + CHECK_H, ID_CONFIRM_DELETE)?;
         // registration acts at once (it is not a setting kept in the file)
-        note(|s| s.open_with, top + 128)?;
-        on_page(button(|s| s.register, LABEL_X, top + 150, 110, ID_REGISTER)?);
-        on_page(button(|s| s.unregister, LABEL_X + 116, top + 150, 110, ID_UNREGISTER)?);
-        on_page(button(|s| s.default_apps, LABEL_X + 232, top + 150, ROW_W - 232, ID_DEFAULT_APPS)?);
+        let (second, third) = (LABEL_X + 110 + GAP, LABEL_X + 2 * (110 + GAP));
+        let y = GROUPS_Y + GROUP_BUTTONS;
+        heading(|s| s.open_with, GROUPS_Y)?;
+        on_page(button(|s| s.register, LABEL_X, y, 110, ID_REGISTER)?);
+        on_page(button(|s| s.unregister, second, y, 110, ID_UNREGISTER)?);
+        on_page(button(|s| s.default_apps, third, y, WIDTH - MARGIN - third, ID_DEFAULT_APPS)?);
         // a long path keeps its start and its file name
-        let path_style = SS_NOPREFIX.0 | SS_PATHELLIPSIS.0;
-        let registration = on_page(b.add(w!("STATIC"), "", path_style, LABEL_X, REGISTRATION_Y, ROW_W, 18, 0)?);
+        let registration = on_page(b.note("", SS_PATHELLIPSIS, LABEL_X, GROUPS_Y + GROUP_LINE, ROW_W)?);
         // Explorer thumbnails, registered at once like "Open with"
-        note(|s| s.thumbnails, THUMBNAILS_TOP)?;
-        on_page(button(|s| s.register, LABEL_X, THUMBNAILS_TOP + 22, 110, ID_THUMBNAILS_ON)?);
-        on_page(button(|s| s.unregister, LABEL_X + 116, THUMBNAILS_TOP + 22, 110, ID_THUMBNAILS_OFF)?);
-        let thumbnails = on_page(b.add(w!("STATIC"), "", path_style, LABEL_X, THUMBNAILS_Y, ROW_W, 18, 0)?);
-        let version = on_page(b.add(w!("STATIC"), &version_text(s), 0, LABEL_X, VERSION_Y, LABEL_W, 18, 0)?);
+        let y = THUMBNAILS_Y + GROUP_BUTTONS;
+        heading(|s| s.thumbnails, THUMBNAILS_Y)?;
+        on_page(button(|s| s.register, LABEL_X, y, 110, ID_THUMBNAILS_ON)?);
+        on_page(button(|s| s.unregister, second, y, 110, ID_THUMBNAILS_OFF)?);
+        let thumbnails = on_page(b.note("", SS_PATHELLIPSIS, LABEL_X, THUMBNAILS_Y + GROUP_LINE, ROW_W)?);
+        let version = on_page(b.heading(&version_text(s), LABEL_X, VERSION_Y, ROW_W)?);
         // checking for updates happens only when this button is pressed
         let check_update = on_page(button(|s| s.check_updates, LABEL_X, UPDATE_Y, 150, ID_CHECK_UPDATE)?);
-        let open_release = on_page(button(|s| s.open_release_page, LABEL_X + 156, UPDATE_Y, 160, ID_OPEN_RELEASE)?);
-        let status_style = SS_NOPREFIX.0 | SS_ENDELLIPSIS.0;
-        let update_status =
-            on_page(b.add(w!("STATIC"), "", status_style, LABEL_X, UPDATE_Y + UPDATE_H - 18, ROW_W, 18, 0)?);
+        let release_x = LABEL_X + 150 + GAP;
+        let open_release = on_page(button(|s| s.open_release_page, release_x, UPDATE_Y, 160, ID_OPEN_RELEASE)?);
+        let update_status = on_page(b.note("", SS_ENDELLIPSIS, LABEL_X, VERSION_Y + GROUP_LINE, ROW_W)?);
 
         page.set(VIEW);
-        label(|s| s.zoom_on_open, top)?;
-        let zoom = combo(top, ID_ZOOM, zoom_items)?;
-        label(|s| s.background, top + 34)?;
-        let swatch = on_page(b.add(w!("STATIC"), "", SS_SUNKEN.0, VALUE_X, top + 32, 40, 24, 0)?);
-        on_page(button(|s| s.choose, VALUE_X + 48, top + 31, 90, ID_COLOUR)?);
-        label(|s| s.sharp_pixels, top + 66)?;
-        let nearest = field(top + 66, ID_NEAREST, false)?;
-        let rtl = check(|s| s.spread_rtl, top + 98, ID_RTL)?;
-        let frame_counter = check(|s| s.frame_counter_setting, top + 124, ID_FRAME_COUNTER)?;
-        let hdr_output = check(|s| s.hdr_output_setting, top + 150, ID_HDR_OUTPUT)?;
-        let floating_hud = check(|s| s.floating_hud_setting, top + 176, ID_FLOATING_HUD)?;
-        label(|s| s.theme, top + 208)?;
-        let theme = combo(top + 208, ID_THEME, theme_items)?;
+        label(|s| s.zoom_on_open, row(0))?;
+        let zoom = combo(row(0), ID_ZOOM, zoom_items)?;
+        label(|s| s.background, row(1))?;
+        // the colour itself, beside the button that changes it
+        let swatch_style = if themed { SS_OWNERDRAW } else { SS_SUNKEN };
+        let swatch = on_page(b.add(w!("STATIC"), "", swatch_style.0, VALUE_X, row(1), 48, CONTROL_H, 0)?);
+        let choose_x = VALUE_X + 48 + GAP;
+        on_page(button(|s| s.choose, choose_x, row(1), WIDTH - MARGIN - choose_x, ID_COLOUR)?);
+        label(|s| s.sharp_pixels, row(2))?;
+        let nearest = field(row(2), ID_NEAREST, false)?;
+        label(|s| s.theme, row(3))?;
+        let theme = combo(row(3), ID_THEME, theme_items)?;
+        let rtl = check(|s| s.spread_rtl, row(4), ID_RTL)?;
+        let frame_counter = check(|s| s.frame_counter_setting, row(4) + CHECK_H, ID_FRAME_COUNTER)?;
+        let hdr_output = check(|s| s.hdr_output_setting, row(4) + 2 * CHECK_H, ID_HDR_OUTPUT)?;
+        let floating_hud = check(|s| s.floating_hud_setting, row(4) + 3 * CHECK_H, ID_FLOATING_HUD)?;
 
         page.set(NAVIGATION);
-        label(|s| s.sort_by, top)?;
-        let sort = combo(top, ID_SORT, sort_items)?;
-        let descending = check(|s| s.sort_descending, top + 30, ID_DESCENDING)?;
-        note(|s| s.sort_note, top + 56)?;
-        label(|s| s.at_end, top + 86)?;
-        let at_end = combo(top + 86, ID_AT_END, at_end_items)?;
-        label(|s| s.prefetch_count, top + 120)?;
-        let prefetch = field(top + 120, ID_PREFETCH, true)?;
-        label(|s| s.cache_memory, top + 152)?;
-        let cache = field(top + 152, ID_CACHE, true)?;
-        note(|s| s.cache_note, top + 184)?;
+        label(|s| s.sort_by, row(0))?;
+        let sort = combo(row(0), ID_SORT, sort_items)?;
+        let descending = check(|s| s.sort_descending, row(1), ID_DESCENDING)?;
+        note(|s| s.sort_note, row(1) + CONTROL_H + 2)?;
+        // below the note
+        let y = |i: i32| row(1) + CONTROL_H + 2 + LINE_H + 12 + ROW_H * i;
+        label(|s| s.at_end, y(0))?;
+        let at_end = combo(y(0), ID_AT_END, at_end_items)?;
+        label(|s| s.prefetch_count, y(1))?;
+        let prefetch = field(y(1), ID_PREFETCH, true)?;
+        label(|s| s.cache_memory, y(2))?;
+        let cache = field(y(2), ID_CACHE, true)?;
+        note(|s| s.cache_note, y(2) + CONTROL_H + 4)?;
 
         page.set(SAVING);
-        label(|s| s.save_quality_range, top)?;
-        let quality = field(top, ID_QUALITY, true)?;
+        label(|s| s.save_quality_range, row(0))?;
+        let quality = field(row(0), ID_QUALITY, true)?;
 
         // on every page
-        button(|s| s.defaults, LABEL_X, BUTTONS_Y, 92, ID_DEFAULTS)?;
-        button(|s| s.save, VALUE_X + VALUE_W - 188, BUTTONS_Y, 92, ID_SAVE)?;
-        button(|s| s.cancel, VALUE_X + VALUE_W - 92, BUTTONS_Y, 92, ID_CANCEL)?;
+        b.divider(DIVIDER_Y, WIDTH)?;
+        let cancel_x = WIDTH - MARGIN - BUTTON_W;
+        button(|s| s.defaults, LABEL_X, BUTTONS_Y, BUTTON_W, ID_DEFAULTS)?;
+        keep(b.primary(s.save, cancel_x - GAP - BUTTON_W, BUTTONS_Y, BUTTON_W, ID_SAVE)?, |s| s.save);
+        button(|s| s.cancel, cancel_x, BUTTONS_Y, BUTTON_W, ID_CANCEL)?;
 
-        fit_tabs(tabs);
         let window = Window {
             hwnd,
             tabs,
@@ -571,13 +508,7 @@ pub fn pre_translate(msg: &MSG) -> bool {
 
 fn set_swatch(colour: [u8; 3]) {
     let [r, g, b] = colour.map(u32::from);
-    let brush = unsafe { CreateSolidBrush(COLORREF(r | g << 8 | b << 16)) };
-    let old = SWATCH_BRUSH.with(|c| c.replace(brush.0 as isize));
-    if old != 0 {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(old as *mut _));
-        }
-    }
+    SWATCH.with(|c| c.set(r | g << 8 | b << 16));
     WINDOW.with(|w| {
         if let Some(w) = w.borrow().as_ref() {
             unsafe {
@@ -604,12 +535,12 @@ fn fill(s: &Settings) {
         controls::set_checked(w.descending, s.sort_descending);
         controls::set_text(w.nearest, &format!("{}", s.nearest_above_zoom));
         controls::set_text(w.quality, &s.save_quality.to_string());
-        select(w.language, Language::ALL.iter().position(|l| *l == s.language).unwrap_or(0));
-        select(w.zoom, s.zoom_on_open.index());
-        select(w.sort, s.sort.index());
-        select(w.at_end, s.at_end.index());
-        select(w.startup, s.startup_window.index());
-        select(w.theme, s.theme.index());
+        controls::select(w.language, Language::ALL.iter().position(|l| *l == s.language).unwrap_or(0));
+        controls::select(w.zoom, s.zoom_on_open.index());
+        controls::select(w.sort, s.sort.index());
+        controls::select(w.at_end, s.at_end.index());
+        controls::select(w.startup, s.startup_window.index());
+        controls::select(w.theme, s.theme.index());
         SYNCING.with(|c| c.set(false));
     });
     set_swatch(s.background);
@@ -713,13 +644,13 @@ pub fn set_language(s: &Strings) {
         SYNCING.with(|c| c.set(true));
         controls::set_text(w.hwnd, s.settings);
         for (i, title) in TABS.iter().enumerate() {
-            set_tab_title(w.tabs, i, title(s), false);
+            controls::set_tab_title(w.tabs, i, title(s));
         }
         for (h, text) in &w.texts {
             controls::set_text(*h, text(s));
         }
         for (h, items) in &w.combos {
-            set_items(*h, &items(s), selected(*h).unwrap_or(0));
+            controls::set_items(*h, &items(s), controls::selected(*h).unwrap_or(0));
         }
         controls::set_text(w.version, &version_text(s));
         SYNCING.with(|c| c.set(false));
@@ -810,7 +741,7 @@ pub fn save_failed() {
 
 /// The value chosen in a drop-down list of `T`s, or `prev` when nothing is.
 fn chosen<T: Choice>(combo: HWND, prev: T) -> T {
-    selected(combo).and_then(|i| T::ALL.get(i)).copied().unwrap_or(prev)
+    controls::selected(combo).and_then(|i| T::ALL.get(i)).copied().unwrap_or(prev)
 }
 
 /// The fields as settings; a field that does not parse keeps its previous value.
@@ -839,7 +770,7 @@ fn read(prev: &Settings) -> Settings {
         s.wheel_navigates = controls::checked(w.wheel);
         s.confirm_delete = controls::checked(w.confirm_delete);
         s.sort_descending = controls::checked(w.descending);
-        if let Some(l) = selected(w.language).and_then(|i| Language::ALL.get(i)) {
+        if let Some(l) = controls::selected(w.language).and_then(|i| Language::ALL.get(i)) {
             s.language = *l;
         }
         s.zoom_on_open = chosen(w.zoom, prev.zoom_on_open);
@@ -888,6 +819,11 @@ fn refill_field(id: i32) {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if THEMED.with(Cell::get)
+        && let Some(r) = theme::message(msg, wp, lp)
+    {
+        return r;
+    }
     match msg {
         WM_COMMAND if !SYNCING.with(Cell::get) && !SAVE_PENDING.with(Cell::get) => {
             let (id, code) = ((wp.0 & 0xffff) as i32, ((wp.0 >> 16) & 0xffff) as u32);
@@ -939,31 +875,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     show_page(index);
                 }
             }
-            // buttons and check boxes in the dark look (the only children that custom-draw)
-            if header.code == NM_CUSTOMDRAW && THEMED.with(Cell::get) && theme::is_button(header.hwndFrom) {
-                // SAFETY: an NM_CUSTOMDRAW notification carries an NMCUSTOMDRAW
-                if let Some(r) = unsafe { theme::custom_draw_button(lp) } {
-                    return r;
-                }
-            }
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC => {
-            let is_swatch = WINDOW.with(|w| w.borrow().as_ref().is_some_and(|w| w.swatch.0 as isize == lp.0));
-            let brush = SWATCH_BRUSH.with(Cell::get);
-            if is_swatch && brush != 0 {
-                return LRESULT(brush);
-            }
-            if THEMED.with(Cell::get)
-                && let Some(r) = theme::ctl_color(msg, wp, lp)
-            {
-                return r;
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        // the background colour on show: the window's one owner-drawn label, or a plain one in
+        // high contrast mode
+        WM_DRAWITEM => {
+            // SAFETY: WM_DRAWITEM carries a DRAWITEMSTRUCT
+            fields::draw_swatch(unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) }, SWATCH.with(Cell::get))
         }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN if THEMED.with(Cell::get) => {
-            theme::ctl_color(msg, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
-        }
+        WM_CTLCOLORSTATIC if WINDOW.with(|w| w.borrow().as_ref().is_some_and(|w| w.swatch.0 as isize == lp.0)) => unsafe {
+            SetDCBrushColor(HDC(wp.0 as *mut _), COLORREF(SWATCH.with(Cell::get)));
+            LRESULT(GetStockObject(DC_BRUSH).0 as isize)
+        },
         WM_CLOSE => {
             dismiss();
             LRESULT(0)
@@ -972,8 +895,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WINDOW.with(|w| {
                 if let Some(w) = w.borrow().as_ref() {
                     SYNCING.with(|c| c.set(true));
-                    w.layout.dpi_changed(hwnd, wp, lp);
-                    fit_tabs(w.tabs);
+                    let dpi = w.layout.dpi_changed(hwnd, wp, lp);
+                    controls::fit_tabs(w.tabs, dpi);
                     SYNCING.with(|c| c.set(false));
                 }
             });
@@ -988,7 +911,7 @@ mod tests {
     use super::*;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::ScreenToClient;
-    use windows::Win32::UI::Controls::TCM_GETROWCOUNT;
+    use windows::Win32::UI::Controls::{TCM_GETITEMRECT, TCM_GETROWCOUNT};
 
     /// Closing without saving puts back the settings the window opened with, and only when
     /// something changed; it always closes.
@@ -1146,7 +1069,9 @@ mod tests {
 
     /// The size of `text` on one line in `control`'s font.
     fn text_size(control: HWND, text: &str) -> (i32, i32) {
-        use windows::Win32::Graphics::Gdi::{DT_CALCRECT, DT_SINGLELINE, DrawTextW, GetDC, ReleaseDC, SelectObject};
+        use windows::Win32::Graphics::Gdi::{
+            DT_CALCRECT, DT_SINGLELINE, DrawTextW, GetDC, HGDIOBJ, ReleaseDC, SelectObject,
+        };
         unsafe {
             let font = SendMessageW(control, WM_GETFONT, None, None).0;
             let dc = GetDC(Some(control));
@@ -1237,6 +1162,7 @@ mod tests {
             for s in [&crate::i18n::KO, &crate::i18n::EN] {
                 let w = create(HWND::default(), dpi, s).expect("settings window");
                 let at = format!("{} at {dpi} DPI", s.tab_general);
+                assert_eq!(theme::primaries(w.hwnd), 1, "{at}: one button is filled with the accent");
                 // the client area the window gets at `dpi` (the test thread is not DPI aware, so
                 // the frame Windows actually draws here is the 96-DPI one)
                 let client = RECT { left: 0, top: 0, right: px(WIDTH), bottom: px(HEIGHT) };
@@ -1365,17 +1291,17 @@ mod tests {
         WINDOW.with(|c| *c.borrow_mut() = Some(w));
         let start = Settings::default();
         opened(&start);
-        assert_eq!(selected(combo), Some(ThemeMode::System.index()));
+        assert_eq!(controls::selected(combo), Some(ThemeMode::System.index()));
         for theme in ThemeMode::ALL {
             let mut s = Settings::default();
             s.theme = *theme;
             fill(&s);
-            assert_eq!(selected(combo), Some(theme.index()));
+            assert_eq!(controls::selected(combo), Some(theme.index()));
             assert_eq!(read(&start).theme, *theme);
         }
         // relabelled with the language, keeping the choice
         set_language(&crate::i18n::EN);
-        assert_eq!(selected(combo), Some(ThemeMode::Light.index()));
+        assert_eq!(controls::selected(combo), Some(ThemeMode::Light.index()));
         // the other palette reaches the open window without breaking it
         if THEMED.with(Cell::get) {
             for mode in [ThemeMode::Light, ThemeMode::Dark] {

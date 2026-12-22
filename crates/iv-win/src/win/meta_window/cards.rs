@@ -1,21 +1,19 @@
-//! NAIS3-inspired left column of the image info window: a rounded thumbnail preview of the current
-//! image above a 2-column grid of rounded stat cards (Seed, Steps, CFG, Sampler, Schedule,
-//! Resolution, Quality, UC Preset, Model …). Clicking any stat card copies its value.
+//! The left column of the image info window, laid out like NAIS3's: a rounded thumbnail preview of
+//! the current image above a 2-column grid of rounded stat cards (Seed, Steps, CFG, Sampler,
+//! Schedule, Resolution, Quality, UC Preset, Model …). Clicking any stat card copies its value.
 
 use std::cell::RefCell;
 
 use iv_core::{ImageBuf, PixelFormat};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT,
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontIndirectW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
-    DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetSysColor, HALFTONE, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
-    SelectClipRgn, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
+    BITMAPINFO, BITMAPINFOHEADER, COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, DIB_RGB_COLORS,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DeleteObject, DrawTextW, GetSysColor, HALFTONE, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor,
+    StretchDIBits, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, IDC_ARROW, IDC_HAND, LoadCursorW, NONCLIENTMETRICSW, RegisterClassW,
     SPI_GETNONCLIENTMETRICS, SetCursor, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
@@ -25,7 +23,8 @@ use windows::core::{PCWSTR, w};
 
 use crate::meta::StatCard;
 use crate::win::controls::scale;
-use crate::win::{point_from_lparam, theme, wide};
+use crate::win::paint::{self, Ink};
+use crate::win::{fields, point_from_lparam, theme, wide};
 
 pub(super) const CLASS: PCWSTR = w!("iv-meta-cards");
 
@@ -33,11 +32,44 @@ pub(super) const CLASS: PCWSTR = w!("iv-meta-cards");
 const MAX_THUMB_W: u32 = 520;
 const MAX_THUMB_H: u32 = 380;
 
+/// The corner radius of the cards, and the space between them, in 96-DPI units.
+const RADIUS: i32 = 8;
+const GAP: i32 = 8;
+
 /// Downscaled top-down BGRA thumbnail kept for the preview card.
 struct Thumb {
     width: i32,
     height: i32,
     bgra: Vec<u8>,
+    /// Whether some of it shows what is behind it.
+    clear: bool,
+    /// `bgra` laid over a card of this colour (`0x00BBGGRR`), when that is another picture.
+    over: Option<(u32, Vec<u8>)>,
+}
+
+impl Thumb {
+    /// The pixels to draw on a card of `colour`.
+    fn on(&mut self, colour: u32) -> &[u8] {
+        if !self.clear {
+            return &self.bgra;
+        }
+        if self.over.as_ref().is_none_or(|(c, _)| *c != colour) {
+            let back = [colour >> 16 & 0xff, colour >> 8 & 0xff, colour & 0xff]; // blue, green, red
+            let laid = self
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| {
+                    let a = u32::from(p[3]);
+                    let mix = |i: usize| ((u32::from(p[i]) * a + back[i] * (255 - a) + 127) / 255) as u8;
+                    [mix(0), mix(1), mix(2), 255]
+                })
+                .collect();
+            self.over = Some((colour, laid));
+        }
+        self.over.as_ref().map_or(&self.bgra, |(_, laid)| laid)
+    }
 }
 
 /// One laid-out card rectangle in scrolled content coordinates.
@@ -231,324 +263,235 @@ fn make_fonts(dpi: u32) -> (HFONT, HFONT) {
 }
 
 /// Downsamples `img` into a compact top-down BGRA thumbnail (<= `MAX_THUMB_W × MAX_THUMB_H`)
-/// using fast area/point sampling so opening or stepping between images stays under 1 ms.
+/// using fast point sampling so opening or stepping between images stays under 1 ms.
 fn build_thumb(img: &ImageBuf) -> Option<Thumb> {
     let (sw, sh) = (img.width(), img.height());
     if sw == 0 || sh == 0 {
         return None;
     }
-    let scale_f = (f64::from(MAX_THUMB_W) / f64::from(sw)).min(f64::from(MAX_THUMB_H) / f64::from(sh)).min(1.0);
-    let dw = ((f64::from(sw) * scale_f).round() as u32).max(1);
-    let dh = ((f64::from(sh) * scale_f).round() as u32).max(1);
-    let mut bgra = vec![0u8; (dw * dh * 4) as usize];
     let data = img.data();
     match img.format() {
-        PixelFormat::Rgba8 => {
-            for y in 0..dh {
-                let sy = ((u64::from(y) * u64::from(sh)) / u64::from(dh)) as usize;
-                let row = sy * sw as usize;
-                for x in 0..dw {
-                    let sx = ((u64::from(x) * u64::from(sw)) / u64::from(dw)) as usize;
-                    let src = (row + sx) * 4;
-                    let dst = (y * dw + x) as usize * 4;
-                    let (r, g, b, a) = (data[src], data[src + 1], data[src + 2], data[src + 3]);
-                    // composite alpha over neutral dark/mid backdrop so transparent images look clean
-                    let af = u16::from(a);
-                    let inv = 255 - af;
-                    bgra[dst] = ((u16::from(b) * af + 36 * inv) / 255) as u8;
-                    bgra[dst + 1] = ((u16::from(g) * af + 36 * inv) / 255) as u8;
-                    bgra[dst + 2] = ((u16::from(r) * af + 36 * inv) / 255) as u8;
-                    bgra[dst + 3] = 255;
-                }
-            }
-        }
+        PixelFormat::Rgba8 => sample(sw, sh, |i| [data[i + 2], data[i + 1], data[i], data[i + 3]]),
         PixelFormat::Rgba16 => {
             let samples: &[u16] = bytemuck::cast_slice(data);
-            for y in 0..dh {
-                let sy = ((u64::from(y) * u64::from(sh)) / u64::from(dh)) as usize;
-                let row = sy * sw as usize;
-                for x in 0..dw {
-                    let sx = ((u64::from(x) * u64::from(sw)) / u64::from(dw)) as usize;
-                    let src = (row + sx) * 4;
-                    let dst = (y * dw + x) as usize * 4;
-                    bgra[dst] = (samples[src + 2] >> 8) as u8;
-                    bgra[dst + 1] = (samples[src + 1] >> 8) as u8;
-                    bgra[dst + 2] = (samples[src] >> 8) as u8;
-                    bgra[dst + 3] = 255;
-                }
-            }
+            sample(sw, sh, |i| [2, 1, 0, 3].map(|c| (samples[i + c] >> 8) as u8))
         }
         PixelFormat::RgbaF32 => {
             let samples: &[f32] = bytemuck::cast_slice(data);
             let to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
-            for y in 0..dh {
-                let sy = ((u64::from(y) * u64::from(sh)) / u64::from(dh)) as usize;
-                let row = sy * sw as usize;
-                for x in 0..dw {
-                    let sx = ((u64::from(x) * u64::from(sw)) / u64::from(dw)) as usize;
-                    let src = (row + sx) * 4;
-                    let dst = (y * dw + x) as usize * 4;
-                    bgra[dst] = to_u8(samples[src + 2]);
-                    bgra[dst + 1] = to_u8(samples[src + 1]);
-                    bgra[dst + 2] = to_u8(samples[src]);
-                    bgra[dst + 3] = 255;
-                }
-            }
+            sample(sw, sh, |i| {
+                let alpha = (samples[i + 3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                [to_u8(samples[i + 2]), to_u8(samples[i + 1]), to_u8(samples[i]), alpha]
+            })
         }
     }
-    Some(Thumb { width: dw as i32, height: dh as i32, bgra })
 }
 
-/// Computes the preview card rect (if a thumbnail is present) and every stat card rect.
+/// The thumbnail of a `sw` x `sh` picture whose pixel starting at sample `i` is `bgra(i)`.
+fn sample(sw: u32, sh: u32, bgra: impl Fn(usize) -> [u8; 4]) -> Option<Thumb> {
+    let scale_f = (f64::from(MAX_THUMB_W) / f64::from(sw)).min(f64::from(MAX_THUMB_H) / f64::from(sh)).min(1.0);
+    let dw = ((f64::from(sw) * scale_f).round() as u32).max(1);
+    let dh = ((f64::from(sh) * scale_f).round() as u32).max(1);
+    let mut out = Vec::with_capacity((dw * dh * 4) as usize);
+    let mut clear = false;
+    for y in 0..dh {
+        let row = ((u64::from(y) * u64::from(sh)) / u64::from(dh)) as usize * sw as usize;
+        for x in 0..dw {
+            let p = bgra((row + ((u64::from(x) * u64::from(sw)) / u64::from(dw)) as usize) * 4);
+            clear |= p[3] != 255;
+            out.extend_from_slice(&p);
+        }
+    }
+    Some(Thumb { width: dw as i32, height: dh as i32, bgra: out, clear, over: None })
+}
+
+/// Computes the preview card rect (if a thumbnail is present) and every stat card rect. The
+/// cards take the whole width, unless there are more than fit: then a scroll mark stands beside
+/// them.
 fn layout_content(st: &mut State, width: i32, view_h: i32) -> Option<CardRect> {
+    let mut preview = place_cards(st, width, view_h);
+    if st.content_h > view_h {
+        preview = place_cards(st, width - scale(GAP, st.dpi), view_h);
+    }
+    st.scroll = st.scroll.clamp(0, (st.content_h - view_h).max(0));
+    preview
+}
+
+fn place_cards(st: &mut State, width: i32, view_h: i32) -> Option<CardRect> {
     let s = |v: i32| scale(v, st.dpi);
-    let gap = s(7);
+    let gap = s(GAP);
     let card_h = s(46);
-    let scrollbar_w = s(6);
-    let avail_w = (width - scrollbar_w).max(s(120));
+    let width = width.max(s(120));
     let mut y = 0;
 
-    let preview_rect = if st.thumb.is_some() {
+    let preview_rect = st.thumb.is_some().then(|| {
         // cap thumbnail box height so cards stay visible even at minimum window height
         let thumb_h = s(188).min((view_h * 38 / 100).max(s(96)));
-        let r = CardRect { x: 0, y, w: avail_w, h: thumb_h };
-        y += thumb_h + s(10);
-        Some(r)
-    } else {
-        None
-    };
+        y = thumb_h + gap;
+        CardRect { x: 0, y: 0, w: width, h: thumb_h }
+    });
 
     st.rects.clear();
-    let half_w = (avail_w - gap) / 2;
-    let right_w = avail_w - half_w - gap;
+    let half_w = (width - gap) / 2;
     let mut col = 0;
     for card in &st.cards {
-        if card.wide {
-            if col == 1 {
-                y += card_h + gap;
-                col = 0;
-            }
-            st.rects.push(CardRect { x: 0, y, w: avail_w, h: card_h });
+        // a wide card starts a row of its own
+        if card.wide && col == 1 {
             y += card_h + gap;
+            col = 0;
+        }
+        let (x, w) = match (card.wide, col) {
+            (true, _) => (0, width),
+            (false, 0) => (0, half_w),
+            (false, _) => (half_w + gap, width - half_w - gap),
+        };
+        st.rects.push(CardRect { x, y, w, h: card_h });
+        if card.wide || col == 1 {
+            y += card_h + gap;
+            col = 0;
         } else {
-            let (cx, cw) = if col == 0 { (0, half_w) } else { (half_w + gap, right_w) };
-            st.rects.push(CardRect { x: cx, y, w: cw, h: card_h });
-            if col == 1 {
-                y += card_h + gap;
-                col = 0;
-            } else {
-                col = 1;
-            }
+            col = 1;
         }
     }
     if col == 1 {
         y += card_h + gap;
     }
     st.content_h = (y - gap).max(0);
-    let max_scroll = (st.content_h - view_h).max(0);
-    st.scroll = st.scroll.clamp(0, max_scroll);
     preview_rect
 }
 
-fn paint(hwnd: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    unsafe {
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mut client = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client);
-        let cw = client.right.max(1);
-        let ch = client.bottom.max(1);
+/// The colours the column is drawn in (`0x00BBGGRR`).
+struct Colours {
+    window: u32,
+    card: u32,
+    /// A card under the pointer, and its outline.
+    hot: u32,
+    hot_line: u32,
+    line: u32,
+    text: u32,
+    label: u32,
+    scroll: u32,
+}
 
-        // double-buffer to eliminate flicker during resize, hover and wheel scroll
-        let mem = CreateCompatibleDC(Some(hdc));
-        let bmp = CreateCompatibleBitmap(hdc, cw, ch);
-        let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+fn colours(themed: bool) -> Colours {
+    if themed {
+        let p = theme::palette();
+        Colours {
+            window: p.window,
+            card: p.button,
+            hot: p.button_hot,
+            hot_line: p.accent,
+            line: p.border,
+            text: p.text,
+            label: p.text_dim,
+            scroll: p.track,
+        }
+    } else {
+        let [window, card, text] = [COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT].map(|c| unsafe { GetSysColor(c) });
+        Colours { window, card, hot: card, hot_line: text, line: text, text, label: text, scroll: text }
+    }
+}
 
-        STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            let dpi = st.dpi;
-            let s = |v: i32| scale(v, dpi);
-            let (win_col, card_col, hot_col, border_col, accent_col, text_col, dim_col) = if st.themed {
-                let p = theme::palette();
-                (p.window, p.button, p.button_hot, p.border, p.accent, p.text, p.text_dim)
+/// Paints the column on `hdc`: all of it, into the buffer [`fields::paint_whole`] shows in one
+/// go (no flicker while resizing, scrolling or pointing).
+fn paint(hdc: HDC, client: &RECT) {
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let dpi = st.dpi;
+        let s = |v: i32| scale(v, dpi);
+        let c = colours(st.themed);
+        paint::fill(hdc, client, c.window);
+        let (cw, ch) = (client.right.max(1), client.bottom.max(1));
+        let preview = layout_content(&mut st, cw, ch);
+        let scroll = st.scroll;
+        let hovered = st.hovered;
+        let card = |r: &CardRect, fill, line| {
+            let y = r.y - scroll;
+            let r = RECT { left: r.x, top: y, right: r.x + r.w, bottom: y + r.h };
+            paint::rounded(hdc, &r, s(RADIUS), Ink { under: c.window, fill, line, width: s(1).max(1) });
+        };
+        let on_screen = |r: &CardRect| r.y - scroll + r.h > 0 && r.y - scroll < ch;
+
+        // the thumbnail, clear of its card's round corners
+        if let (Some(r), Some(thumb)) = (preview.filter(on_screen), &mut st.thumb) {
+            card(&r, c.card, c.line);
+            let pad = s(6);
+            let room = CardRect { x: r.x + pad, y: r.y - scroll + pad, w: r.w - 2 * pad, h: r.h - 2 * pad };
+            draw_thumb(hdc, thumb, room, c.card);
+        }
+
+        unsafe { SetBkMode(hdc, TRANSPARENT) };
+        for (i, (stat, r)) in st.cards.iter().zip(&st.rects).enumerate().filter(|(_, (_, r))| on_screen(r)) {
+            if hovered == Some(i) {
+                card(r, c.hot, c.hot_line);
             } else {
-                let text = GetSysColor(COLOR_WINDOWTEXT);
-                (
-                    GetSysColor(COLOR_BTNFACE),
-                    GetSysColor(COLOR_WINDOW),
-                    GetSysColor(COLOR_WINDOW),
-                    text,
-                    text,
-                    text,
-                    text,
-                )
+                card(r, c.card, c.line);
+            }
+            let y = r.y - scroll;
+            let line = |text: &str, font: HFONT, colour: u32, top: i32, bottom: i32| unsafe {
+                let old = SelectObject(hdc, HGDIOBJ(font.0));
+                SetTextColor(hdc, COLORREF(colour));
+                let mut chars = wide(text);
+                let len = chars.len() - 1;
+                let mut r = RECT { left: r.x + s(10), top, right: r.x + r.w - s(10), bottom };
+                let flags = DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+                DrawTextW(hdc, &mut chars[..len], &mut r, flags);
+                SelectObject(hdc, old);
             };
+            line(&stat.label, st.label_font, c.label, y + s(6), y + s(21));
+            line(&stat.value, st.value_font, c.text, y + s(21), y + r.h - s(4));
+        }
 
-            let bg_brush = CreateSolidBrush(COLORREF(win_col));
-            FillRect(mem, &client, bg_brush);
-            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+        // where the cards on screen stand among them all
+        if st.content_h > ch {
+            let bar_w = s(4);
+            let h = (i64::from(ch) * i64::from(ch) / i64::from(st.content_h)).max(i64::from(s(20))) as i32;
+            let most = (st.content_h - ch).max(1);
+            let y = (i64::from(scroll) * i64::from(ch - h) / i64::from(most)) as i32;
+            let r = RECT { left: cw - bar_w, top: y, right: cw, bottom: y + h };
+            paint::rounded(hdc, &r, bar_w, Ink { under: c.window, fill: c.scroll, line: c.scroll, width: 0 });
+        }
+    });
+}
 
-            let preview_rect = layout_content(&mut st, cw, ch);
-            let scroll = st.scroll;
-
-            // 1. Rounded thumbnail preview card (NAIS3 top-left hero)
-            if let (Some(pr), Some(thumb)) = (preview_rect, &st.thumb) {
-                let py = pr.y - scroll;
-                if py + pr.h > 0 && py < ch {
-                    let rad = s(10);
-                    let fill_b = CreateSolidBrush(COLORREF(card_col));
-                    let pen = CreatePen(PS_SOLID, 1, COLORREF(border_col));
-                    let ob = SelectObject(mem, HGDIOBJ(fill_b.0));
-                    let op = SelectObject(mem, HGDIOBJ(pen.0));
-                    let _ = RoundRect(mem, pr.x, py, pr.x + pr.w, py + pr.h, rad, rad);
-                    SelectObject(mem, op);
-                    SelectObject(mem, ob);
-                    let _ = DeleteObject(HGDIOBJ(pen.0));
-                    let _ = DeleteObject(HGDIOBJ(fill_b.0));
-
-                    // aspect-fit the thumbnail inside the rounded frame with 4 px inset
-                    let pad = s(4);
-                    let rx = pr.x + pad;
-                    let ry = py + pad;
-                    let rw = (pr.w - 2 * pad).max(1);
-                    let rh = (pr.h - 2 * pad).max(1);
-                    let scale_f =
-                        (f64::from(rw) / f64::from(thumb.width)).min(f64::from(rh) / f64::from(thumb.height)).min(1.0);
-                    let dw = ((f64::from(thumb.width) * scale_f).round() as i32).max(1);
-                    let dh = ((f64::from(thumb.height) * scale_f).round() as i32).max(1);
-                    let dx = rx + (rw - dw) / 2;
-                    let dy = ry + (rh - dh) / 2;
-
-                    let clip = CreateRoundRectRgn(rx, ry, rx + rw + 1, ry + rh + 1, s(7), s(7));
-                    SelectClipRgn(mem, Some(clip));
-                    let bmi = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: thumb.width,
-                            biHeight: -thumb.height,
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    SetStretchBltMode(mem, HALFTONE);
-                    let _ = SetBrushOrgEx(mem, 0, 0, None);
-                    StretchDIBits(
-                        mem,
-                        dx,
-                        dy,
-                        dw,
-                        dh,
-                        0,
-                        0,
-                        thumb.width,
-                        thumb.height,
-                        Some(thumb.bgra.as_ptr().cast()),
-                        &bmi,
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
-                    SelectClipRgn(mem, None);
-                    let _ = DeleteObject(HGDIOBJ(clip.0));
-                }
-            }
-
-            // 2. NAIS3 2-column rounded stat cards
-            SetBkMode(mem, TRANSPARENT);
-            let card_rad = s(8);
-            let pad_x = s(10);
-            let pad_top = s(6);
-            let val_y_off = s(21);
-            for (i, (card, r)) in st.cards.iter().zip(st.rects.iter()).enumerate() {
-                let cy = r.y - scroll;
-                if cy + r.h <= 0 || cy >= ch {
-                    continue;
-                }
-                let hovered = st.hovered == Some(i);
-                let fill = CreateSolidBrush(COLORREF(if hovered { hot_col } else { card_col }));
-                let pen = CreatePen(PS_SOLID, 1, COLORREF(if hovered { accent_col } else { border_col }));
-                let ob = SelectObject(mem, HGDIOBJ(fill.0));
-                let op = SelectObject(mem, HGDIOBJ(pen.0));
-                let _ = RoundRect(mem, r.x, cy, r.x + r.w, cy + r.h, card_rad, card_rad);
-                SelectObject(mem, op);
-                SelectObject(mem, ob);
-                let _ = DeleteObject(HGDIOBJ(pen.0));
-                let _ = DeleteObject(HGDIOBJ(fill.0));
-
-                // muted small label
-                let of = SelectObject(mem, HGDIOBJ(st.label_font.0));
-                SetTextColor(mem, COLORREF(dim_col));
-                let mut lr =
-                    RECT { left: r.x + pad_x, top: cy + pad_top, right: r.x + r.w - pad_x, bottom: cy + val_y_off };
-                let mut label_w = wide(&card.label);
-                let label_len = label_w.len().saturating_sub(1);
-                DrawTextW(
-                    mem,
-                    &mut label_w[..label_len],
-                    &mut lr,
-                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-
-                // crisp monospace value
-                SelectObject(mem, HGDIOBJ(st.value_font.0));
-                SetTextColor(mem, COLORREF(text_col));
-                let mut vr =
-                    RECT { left: r.x + pad_x, top: cy + val_y_off, right: r.x + r.w - pad_x, bottom: cy + r.h - s(4) };
-                let mut val_w = wide(&card.value);
-                let val_len = val_w.len().saturating_sub(1);
-                DrawTextW(mem, &mut val_w[..val_len], &mut vr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(mem, of);
-            }
-
-            // 3. Minimalist slim scrollbar indicator when cards overflow
-            if st.content_h > ch && ch > 0 {
-                let bar_w = s(3).max(2);
-                let bx = cw - bar_w - s(1);
-                let thumb_h = ((ch as i64 * ch as i64) / st.content_h as i64).max(s(20) as i64) as i32;
-                let max_scroll = (st.content_h - ch).max(1);
-                let by = ((st.scroll as i64 * (ch - thumb_h) as i64) / max_scroll as i64) as i32;
-                let sb_brush = CreateSolidBrush(COLORREF(border_col));
-                let sb_pen = CreatePen(PS_SOLID, 1, COLORREF(border_col));
-                let ob = SelectObject(mem, HGDIOBJ(sb_brush.0));
-                let op = SelectObject(mem, HGDIOBJ(sb_pen.0));
-                let _ = RoundRect(mem, bx, by, bx + bar_w, by + thumb_h, bar_w, bar_w);
-                SelectObject(mem, op);
-                SelectObject(mem, ob);
-                let _ = DeleteObject(HGDIOBJ(sb_pen.0));
-                let _ = DeleteObject(HGDIOBJ(sb_brush.0));
-            }
-        });
-
-        let _ = BitBlt(hdc, 0, 0, cw, ch, Some(mem), 0, 0, SRCCOPY);
-        SelectObject(mem, old_bmp);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem);
-        let _ = EndPaint(hwnd, &ps);
+/// Draws `thumb` as large as `room` takes (never enlarged) in the middle of it, on a card of
+/// `colour`.
+fn draw_thumb(hdc: HDC, thumb: &mut Thumb, room: CardRect, colour: u32) {
+    let (tw, th) = (thumb.width, thumb.height);
+    let fit = (f64::from(room.w.max(1)) / f64::from(tw)).min(f64::from(room.h.max(1)) / f64::from(th)).min(1.0);
+    let w = ((f64::from(tw) * fit).round() as i32).max(1);
+    let h = ((f64::from(th) * fit).round() as i32).max(1);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: tw,
+            biHeight: -th,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (x, y) = (room.x + (room.w - w) / 2, room.y + (room.h - h) / 2);
+    let pixels = thumb.on(colour).as_ptr().cast();
+    unsafe {
+        SetStretchBltMode(hdc, HALFTONE);
+        let _ = SetBrushOrgEx(hdc, 0, 0, None);
+        StretchDIBits(hdc, x, y, w, h, 0, 0, tw, th, Some(pixels), &info, DIB_RGB_COLORS, SRCCOPY);
     }
 }
 
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            paint(hwnd);
-            LRESULT(0)
-        }
+        WM_PAINT => fields::paint_whole(hwnd, paint),
         WM_MOUSEMOVE => {
             let (x, y) = point_from_lparam(lp);
             let need_redraw = STATE.with(|cell| {
                 let mut st = cell.borrow_mut();
                 if !st.tracked {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                        st.tracked = true;
-                    }
+                    fields::track_leave(hwnd);
+                    st.tracked = true;
                 }
                 let cy = y + st.scroll;
                 let hit = st.rects.iter().position(|r| r.contains(x, cy));
