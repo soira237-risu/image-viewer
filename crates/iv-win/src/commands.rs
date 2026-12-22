@@ -11,6 +11,8 @@ pub enum Command {
     FileFixExtension,
     /// The batch conversion window: a whole folder to another format.
     FileBatchConvert,
+    /// The batch conversion window on the current image alone, with all its options.
+    FileConvert,
     /// Move the current file to the Recycle Bin (asking first) and show the next image.
     FileDelete,
     /// Put the file itself on the clipboard, for pasting in Explorer or a chat.
@@ -72,12 +74,13 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 42] = [
+    pub const ALL: [Command; 43] = [
         Command::FileOpen,
         Command::FileSave,
         Command::FileSaveAs,
         Command::FileFixExtension,
         Command::FileBatchConvert,
+        Command::FileConvert,
         Command::FileDelete,
         Command::FileCopyFile,
         Command::FileCopyPath,
@@ -124,6 +127,7 @@ impl Command {
             Command::FileSaveAs => "file.save_as",
             Command::FileFixExtension => "file.fix_extension",
             Command::FileBatchConvert => "file.batch_convert",
+            Command::FileConvert => "file.convert",
             Command::FileDelete => "file.delete",
             Command::FileCopyFile => "file.copy_file",
             Command::FileCopyPath => "file.copy_path",
