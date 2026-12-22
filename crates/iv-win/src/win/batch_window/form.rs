@@ -3,18 +3,15 @@
 
 use std::path::Path;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
-use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, CB_ADDSTRING, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE, EN_CHANGE, SW_HIDE, SW_SHOWNA,
-    SendMessageW, ShowWindow,
-};
+use windows::Win32::UI::WindowsAndMessaging::{BN_CLICKED, CBN_SELCHANGE, EN_CHANGE, SW_HIDE, SW_SHOWNA, ShowWindow};
 
 use iv_codec::encode::OptionKind;
 
-use super::{ID_BROWSE_SOURCE, ID_SLOT, Window, quietly, running, selected, strings, with_window};
+use super::{ID_BROWSE_SOURCE, ID_SLOT, Window, quietly, running, strings, with_window};
 use crate::batch::{self, Form, MAX_EXTRAS, OptionText};
-use crate::win::{UiEvent, controls, dialogs, post_ui, wide};
+use crate::win::{UiEvent, controls, dialogs, post_ui};
 
 /// Makes the rows under the quality those of the chosen format's own options, worded in the
 /// window's language. What the rows held is kept for the format they belonged to and comes back
@@ -32,7 +29,7 @@ pub(super) fn show_options(w: &Window) {
                 }
             }
         }
-        let index = selected(w.format);
+        let index = controls::selected(w.format);
         let choice = index.and_then(|i| w.choices.get(i));
         let mut specs = choice.into_iter().flat_map(|c| c.extras());
         for slot in &w.slots {
@@ -66,15 +63,9 @@ pub(super) fn show_options(w: &Window) {
                 }
                 OptionKind::Choice { values, .. } => {
                     controls::set_text(slot.label, text.label);
-                    unsafe {
-                        SendMessageW(slot.combo, CB_RESETCONTENT, None, None);
-                        for v in values {
-                            let name = wide(batch::choice_text(spec.key, v, s));
-                            SendMessageW(slot.combo, CB_ADDSTRING, None, Some(LPARAM(name.as_ptr() as isize)));
-                        }
-                        let at = values.iter().position(|v| *v == value).unwrap_or(0);
-                        SendMessageW(slot.combo, CB_SETCURSEL, Some(WPARAM(at)), None);
-                    }
+                    let names: Vec<&str> = values.iter().map(|v| batch::choice_text(spec.key, v, s)).collect();
+                    let at = values.iter().position(|v| *v == value).unwrap_or(0);
+                    controls::set_items(slot.combo, &names, at);
                 }
             }
         }
@@ -94,7 +85,7 @@ pub(super) fn slot_changed(id: i32, code: u32) -> bool {
 pub(super) fn sync_enabled() {
     let running = running();
     with_window(|w| {
-        let choice = selected(w.format).and_then(|i| w.choices.get(i)).copied();
+        let choice = controls::selected(w.format).and_then(|i| w.choices.get(i)).copied();
         let e = batch::enabled(choice, controls::checked(w.lossless), &controls::long_text(w.out), running);
         let focus = unsafe { GetFocus() };
         let mut lost_focus = false;
@@ -121,7 +112,7 @@ pub(super) fn sync_enabled() {
 /// The fields as they are now.
 pub(super) fn read_form() -> Option<Form> {
     with_window(|w| {
-        let choice = selected(w.format).and_then(|i| w.choices.get(i))?;
+        let choice = controls::selected(w.format).and_then(|i| w.choices.get(i))?;
         Some(Form {
             source: controls::long_text(w.source),
             out_dir: controls::long_text(w.out),

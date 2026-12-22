@@ -209,7 +209,7 @@ fn a_formats_own_options_show_under_the_quality() {
     );
     assert_eq!(controls::text(slots[1].label), "Bit depth");
     assert_eq!(items(slots[1].combo), ["8-bit", "10-bit"]);
-    assert_eq!(selected(slots[1].combo), Some(0));
+    assert_eq!(controls::selected(slots[1].combo), Some(0));
     assert_eq!((controls::text(slots[2].label), items(slots[2].combo)), ("Chroma".into(), sampling()));
     assert_eq!([slots[3].label, slots[3].number].map(controls::text), ["Alpha quality", "0"]);
 
@@ -252,12 +252,12 @@ fn a_formats_own_options_show_under_the_quality() {
     );
     choose(FormatId::Png);
     assert_eq!(items(slots[0].combo), ["Fast", "Default", "Smallest"]);
-    assert_eq!(selected(slots[0].combo), Some(1));
+    assert_eq!(controls::selected(slots[0].combo), Some(1));
     assert_eq!(parts(&slots[1]), [false; 5]);
     // back on AVIF its rows hold what they held
     choose(FormatId::Avif);
-    assert_eq!((controls::text(slots[0].number), selected(slots[1].combo)), ("3".into(), Some(1)));
-    assert_eq!(selected(slots[2].combo), Some(2));
+    assert_eq!((controls::text(slots[0].number), controls::selected(slots[1].combo)), ("3".into(), Some(1)));
+    assert_eq!(controls::selected(slots[2].combo), Some(2));
 
     // the converted preview is made with them, once the typing pauses
     set_files(&files());
@@ -276,7 +276,7 @@ fn a_formats_own_options_show_under_the_quality() {
     set_language(&crate::i18n::KO);
     assert_eq!([slots[0].label, slots[0].number].map(controls::text), ["인코딩 속도", "9"]);
     assert_eq!(
-        (items(slots[1].combo), selected(slots[1].combo)),
+        (items(slots[1].combo), controls::selected(slots[1].combo)),
         (vec!["8비트".to_string(), "10비트".into()], Some(1))
     );
     set_language(&crate::i18n::EN);

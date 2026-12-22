@@ -11,14 +11,13 @@ use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_REPORT, LVS_SINGLESEL, WC_LISTVIEWW,
+    LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETITEMTEXTW,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
-use super::controls::{self, Builder, scale};
+use super::controls::{self, Builder, MARGIN, scale};
 use super::{UiEvent, post_ui, theme, wide};
 use crate::help::Row;
 use crate::i18n::{Strings, fill};
@@ -27,7 +26,6 @@ use crate::i18n::{Strings, fill};
 const WIDTH: i32 = 540;
 const HEIGHT: i32 = 560;
 const ACTION_COLUMN: i32 = 220;
-const MARGIN: i32 = 10;
 const ID_LIST: i32 = 100;
 /// Esc in a window driven by `IsDialogMessageW`.
 const ID_CANCEL: i32 = 2;
@@ -92,15 +90,8 @@ fn create(owner: HWND, t: &Strings) -> windows::core::Result<Window> {
         if themed {
             theme::style_window(hwnd, theme::Backdrop::Acrylic);
         }
-        let b = Builder::new(hwnd, dpi);
-        let list_style = LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | WS_TABSTOP.0 | WS_BORDER.0 | WS_VSCROLL.0;
-        let list =
-            b.add(WC_LISTVIEWW, "", list_style, MARGIN, MARGIN, WIDTH - 2 * MARGIN, HEIGHT - 2 * MARGIN, ID_LIST)?;
-        let ex_style = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize;
-        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(ex_style as usize)), Some(LPARAM(ex_style)));
-        if themed {
-            theme::theme_list_view(list);
-        }
+        let b = Builder::new(hwnd, dpi, themed);
+        let list = b.list(WS_VSCROLL.0, MARGIN, MARGIN, WIDTH - 2 * MARGIN, HEIGHT - 2 * MARGIN, ID_LIST)?;
         for (i, text) in [t.help_action, t.help_keys].into_iter().enumerate() {
             let mut text = wide(text);
             let col = LVCOLUMNW {
@@ -204,13 +195,15 @@ pub fn hide() {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if THEMED.with(Cell::get)
+        && let Some(r) = theme::message(msg, wp, lp)
+    {
+        return r;
+    }
     match msg {
         WM_COMMAND if (wp.0 & 0xffff) as i32 == ID_CANCEL => {
             post_ui(UiEvent::HelpClosed);
             LRESULT(0)
-        }
-        WM_CTLCOLORSTATIC if THEMED.with(Cell::get) => {
-            theme::ctl_color(msg, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
         }
         WM_CLOSE => {
             post_ui(UiEvent::HelpClosed);

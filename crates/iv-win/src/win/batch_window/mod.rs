@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Controls::{LVM_REDRAWITEMS, LVM_SETITEMCOUNT, PBM_SETPOS, PBM_SETRANGE32};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_GETCURSEL, IsWindowVisible, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SendMessageW, SetTimer, ShowWindow,
+    IsWindowVisible, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SendMessageW, SetTimer, ShowWindow,
 };
 
 use iv_codec::encode::{OptionKind, OptionSpec};
@@ -52,7 +52,7 @@ use crate::i18n::{Strings, fill};
 use crate::win::controls;
 use create::create;
 use form::{request_list, show_options, sync_enabled};
-use list::{COLUMNS, select_row, set_column};
+use list::{COLUMNS, fit_columns, select_row, set_column};
 use preview::request_preview;
 pub use preview::set_preview;
 
@@ -117,7 +117,7 @@ impl Slot {
             OptionKind::Int { .. } => controls::text(self.number),
             OptionKind::Bool { .. } => controls::checked(self.check).to_string(),
             OptionKind::Choice { values, .. } => {
-                selected(self.combo).and_then(|i| values.get(i)).copied().unwrap_or_default().to_string()
+                controls::selected(self.combo).and_then(|i| values.get(i)).copied().unwrap_or_default().to_string()
             }
         }
     }
@@ -216,10 +216,6 @@ fn quietly<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
-fn selected(combo: HWND) -> Option<usize> {
-    usize::try_from(unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 }).ok()
-}
-
 /// Starts (again) the wait after which the list or the preview is brought up to date.
 fn schedule(hwnd: HWND, timer: usize, delay: u32) {
     unsafe {
@@ -311,6 +307,7 @@ pub fn set_files(files: &[Found]) {
         controls::set_text(w.summary, &summary);
         quietly(|| unsafe {
             SendMessageW(w.list, LVM_SETITEMCOUNT, Some(WPARAM(count)), None);
+            fit_columns(w.list, w.dpi.get());
             select_row(w.list, (count > 0).then_some(0));
             let _ = InvalidateRect(Some(w.list), None, true);
         });
@@ -359,7 +356,7 @@ pub fn set_language(s: &'static Strings) {
             controls::set_text(*h, text(s));
         }
         for (i, title) in COLUMNS.iter().enumerate() {
-            set_column(w.list, i, title(s), None, false);
+            set_column(w.list, i, title(s), false);
         }
         // the format's own options are worded again, holding what they held
         show_options(w);

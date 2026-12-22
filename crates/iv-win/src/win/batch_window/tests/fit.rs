@@ -22,7 +22,7 @@ use super::super::list::{STATUS_COLUMN, column_widths};
 use super::super::{ID_CLOSE, Window, create, show_options};
 use super::{choices, close, open, with};
 use crate::batch::{self, Row, RowState};
-use crate::win::controls;
+use crate::win::{controls, theme};
 
 /// A control of a laid-out window, in the window's client pixels.
 struct Placed {
@@ -197,7 +197,7 @@ fn everything_fits_at_every_dpi_in_both_languages() {
                     for b in &all[i + 1..] {
                         // a drop-down list's rectangle is its open height: compare its closed row
                         let row = |p: &Placed| match p.class.eq_ignore_ascii_case("ComboBox") {
-                            true => RECT { bottom: p.rect.top + px(24), ..p.rect },
+                            true => RECT { bottom: p.rect.top + px(controls::CONTROL_H), ..p.rect },
                             false => p.rect,
                         };
                         assert!(
@@ -214,10 +214,21 @@ fn everything_fits_at_every_dpi_in_both_languages() {
             // the checks below are on the window as designed: its tightest
             arrange(&w, (px(WIDTH), px(HEIGHT)));
             let at = format!("{} at {dpi} DPI", s.batch_title);
-            // the columns: all three inside the list, leaving the vertical scroll bar its room
-            let columns: i32 = column_widths(LEFT_W).iter().map(|c| px(*c)).sum();
-            assert!(columns + arrow_w <= px(LEFT_W), "{at}: columns {columns} px in {} px", px(LEFT_W));
-            assert!(column_widths(LEFT_W)[0] >= 240, "the file column keeps most of the list");
+            assert_eq!(theme::primaries(w.hwnd), 1, "{at}: one button is filled with the accent");
+            // the columns fill the list exactly, with and without its vertical scroll bar, and the
+            // file keeps most of it
+            let mut list = RECT::default();
+            unsafe { GetClientRect(w.list, &mut list).unwrap() };
+            assert!(list.right > px(LEFT_W) - px(10), "{at}: {} px inside a list of {} px", list.right, px(LEFT_W));
+            for room in [list.right, list.right - arrow_w] {
+                let columns = column_widths(room, dpi);
+                assert_eq!(columns.iter().sum::<i32>(), room, "{at}: columns {columns:?}");
+                assert!(columns[0] >= px(240), "{at}: the file column is {} px", columns[0]);
+            }
+            for (i, want) in column_widths(list.right, dpi).into_iter().enumerate() {
+                let got = unsafe { SendMessageW(w.list, LVM_GETCOLUMNWIDTH, Some(WPARAM(i)), None) }.0 as i32;
+                assert_eq!(got, want, "{at}: column {i}");
+            }
 
             let fits = |control: HWND, lines: &[String]| {
                 let mut room = RECT::default();
