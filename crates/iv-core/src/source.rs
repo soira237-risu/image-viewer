@@ -41,6 +41,14 @@ impl Source {
         }
     }
 
+    /// The bytes directly, for memory-backed sources (zero copy).
+    pub fn as_slice(&self) -> Option<&[u8]> {
+        match &self.kind {
+            SourceKind::Memory { bytes, .. } => Some(bytes),
+            SourceKind::File(_) => None,
+        }
+    }
+
     /// Name shown to the user (file name, or the name given to an in-memory source).
     pub fn display_name(&self) -> String {
         match &self.kind {
