@@ -362,10 +362,8 @@ impl App {
         if let (Some(sel_px), Some(sel_screen)) = (self.selection, selection_screen) {
             let dpi = self.dpi();
             let text = format!("{} × {}", sel_px.width, sel_px.height);
-            if self.crop_label.as_ref().is_none_or(|(t, d, _)| *t != text || *d != dpi) {
-                self.crop_label = super::super::label::rasterise_smooth(&text, dpi).map(|l| (text, dpi, l));
-            }
-            raster::draw_crop_overlay(frame, sel_screen, dpi, self.crop_label.as_ref().map(|(_, _, l)| l));
+            let label = self.crop_label.rasterise_smooth(&text, dpi);
+            raster::draw_crop_overlay(frame, sel_screen, dpi, label);
         }
         if let Some(radius_px) = brush_screen_radius {
             raster::draw_brush_cursor(frame, self.cursor, radius_px);
@@ -382,28 +380,32 @@ impl App {
         }
         if self.hud_active() {
             let dpi = self.dpi();
-            if let Some(text) = self.hud_status_text()
-                && self.hud_label.as_ref().is_none_or(|(t, d, _)| *t != text || *d != dpi)
-            {
-                // whole and supersampled: the text changes with the image or zoom, not per frame,
-                // so its kerning is kept and its strokes come out smooth
-                self.hud_label = super::super::label::rasterise_smooth(&text, dpi).map(|l| (text, dpi, l));
-            }
+            let text = self.hud_status_text();
+            let can_navigate = self.hud_can_navigate();
+            let is_fitted = self.display.as_ref().is_some_and(|d| d.view.is_fitted());
+            let (cursor, hovered, pressed) = (self.cursor, self.hud_hover, self.hud_pressed);
+            // whole and supersampled: the text changes with the image or zoom, not per frame,
+            // so its kerning is kept and its strokes come out smooth
+            let hud_label = match text {
+                Some(text) => self.hud_label.rasterise_smooth(&text, dpi),
+                None => None,
+            };
             let mut input = HudInput {
                 viewport: (frame.width(), frame.height()),
                 dpi,
-                label: self.hud_label.as_ref().map(|(_, _, l)| l),
+                label: hud_label,
                 hdr_active: frame.hdr().is_some(),
-                can_navigate: self.hud_can_navigate(),
-                is_fitted: self.display.as_ref().is_some_and(|d| d.view.is_fitted()),
-                hovered: self.hud_hover,
-                pressed: self.hud_pressed,
+                can_navigate,
+                is_fitted,
+                hovered,
+                pressed,
                 dark: theme::is_dark(),
             };
             let lay = hud::layout(&input);
-            self.hud_hover = lay.hit_test(self.cursor.0, self.cursor.1);
-            input.hovered = self.hud_hover;
+            let hot = lay.hit_test(cursor.0, cursor.1);
+            input.hovered = hot;
             hud::draw(frame, &lay, &input);
+            self.hud_hover = hot;
             self.hud_layout = lay;
         } else {
             self.hud_layout = HudLayout::default();

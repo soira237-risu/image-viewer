@@ -24,6 +24,9 @@ use crate::raster::{Label, Piece};
 /// one or two languages need far fewer).
 const MAX_PIECES: usize = 64;
 
+/// Supersampled labels kept per [`LabelLruCache`] before the least recently used is dropped.
+const MAX_LABELS: usize = 16;
+
 /// Rasterised pieces of text at one DPI: text that keeps changing in a few characters costs GDI
 /// work only for the pieces not seen before.
 #[derive(Default)]
@@ -51,6 +54,73 @@ impl LabelCache {
         }
         let pieces: Vec<&Piece> = parts.iter().map(|&p| &self.pieces[p]).collect();
         Some(Label::joined(&pieces))
+    }
+}
+
+/// A bounded LRU cache of supersampled labels ([`rasterise_smooth`]), keyed by text and DPI.
+/// The HUD status and crop size alternate between a few strings (zoom %, W×H, rotated
+/// dimensions); keeping those labels avoids rasterising them again on every redraw.
+pub struct LabelLruCache {
+    capacity: usize,
+    /// Oldest first, most recently used last.
+    entries: Vec<(String, u32, Label)>,
+}
+
+impl Default for LabelLruCache {
+    fn default() -> Self {
+        Self::new(MAX_LABELS)
+    }
+}
+
+impl LabelLruCache {
+    pub fn new(capacity: usize) -> Self {
+        Self { capacity: capacity.max(1), entries: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn find(&self, text: &str, dpi: u32) -> Option<usize> {
+        self.entries.iter().position(|(t, d, _)| *d == dpi && t == text)
+    }
+
+    /// `text` at `dpi` if cached, marking it most recently used.
+    pub fn get(&mut self, text: &str, dpi: u32) -> Option<&Label> {
+        let at = self.find(text, dpi)?;
+        let entry = self.entries.remove(at);
+        self.entries.push(entry);
+        self.entries.last().map(|(_, _, label)| label)
+    }
+
+    /// `text` rasterised at `dpi` like [`rasterise_smooth`], from the cache when present; a new
+    /// label replaces the least recently used one at capacity. `None` when GDI cannot rasterise
+    /// it or `text` is empty (nothing is cached in that case).
+    pub fn rasterise_smooth(&mut self, text: &str, dpi: u32) -> Option<&Label> {
+        self.get_or_insert(text, dpi, || rasterise_smooth(text, dpi))
+    }
+
+    /// Like [`Self::rasterise_smooth`], with `make` producing a label on a miss.
+    pub fn get_or_insert(&mut self, text: &str, dpi: u32, make: impl FnOnce() -> Option<Label>) -> Option<&Label> {
+        if let Some(at) = self.find(text, dpi) {
+            let entry = self.entries.remove(at);
+            self.entries.push(entry);
+            return self.entries.last().map(|(_, _, label)| label);
+        }
+        let label = make()?;
+        if self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push((text.to_owned(), dpi, label));
+        self.entries.last().map(|(_, _, label)| label)
     }
 }
 
@@ -275,5 +345,76 @@ mod tests {
         cache.label("Frame 31 / 13", 96).unwrap();
         assert_eq!(cache.pieces.len(), seen);
         assert!(cache.label("", 96).is_none());
+    }
+
+    fn synthetic_label(text: &str, dpi: u32) -> Label {
+        let width = text.len() as u32;
+        let height = dpi / 48;
+        Label { width, height, coverage: vec![(dpi & 255) as u8; width as usize * height as usize] }
+    }
+
+    #[test]
+    fn smooth_label_lru_cache_hits_evicts_and_separates_dpi() {
+        use std::cell::Cell;
+        let builds = Cell::new(0u32);
+        let mut cache = LabelLruCache::new(2);
+        let fetch = |cache: &mut LabelLruCache, text: &str, dpi: u32| -> Label {
+            cache
+                .get_or_insert(text, dpi, || {
+                    builds.set(builds.get() + 1);
+                    Some(synthetic_label(text, dpi))
+                })
+                .unwrap()
+                .clone()
+        };
+
+        // first lookups miss and build; repeated lookup hits
+        assert_eq!(fetch(&mut cache, "a", 96), synthetic_label("a", 96));
+        assert_eq!(fetch(&mut cache, "b", 96), synthetic_label("b", 96));
+        assert_eq!(builds.get(), 2);
+        assert_eq!(fetch(&mut cache, "a", 96), synthetic_label("a", 96));
+        assert_eq!(builds.get(), 2, "hit does not rebuild");
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("a", 96).is_some());
+        assert!(cache.get("missing", 96).is_none());
+
+        // hitting "a" made "b" least recently used, so "c" evicts "b" at capacity
+        assert_eq!(fetch(&mut cache, "c", 96), synthetic_label("c", 96));
+        assert_eq!(builds.get(), 3);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("b", 96).is_none(), "b evicted");
+        assert_eq!(fetch(&mut cache, "a", 96), synthetic_label("a", 96));
+        assert_eq!(builds.get(), 3, "a kept");
+        assert_eq!(fetch(&mut cache, "b", 96), synthetic_label("b", 96));
+        assert_eq!(builds.get(), 4, "b is built again after eviction");
+        assert_eq!(fetch(&mut cache, "a", 96), synthetic_label("a", 96));
+
+        // the same text at another DPI is a different entry (no stale label)
+        let high = fetch(&mut cache, "a", 192);
+        assert_eq!(high, synthetic_label("a", 192));
+        assert_ne!(high, synthetic_label("a", 96));
+        assert_eq!(builds.get(), 5);
+        assert!(cache.get("a", 96).is_some(), "the 96 DPI entry stays cached");
+        assert_eq!(cache.get("a", 192), Some(&synthetic_label("a", 192)));
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(cache.get("a", 96).is_none());
+    }
+
+    #[test]
+    fn smooth_label_lru_cache_returns_exact_rasterised_labels() {
+        let mut cache = LabelLruCache::default();
+        let text = "3840×2160  ·  100%";
+        let direct = rasterise_smooth(text, 192).expect("smooth label");
+        assert_eq!(cache.rasterise_smooth(text, 192), Some(&direct));
+        assert_eq!(cache.rasterise_smooth(text, 192), Some(&direct));
+        assert_eq!(cache.len(), 1, "second call is a hit");
+        // another string does not disturb the cached label
+        let other = "2160×3840  ·  100%";
+        assert_eq!(cache.rasterise_smooth(other, 192), rasterise_smooth(other, 192).as_ref());
+        assert_eq!(cache.rasterise_smooth(text, 192), Some(&direct));
+        assert!(cache.rasterise_smooth("", 192).is_none());
+        assert_eq!(cache.len(), 2, "empty text is not cached");
     }
 }
