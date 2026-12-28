@@ -214,9 +214,10 @@ pub fn encode(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
         }
     }
 
-    let iv_codec::Decoded { info, image, animation, .. } = registry.decode_unmanaged(&src, &CancelToken::never())?;
+    let iv_codec::FirstFrame { decoded, dropped_frames } =
+        registry.decode_unmanaged_first_frame(&src, &CancelToken::never())?;
     drop(src);
-    let dropped_frames = animation.map_or(0, |a| a.frames.len().saturating_sub(1));
+    let iv_codec::Decoded { info, image, .. } = decoded;
     let edited = apply::apply_ops(&image, info.orientation, &req.ops)?;
     // only the metadata is needed from here on: the decoded pixels are freed before the
     // encoder's copy is made

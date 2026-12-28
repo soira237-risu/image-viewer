@@ -860,3 +860,103 @@ fn pixel_ops_cutout_trim_and_brush_export_with_alpha() {
     let mid = (8 * 16 + 8) * 4;
     assert_eq!(&saved.image.data()[mid..mid + 4], &[210, 30, 120, 255]);
 }
+
+fn solid_frame(w: u32, h: u32, i: u8) -> RgbaImage {
+    RgbaImage::from_pixel(w, h, Rgba([i.wrapping_mul(37), i.wrapping_mul(71), i.wrapping_mul(19), 255]))
+}
+
+fn gif_animation(frames: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+        enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+        for i in 0..frames {
+            enc.encode_frame(image::Frame::new(solid_frame(4, 4, i as u8))).unwrap();
+        }
+    }
+    out
+}
+
+fn le24(v: u32) -> [u8; 3] {
+    let b = v.to_le_bytes();
+    [b[0], b[1], b[2]]
+}
+
+fn riff_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut c = tag.to_vec();
+    c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    c.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        c.push(0);
+    }
+    c
+}
+
+fn webp_animation(frames: usize) -> Vec<u8> {
+    let (w, h) = (4u32, 4u32);
+    let mut body = b"WEBP".to_vec();
+    let mut vp8x = vec![0x02 | 0x10, 0, 0, 0];
+    vp8x.extend_from_slice(&le24(w - 1));
+    vp8x.extend_from_slice(&le24(h - 1));
+    body.extend(riff_chunk(b"VP8X", &vp8x));
+    body.extend(riff_chunk(b"ANIM", &[0; 6]));
+    for i in 0..frames {
+        let mut still = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(solid_frame(w, h, i as u8)).write_to(&mut still, ImageFormat::WebP).unwrap();
+        let still = still.into_inner();
+        let mut anmf = Vec::new();
+        anmf.extend_from_slice(&le24(0));
+        anmf.extend_from_slice(&le24(0));
+        anmf.extend_from_slice(&le24(w - 1));
+        anmf.extend_from_slice(&le24(h - 1));
+        anmf.extend_from_slice(&le24(50));
+        anmf.push(0b10);
+        anmf.extend_from_slice(&still[12..]);
+        body.extend(riff_chunk(b"ANMF", &anmf));
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+fn apng_animation(frames: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, 4, 4);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_animated(frames as u32, 0).unwrap();
+        let mut writer = enc.write_header().unwrap();
+        for i in 0..frames {
+            writer.set_frame_delay(50, 1000).unwrap();
+            writer.write_image_data(solid_frame(4, 4, i as u8).as_raw()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    out
+}
+
+#[test]
+fn animated_containers_report_exact_dropped_frames_and_first_frame_pixels() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&str, Vec<u8>, usize); 6] = [
+        ("three.gif", gif_animation(3), 3),
+        ("three.webp", webp_animation(3), 3),
+        ("three.png", apng_animation(3), 3),
+        ("one.gif", gif_animation(1), 1),
+        ("one.webp", webp_animation(1), 1),
+        ("one.png", apng_animation(1), 1),
+    ];
+    let reg = default_registry();
+    for (name, bytes, frames) in cases {
+        let src = write(dir.path(), name, &bytes);
+        let dest = dir.path().join(format!("{name}.out.png"));
+        let outcome = run(&request(&src, &dest, FormatId::Png, vec![]));
+        let ExportOutcome::Encoded { dropped_frames, .. } = outcome else { panic!("{name}: {outcome:?}") };
+        assert_eq!(dropped_frames, frames.saturating_sub(1), "{name}: dropped frames");
+        let full = reg.decode_unmanaged(&Source::from_path(&src), &CancelToken::never()).unwrap();
+        let out = reg.decode_unmanaged(&Source::from_path(&dest), &CancelToken::never()).unwrap();
+        assert_eq!(out.image.data(), full.image.data(), "{name}: exported pixels are frame 0");
+    }
+}

@@ -4,7 +4,7 @@ use iv_core::panic::catch;
 use iv_core::{CancelToken, Error, FormatId, ImageBuf, ImageInfo, Result, Source};
 
 use crate::color::DisplayProfile;
-use crate::decoder::{Decoded, Decoder};
+use crate::decoder::{Decoded, Decoder, FirstFrame};
 use crate::metadata::Metadata;
 use crate::sniff::{SNIFF_LEN, sniff};
 
@@ -98,6 +98,13 @@ impl Registry {
         self.try_each(src, id.format, |d| d.decode(src, id.format, cancel))
     }
 
+    /// Like [`Self::decode_unmanaged`], but only the first frame of an animation is decoded;
+    /// the other frames are counted from the container without decoding their pixels.
+    pub fn decode_unmanaged_first_frame(&self, src: &Source, cancel: &CancelToken) -> Result<FirstFrame> {
+        let id = self.identify(src)?;
+        self.try_each(src, id.format, |d| d.decode_first_frame(src, id.format, cancel))
+    }
+
     /// Decodes with the first decoder that succeeds. Pixels with an embedded RGB ICC profile come
     /// back converted to sRGB (`Decoded::color_managed`); `info.icc_profile` still describes the
     /// file.
@@ -121,6 +128,27 @@ impl Registry {
         decoded.color_managed =
             catch("colour management", || Ok(crate::color::to_display(&mut decoded, display).is_ok()))?;
         Ok(decoded)
+    }
+
+    /// Like [`Self::decode`], but only the first frame of an animation is decoded.
+    pub fn decode_first_frame(&self, src: &Source, cancel: &CancelToken) -> Result<FirstFrame> {
+        self.decode_for_display_first_frame(src, cancel, None)
+    }
+
+    /// [`Self::decode_first_frame`] for showing on a monitor whose colour space is `display`:
+    /// the same colour management as [`Self::decode_for_display`], on the first frame only.
+    pub fn decode_for_display_first_frame(
+        &self,
+        src: &Source,
+        cancel: &CancelToken,
+        display: Option<&DisplayProfile>,
+    ) -> Result<FirstFrame> {
+        let id = self.identify(src)?;
+        let mut first = self.try_each(src, id.format, |d| d.decode_first_frame(src, id.format, cancel))?;
+        cancel.check()?;
+        first.decoded.color_managed =
+            catch("colour management", || Ok(crate::color::to_display(&mut first.decoded, display).is_ok()))?;
+        Ok(first)
     }
 
     /// Everything known about `src` beyond its pixels: what probing finds (EXIF, ICC profile),

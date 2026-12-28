@@ -22,3 +22,4 @@ moxcms.workspace = true
 zip.workspace = true
 image.workspace = true
 tempfile.workspace = true
+png.workspace = true

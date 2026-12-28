@@ -19,7 +19,7 @@ use iv_core::{
 };
 
 use crate::cicp::{self, Cicp};
-use crate::decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo};
+use crate::decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo, FirstFrame};
 
 /// The `cICP` chunk of the PNG `src`, read by walking the chunk headers up to the image data
 /// (where the chunk must come before). `None` when there is none, it is malformed, or it names
@@ -284,6 +284,205 @@ fn decode_rgba(dec: impl ImageDecoder, width: u32, height: u32) -> Result<ImageB
     ImageBuf::new(width, height, out_format, buf)
 }
 
+/// Skips the data sub-blocks of a GIF extension or image. Returns `false` at end of file.
+fn skip_gif_sub_blocks(r: &mut (impl Read + Seek)) -> Result<bool> {
+    loop {
+        let mut len = [0u8; 1];
+        match r.read_exact(&mut len) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        if len[0] == 0 {
+            return Ok(true);
+        }
+        r.seek(SeekFrom::Current(i64::from(len[0])))?;
+    }
+}
+
+/// Counts GIF image descriptors by skipping blocks and LZW sub-blocks, without decompressing
+/// any pixels. Stops cleanly at a trailer, a truncated or corrupt block, or a safety bound.
+fn gif_frame_count(src: &Source) -> Result<u64> {
+    let mut r = src.reader()?;
+    let mut header = [0u8; 13];
+    match r.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(0),
+        Err(e) => return Err(e.into()),
+    }
+    if &header[..6] != b"GIF87a" && &header[..6] != b"GIF89a" {
+        return Ok(0);
+    }
+    let packed = header[10];
+    if packed & 0x80 != 0 {
+        let table = 3u64 << (u32::from(packed & 0x07) + 1);
+        r.seek(SeekFrom::Current(table as i64))?;
+    }
+    let mut frames = 0u64;
+    let mut blocks = 0u32;
+    while blocks < 1_000_000 {
+        blocks += 1;
+        let mut sep = [0u8; 1];
+        match r.read_exact(&mut sep) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
+        match sep[0] {
+            // trailer
+            0x3B => break,
+            // extension: label, then data sub-blocks
+            0x21 => {
+                let mut label = [0u8; 1];
+                match r.read_exact(&mut label) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e.into()),
+                }
+                if !skip_gif_sub_blocks(&mut r)? {
+                    break;
+                }
+            }
+            // image descriptor
+            0x2C => {
+                let mut desc = [0u8; 9];
+                match r.read_exact(&mut desc) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e.into()),
+                }
+                frames += 1;
+                let packed = desc[8];
+                if packed & 0x80 != 0 {
+                    let table = 3u64 << (u32::from(packed & 0x07) + 1);
+                    r.seek(SeekFrom::Current(table as i64))?;
+                }
+                let mut min_code_size = [0u8; 1];
+                match r.read_exact(&mut min_code_size) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e.into()),
+                }
+                if !skip_gif_sub_blocks(&mut r)? {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(frames)
+}
+
+/// Counts `ANMF` chunks in a WebP RIFF container by walking chunk headers and seeking past
+/// their payloads, without decoding any frame.
+fn webp_frame_count(src: &Source) -> Result<u32> {
+    let mut r = src.reader()?;
+    let mut riff = [0u8; 12];
+    match r.read_exact(&mut riff) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(0),
+        Err(e) => return Err(e.into()),
+    }
+    if &riff[..4] != b"RIFF" || &riff[8..12] != b"WEBP" {
+        return Ok(0);
+    }
+    let file_len = src.len()?;
+    let mut pos = 12u64;
+    let mut frames = 0u32;
+    let mut chunks = 0u32;
+    while chunks < 1_000_000 {
+        let Some(next) = pos.checked_add(8) else { break };
+        if next > file_len {
+            break;
+        }
+        r.seek(SeekFrom::Start(pos))?;
+        let mut head = [0u8; 8];
+        match r.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
+        let size = u64::from(u32::from_le_bytes(head[4..8].try_into().unwrap()));
+        chunks += 1;
+        if &head[..4] == b"ANMF" {
+            frames = frames.saturating_add(1);
+        }
+        let step = size.saturating_add(size & 1).saturating_add(8);
+        let Some(next_pos) = pos.checked_add(step) else { break };
+        pos = next_pos;
+    }
+    Ok(frames)
+}
+
+/// Reads the declared frame count from an APNG's `acTL` chunk (which must precede `IDAT`),
+/// walking chunk headers without decoding pixels.
+fn png_apng_frame_count(src: &Source) -> Result<Option<u32>> {
+    let mut r = src.reader()?;
+    let mut signature = [0u8; 8];
+    match r.read_exact(&mut signature) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    if &signature != b"\x89PNG\r\n\x1a\n" {
+        return Ok(None);
+    }
+    for _ in 0..4096 {
+        let mut head = [0u8; 8];
+        match r.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let len = u64::from(u32::from_be_bytes(head[..4].try_into().unwrap()));
+        match &head[4..] {
+            b"acTL" => {
+                if len < 8 {
+                    return Ok(None);
+                }
+                let mut body = [0u8; 8];
+                match r.read_exact(&mut body) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                }
+                let frames = u32::from_be_bytes(body[..4].try_into().unwrap());
+                return Ok((frames > 0).then_some(frames));
+            }
+            b"IDAT" | b"IEND" | b"fdAT" => return Ok(None),
+            // the chunk and its CRC
+            _ => {
+                let skip = len.saturating_add(4).min(i64::MAX as u64) as i64;
+                r.seek(SeekFrom::Current(skip))?;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `frames` canvases of `width`×`height` RGBA fit the animation memory limit.
+fn animation_within_limit(width: u32, height: u32, frames: u64) -> bool {
+    let frame_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4);
+    frame_bytes.saturating_mul(frames) <= MAX_ANIMATION_BYTES
+}
+
+/// Decodes only the first composited frame of an animated GIF, WebP or APNG, using the same
+/// frame iterator and compositing path as [`decode_frames`] so the pixels match its frame 0.
+fn decode_first_animation_frame(src: &Source, format: FormatId, cancel: &CancelToken) -> Result<Option<ImageBuf>> {
+    let mut frames = match format {
+        FormatId::Gif => GifDecoder::new(src.reader()?).map_err(err)?.into_frames(),
+        FormatId::Webp => WebPDecoder::new(src.reader()?).map_err(err)?.into_frames(),
+        FormatId::Png => PngDecoder::new(src.reader()?).map_err(err)?.apng().map_err(err)?.into_frames(),
+        _ => return Ok(None),
+    };
+    let Some(frame) = frames.next() else { return Ok(None) };
+    cancel.check()?;
+    let frame = frame.map_err(err)?;
+    let buf = frame.into_buffer();
+    let (w, h) = buf.dimensions();
+    Ok(Some(ImageBuf::new(w, h, PixelFormat::Rgba8, buf.into_raw())?))
+}
+
 /// Upper bound for the pixels of all frames of one animation. Longer animations are shown as
 /// their first frame rather than truncated (a cut animation would loop at the wrong point).
 pub const MAX_ANIMATION_BYTES: u64 = 512 * 1024 * 1024;
@@ -375,5 +574,177 @@ impl Decoder for ImageRsDecoder {
             cancel.check()?;
         }
         Ok(Decoded::still(info, image))
+    }
+
+    fn decode_first_frame(&self, src: &Source, format: FormatId, cancel: &CancelToken) -> Result<FirstFrame> {
+        cancel.check()?;
+        let mut dec = open(src, format)?;
+        let (mut info, hdr) = info_from(&mut dec, src, format)?;
+
+        // GIF is always a frame container; animated WebP and APNG probe with no frame count
+        let animated = match format {
+            FormatId::Gif => true,
+            FormatId::Webp | FormatId::Png => info.frame_count.is_none(),
+            _ => false,
+        };
+        if animated {
+            let frames = match format {
+                FormatId::Gif => gif_frame_count(src)?,
+                FormatId::Webp => u64::from(webp_frame_count(src)?),
+                FormatId::Png => u64::from(png_apng_frame_count(src)?.unwrap_or(0)),
+                _ => 0,
+            };
+            // An animation over the size limit is treated as its first still frame by the full
+            // decode; do the same here, including its unknown frame count.
+            if frames > 0
+                && animation_within_limit(info.width, info.height, frames)
+                && let Some(image) = decode_first_animation_frame(src, format, cancel)?
+            {
+                info.frame_count = Some(u32::try_from(frames).unwrap_or(u32::MAX));
+                // composited frames are 8-bit RGBA canvases
+                info.bits_per_channel = 8;
+                let dropped_frames = usize::try_from(frames.saturating_sub(1)).unwrap_or(usize::MAX);
+                return Ok(FirstFrame { decoded: Decoded::still(info, image), dropped_frames });
+            }
+        }
+
+        // refuse before allocating, with the size the RGBA output will need
+        let out_format = match info.bits_per_channel {
+            16 => PixelFormat::Rgba16,
+            32 => PixelFormat::RgbaF32,
+            _ => PixelFormat::Rgba8,
+        };
+        ImageBuf::byte_len(info.width, info.height, out_format)?;
+        let mut image = decode_rgba(dec, info.width, info.height)?;
+        cancel.check()?;
+        if let Some(c) = hdr {
+            image = cicp::to_scrgb(&image, c)?;
+            cancel.check()?;
+        }
+        Ok(FirstFrame { decoded: Decoded::still(info, image), dropped_frames: 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gif_bytes(frames: usize) -> Vec<u8> {
+        let mut b = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00".to_vec();
+        for _ in 0..frames {
+            b.extend_from_slice(b"\x21\xf9\x04\x00\x0a\x00\x00\x00");
+            b.extend_from_slice(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00");
+            b.extend_from_slice(b"\x02\x02\x44\x01\x00");
+        }
+        b.push(0x3b);
+        b
+    }
+
+    fn riff_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut c = tag.to_vec();
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            c.push(0);
+        }
+        c
+    }
+
+    fn webp_bytes(frames: usize) -> Vec<u8> {
+        let mut body = b"WEBP".to_vec();
+        body.extend(riff_chunk(b"VP8X", &[0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        body.extend(riff_chunk(b"ANIM", &[0; 6]));
+        for i in 0..frames {
+            // odd-sized payloads exercise the RIFF padding skip
+            let mut payload = vec![0u8; 24 + (i % 3)];
+            payload[..4].copy_from_slice(b"VP8L");
+            body.extend(riff_chunk(b"ANMF", &payload));
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    fn png_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut c = (payload.len() as u32).to_be_bytes().to_vec();
+        c.extend_from_slice(tag);
+        c.extend_from_slice(payload);
+        c.extend_from_slice(&[0; 4]);
+        c
+    }
+
+    fn apng_bytes(frames: u32) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend(png_chunk(b"IHDR", &[0; 13]));
+        let mut actl = frames.to_be_bytes().to_vec();
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        out.extend(png_chunk(b"acTL", &actl));
+        out.extend(png_chunk(b"IDAT", &[0; 3]));
+        out
+    }
+
+    fn count(bytes: &[u8], format: FormatId) -> Result<Option<u32>> {
+        let src = Source::from_bytes("x", bytes.to_vec());
+        match format {
+            FormatId::Gif => gif_frame_count(&src).map(|n| Some(n as u32)),
+            FormatId::Webp => webp_frame_count(&src).map(Some),
+            FormatId::Png => png_apng_frame_count(&src),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn frame_counts_come_from_container_headers_without_decoding() {
+        for n in [1usize, 2, 3, 17] {
+            assert_eq!(count(&gif_bytes(n), FormatId::Gif).unwrap(), Some(n as u32), "gif {n}");
+            assert_eq!(count(&webp_bytes(n), FormatId::Webp).unwrap(), Some(n as u32), "webp {n}");
+        }
+        assert_eq!(count(&apng_bytes(5), FormatId::Png).unwrap(), Some(5));
+        assert_eq!(count(&apng_bytes(0), FormatId::Png).unwrap(), None);
+        // no acTL before IDAT: not an APNG
+        let mut plain = b"\x89PNG\r\n\x1a\n".to_vec();
+        plain.extend(png_chunk(b"IHDR", &[0; 13]));
+        plain.extend(png_chunk(b"IDAT", &[0; 3]));
+        assert_eq!(count(&plain, FormatId::Png).unwrap(), None);
+    }
+
+    #[test]
+    fn truncated_or_corrupt_containers_stop_counting_cleanly() {
+        let gif = gif_bytes(3);
+        let webp = webp_bytes(3);
+        let apng = apng_bytes(3);
+        for cut in 0..gif.len() {
+            assert!(count(&gif[..cut], FormatId::Gif).unwrap().unwrap_or(0) <= 3, "gif cut {cut}");
+        }
+        for cut in 0..webp.len() {
+            assert!(count(&webp[..cut], FormatId::Webp).unwrap().unwrap_or(0) <= 3, "webp cut {cut}");
+        }
+        for cut in 0..apng.len() {
+            assert!(count(&apng[..cut], FormatId::Png).unwrap().unwrap_or(0) <= 3, "png cut {cut}");
+        }
+        // a corrupt sub-block length runs to EOF, and a huge RIFF/PNG chunk length is skipped
+        // only once: both end at the next read instead of looping.
+        let mut bad_gif = gif_bytes(2);
+        let first_data = bad_gif.windows(2).position(|w| w == [0x02, 0x02]).unwrap();
+        bad_gif[first_data + 1] = 0xff;
+        assert!(count(&bad_gif, FormatId::Gif).unwrap().unwrap_or(0) <= 2);
+        let mut bad_webp = webp_bytes(2);
+        let anmf = bad_webp.windows(4).position(|w| w == b"ANMF").unwrap();
+        bad_webp[anmf + 4..anmf + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(count(&bad_webp, FormatId::Webp).unwrap(), Some(1));
+        let mut bad_png = apng_bytes(3);
+        let ihdr = bad_png.windows(4).position(|w| w == b"IHDR").unwrap();
+        bad_png[ihdr - 4..ihdr].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(count(&bad_png, FormatId::Png).unwrap(), None);
+    }
+
+    #[test]
+    fn animation_limit_matches_the_full_decode_budget() {
+        // 1920x1080 RGBA = 8,294,400 bytes per frame; 64 frames fit, 65 do not
+        assert!(animation_within_limit(1920, 1080, 64));
+        assert!(!animation_within_limit(1920, 1080, 65));
+        assert!(animation_within_limit(8, 6, 3));
+        assert!(!animation_within_limit(u32::MAX, u32::MAX, u64::MAX));
     }
 }
