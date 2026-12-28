@@ -14,7 +14,7 @@ use image::codecs::qoi::QoiEncoder;
 use image::codecs::tiff::TiffEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ImageEncoder, RgbImage, RgbaImage};
-use iv_core::{Error, FormatId, ImageBuf, PixelFormat, Result};
+use iv_core::{CancelToken, Error, FormatId, ImageBuf, PixelFormat, Result};
 use rayon::prelude::*;
 // links the libjxl that `jxl_encode` and gamut-jxl call
 use iv_libjxl as _;
@@ -282,6 +282,54 @@ impl Encoder for Png {
         write_with(PngEncoder::new_with_quality(&mut out, c, FilterType::Adaptive), img, meta, self.0.id)?;
         Ok(out)
     }
+}
+
+/// The PNG a clipboard copy offers when the image has transparency: the same lossless pixels as
+/// saving it as PNG, written with fast deflate and sub-row filtering. A paste target decodes it
+/// to exactly the same pixels; speed and memory matter more than file size on the clipboard.
+/// Encoding stops early with [`Error::Cancelled`] once `cancel` fires (a newer copy replaced it).
+pub fn png_for_clipboard(img: &ImageBuf, cancel: &CancelToken) -> Result<Vec<u8>> {
+    /// Passes output to the Vec, stopping the encoder at its next chunk once cancelled.
+    struct CancelWriter<'a> {
+        out: &'a mut Vec<u8>,
+        cancel: &'a CancelToken,
+    }
+
+    impl std::io::Write for CancelWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.cancel.is_cancelled() {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    cancel.check()?;
+    let mut out = Vec::new();
+    if img.format() == PixelFormat::Rgba8 && !img.is_opaque() {
+        // 8-bit RGBA with transparency: encode the buffer as it is, with no full-size copy
+        // (the generic path below would clone it into an owned RGBA image first).
+        let rgba = img.to_rgba8();
+        let writer = CancelWriter { out: &mut out, cancel };
+        let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+        let result = encoder.write_image(rgba.as_ref(), img.width(), img.height(), image::ExtendedColorType::Rgba8);
+        drop(rgba);
+        result.map_err(|e| if cancel.is_cancelled() { Error::Cancelled } else { err("png", e) })?;
+        return Ok(out);
+    }
+    const PNG_INFO: EncoderInfo = info!("png", FormatId::Png, alpha: true, deep: true, lossy: false, icc: true);
+    let prepared = prepare(img, &PNG_INFO, [255; 3]);
+    let writer = CancelWriter { out: &mut out, cancel };
+    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+    encoder
+        .write_image(prepared.as_bytes(), prepared.width(), prepared.height(), prepared.color().into())
+        .map_err(|e| if cancel.is_cancelled() { Error::Cancelled } else { err("png", e) })?;
+    Ok(out)
 }
 
 struct Webp(EncoderInfo);
@@ -840,5 +888,22 @@ mod tests {
         let a = enc.encode(&rgb_img, &opts, &Metadata::default()).unwrap();
         let b = enc.encode(&rgba_img, &opts, &Metadata::default()).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn clipboard_png_is_lossless_rgba_and_stops_when_cancelled() {
+        let img = ImageBuf::new(2, 1, PixelFormat::Rgba8, vec![1, 2, 3, 255, 4, 5, 6, 128]).unwrap();
+        let bytes = png_for_clipboard(&img, &CancelToken::never()).unwrap();
+        assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        assert_eq!(&bytes[16..24], &[0, 0, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(bytes[24], 8, "8-bit");
+        assert_eq!(bytes[25], 6, "RGBA");
+        // a consumer decodes it back to exactly the same pixels
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.as_raw(), &[1, 2, 3, 255, 4, 5, 6, 128]);
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(matches!(png_for_clipboard(&img, &cancel), Err(Error::Cancelled)));
     }
 }

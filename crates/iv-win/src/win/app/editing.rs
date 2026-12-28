@@ -93,7 +93,7 @@ impl App {
     /// `target` continues from ([`iv_ops::apply::resumable`]), else the decoded image. Returns
     /// how many of the edits that state already has, the state, and the orientation it is
     /// still to be shown with. `None` while the image has not been read in full.
-    fn replay_start(&self, target: &[Op]) -> Option<(usize, Stage, Orientation)> {
+    pub(super) fn replay_start(&self, target: &[Op]) -> Option<(usize, Stage, Orientation)> {
         let (base, orientation) = self.edit_base()?;
         let held = self.current.as_ref().zip(self.edited_cache.as_ref()).filter(|(cur, c)| c.path == cur.path);
         let furthest = held.and_then(|(_, cache)| {
