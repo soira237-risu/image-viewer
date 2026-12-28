@@ -125,20 +125,29 @@ fn adjust_owned(img: ImageBuf, adjusts: &[Adjust]) -> Result<ImageBuf> {
             match img.try_into_vec() {
                 Ok(mut data) => {
                     data.par_chunks_mut(ROWS_OF * 4).for_each(|chunk| {
-                        for p in chunk.as_chunks_mut::<4>().0 {
-                            let [r, g, b] = table.map8([p[0], p[1], p[2]]);
-                            p[..3].copy_from_slice(&[r, g, b]);
-                        }
+                        table.apply_rgba8_slice(chunk.as_chunks_mut::<4>().0);
                     });
                     ImageBuf::new(w, h, f, data)
                 }
-                Err(img) => ImageBuf::with_samples::<u8>(w, h, f, |out| map_pixels(img.data(), out, |c| table.map8(c))),
+                Err(img) => ImageBuf::with_samples::<u8>(w, h, f, |out| {
+                    let src = img.data();
+                    out.par_chunks_mut(ROWS_OF * 4).zip(src.par_chunks(ROWS_OF * 4)).for_each(|(o, s)| {
+                        let op = o.as_chunks_mut::<4>().0;
+                        for (o, s) in op.iter_mut().zip(s.as_chunks::<4>().0) {
+                            *o = *s;
+                        }
+                        table.apply_rgba8_slice(op);
+                    });
+                }),
             }
         }
         PixelFormat::Rgba16 => {
             let table = ToneTable::new(adjusts, 65536).expect("not empty");
             ImageBuf::with_samples::<u16>(w, h, f, |out| {
-                map_pixels(bytemuck::cast_slice(img.data()), out, |c| table.map(c))
+                let src: &[u16] = bytemuck::cast_slice(img.data());
+                out.par_chunks_mut(ROWS_OF * 4).zip(src.par_chunks(ROWS_OF * 4)).for_each(|(o, s)| {
+                    table.apply_rgba16_slice(s.as_chunks::<4>().0, o.as_chunks_mut::<4>().0);
+                });
             })
         }
         PixelFormat::RgbaF32 => {
@@ -428,6 +437,75 @@ mod tests {
         {
             let want = fold([s[0], s[1], s[2]]);
             assert_eq!(*o, [want[0], want[1], want[2], s[3]]);
+        }
+    }
+
+    /// In-place and shared-buffer adjustment paths agree bit-for-bit for direct tables,
+    /// mixed-channel chains, extreme values and 16-bit tables, and keep alpha untouched.
+    #[test]
+    fn adjust_slice_paths_match_the_per_pixel_fold() {
+        let chains = [
+            vec![Adjust::default()],
+            vec![Adjust { brightness: 0.2, ..Default::default() }],
+            vec![Adjust { brightness: -0.35, contrast: 0.75, gamma: 0.1, saturation: 0.6, temperature: -0.8 }],
+            vec![
+                Adjust { brightness: 0.05, contrast: -0.2, gamma: 5.0, ..Default::default() },
+                Adjust { saturation: 0.7, temperature: 0.4, ..Default::default() },
+                Adjust { brightness: -0.1, contrast: 0.3, gamma: 0.6, saturation: -0.5, ..Default::default() },
+            ],
+            vec![
+                Adjust { brightness: 0.1, contrast: 0.2, gamma: 1.3, saturation: 0.2, temperature: 0.15 },
+                Adjust { brightness: -0.2, contrast: 0.1, gamma: 1.7, ..Default::default() },
+            ],
+        ];
+        let n = 70_000u32;
+        let data: Vec<u8> = (0..n)
+            .flat_map(|i| {
+                let edge = i < 256;
+                let r = if edge { i as u8 } else { (i % 251) as u8 };
+                let g = if edge { 255 - i as u8 } else { (i % 256) as u8 };
+                let b = if edge { (i / 2) as u8 } else { (i / 300) as u8 };
+                [r, g, b, (i % 253) as u8]
+            })
+            .collect();
+        let fold = |rgb: [f32; 3], chain: &[Adjust]| chain.iter().fold(rgb, |c, a| a.apply(c));
+        for chain in &chains {
+            let img = ImageBuf::new(n, 1, PixelFormat::Rgba8, data.clone()).unwrap();
+            let shared = adjust(&img, chain).unwrap();
+            let owned = adjust_owned(ImageBuf::new(n, 1, PixelFormat::Rgba8, data.clone()).unwrap(), chain).unwrap();
+            assert_eq!(shared.data(), owned.data(), "{chain:?}");
+            for (i, (o, s)) in shared.data().as_chunks::<4>().0.iter().zip(data.as_chunks::<4>().0.iter()).enumerate() {
+                if i % 97 != 0 && i >= 256 {
+                    continue;
+                }
+                let want = fold([s[0], s[1], s[2]].map(|c| c as f32 / 255.0), chain).map(|c| (c * 255.0).round() as u8);
+                assert_eq!(*o, [want[0], want[1], want[2], s[3]], "{chain:?} at {i}");
+            }
+        }
+        let deep: Vec<u16> = (0..n * 4).map(|i| (i * 7919 % 65536) as u16).collect();
+        for chain in &chains[1..4] {
+            let img16 = ImageBuf::new(n, 1, PixelFormat::Rgba16, bytemuck::cast_slice(&deep).to_vec()).unwrap();
+            let shared = adjust(&img16, chain).unwrap();
+            let owned = adjust_owned(
+                ImageBuf::new(n, 1, PixelFormat::Rgba16, bytemuck::cast_slice(&deep).to_vec()).unwrap(),
+                chain,
+            )
+            .unwrap();
+            assert_eq!(shared.data(), owned.data(), "{chain:?}");
+            for (i, (o, s)) in bytemuck::cast_slice::<u8, u16>(shared.data())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(deep.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                if i % 997 != 0 {
+                    continue;
+                }
+                let want =
+                    fold([s[0], s[1], s[2]].map(|c| c as f32 / 65535.0), chain).map(|c| (c * 65535.0).round() as u16);
+                assert_eq!(*o, [want[0], want[1], want[2], s[3]], "{chain:?} at {i}");
+            }
         }
     }
 
