@@ -775,12 +775,20 @@ fn png_corrupt_and_truncated_are_errors_not_panics() {
     assert_eq!((info.width, info.height), (70_000, 70_000));
     assert!(matches!(reg.decode_unmanaged(&src, &cancel), Err(Error::TooLarge { .. })));
 
-    // Trailing junk after IEND is rejected by the strict tail check.
-    let mut trailing = valid.clone();
-    trailing.extend_from_slice(b"junk");
-    let src = Source::from_bytes("trailing.png", trailing);
-    assert!(reg.probe(&src).is_err());
-    assert!(reg.decode_unmanaged(&src, &cancel).is_err());
+    // Harmless trailing bytes after IEND are accepted in both probe and decode, matching the
+    // standard PNG decoder: the tail check falls back to walking chunks to the real IEND.
+    let clean_info = reg.probe(&Source::from_bytes("clean.png", valid.clone())).unwrap();
+    let clean_dec = reg.decode_unmanaged(&Source::from_bytes("clean.png", valid.clone()), &cancel).unwrap();
+    for suffix in [&b"harmless trailing bytes after IEND"[..], &b"\x00\x00\x00\x00tEXt\x00\x00\x00\x00data"[..]] {
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(suffix);
+        let src = Source::from_bytes("trailing.png", trailing);
+        let info = reg.probe(&src).unwrap_or_else(|e| panic!("probe rejected trailing bytes: {e}"));
+        assert!(same_info(&clean_info, &info));
+        let dec = reg.decode_unmanaged(&src, &cancel).unwrap_or_else(|e| panic!("decode rejected trailing bytes: {e}"));
+        assert!(same_info(&clean_info, &dec.info));
+        assert_eq!(dec.image.data(), clean_dec.image.data());
+    }
 
     // Huge 16-bit PNG with P3 ICC and PQ/HLG cICP: probe and decode agree and never panic.
     let w = 32u32;

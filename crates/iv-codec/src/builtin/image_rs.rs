@@ -157,7 +157,7 @@ fn png_scan(reader: &mut (impl BufRead + Seek)) -> Result<PngHeader> {
     let mut frame_dims = None;
     let mut current_seq_no: Option<u32> = None;
     let mut chunk_index = 0usize;
-    loop {
+    let (idat_pos, idat_len) = loop {
         let mut head = [0u8; 8];
         reader.read_exact(&mut head)?;
         let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
@@ -204,7 +204,7 @@ fn png_scan(reader: &mut (impl BufRead + Seek)) -> Result<PngHeader> {
                 }
                 have_ihdr = true;
             }
-            b"IDAT" => break,
+            b"IDAT" => break (reader.stream_position()?, len),
             b"IEND" => {
                 if len != 0 {
                     return Err(Error::decode(ID, "IEND chunk length is not 0"));
@@ -380,13 +380,18 @@ fn png_scan(reader: &mut (impl BufRead + Seek)) -> Result<PngHeader> {
                 skip_png_chunk(reader, len)?;
             }
         }
-    }
-    // A complete PNG ends with its 12-byte IEND chunk; also rejects every prefix truncation.
-    reader.seek(SeekFrom::End(-12))?;
-    let mut tail = [0u8; 12];
-    reader.read_exact(&mut tail)?;
-    if tail != PNG_IEND_TAIL {
-        return Err(Error::decode(ID, "PNG ends without a complete IEND chunk"));
+    };
+    // Fast path: the usual PNG ends exactly with its 12-byte IEND chunk. If it does not (for
+    // example harmless trailing bytes after IEND), walk the remaining chunks to find a valid
+    // IEND; a truncated file still fails before finding one.
+    let tail_ok = if reader.seek(SeekFrom::End(-12)).is_ok() {
+        let mut tail = [0u8; 12];
+        reader.read_exact(&mut tail).is_ok() && tail == PNG_IEND_TAIL
+    } else {
+        false
+    };
+    if !tail_ok {
+        png_find_iend_after_idat(reader, idat_pos, idat_len)?;
     }
     let header = PngHeader {
         width,
@@ -403,6 +408,32 @@ fn png_scan(reader: &mut (impl BufRead + Seek)) -> Result<PngHeader> {
     };
     png_check_limits(&header)?;
     Ok(header)
+}
+
+/// Walks from the first `IDAT` to a valid `IEND` chunk, skipping bodies; accepts harmless
+/// trailing bytes after `IEND` but rejects files truncated before it.
+fn png_find_iend_after_idat(reader: &mut (impl Read + Seek), idat_pos: u64, idat_len: u32) -> Result<()> {
+    const MAX_PNG_TAIL_CHUNKS: usize = 1 << 16;
+    reader.seek(SeekFrom::Start(idat_pos))?;
+    reader.seek(SeekFrom::Current(i64::from(idat_len) + 4))?;
+    for _ in 0..MAX_PNG_TAIL_CHUNKS {
+        let mut head = [0u8; 8];
+        reader.read_exact(&mut head)?;
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let kind: [u8; 4] = head[4..8].try_into().expect("four bytes");
+        if &kind == b"IEND" {
+            if len != 0 {
+                return Err(Error::decode(ID, "IEND chunk length is not 0"));
+            }
+            let stored = read_png_crc(reader)?;
+            if !crc_ok(&kind, &[], stored) {
+                return Err(Error::decode(ID, "IEND chunk CRC mismatch"));
+            }
+            return Ok(());
+        }
+        reader.seek(SeekFrom::Current(i64::from(len) + 4))?;
+    }
+    Err(Error::decode(ID, "PNG has too many chunks before IEND"))
 }
 
 /// Decompresses an `iCCP` chunk's profile, rejecting malformed keyword/compression headers. Errors
@@ -511,6 +542,7 @@ struct PngChunkReader {
     pending_len: usize,
     pending_pos: usize,
     pass: u64,
+    stop_after_pass: bool,
     done: bool,
 }
 
@@ -543,7 +575,7 @@ impl PngChunkReader {
         if sig != PNG_SIG {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid PNG signature"));
         }
-        Ok(Self { inner, pending: sig, pending_len: 8, pending_pos: 0, pass: 0, done: false })
+        Ok(Self { inner, pending: sig, pending_len: 8, pending_pos: 0, pass: 0, stop_after_pass: false, done: false })
     }
 }
 
@@ -586,6 +618,7 @@ impl BufRead for PngChunkReader {
                 self.pending_len = 8;
                 self.pending_pos = 0;
                 self.pass = u64::from(len) + 4;
+                self.stop_after_pass = &kind == b"IEND";
                 return Ok(&self.pending[..]);
             }
             self.inner.seek(SeekFrom::Current(i64::from(len) + 4))?;
@@ -604,6 +637,10 @@ impl BufRead for PngChunkReader {
         } else {
             self.inner.consume(amt);
             self.pass -= amt as u64;
+            if self.pass == 0 && self.stop_after_pass {
+                self.stop_after_pass = false;
+                self.done = true;
+            }
         }
     }
 }
