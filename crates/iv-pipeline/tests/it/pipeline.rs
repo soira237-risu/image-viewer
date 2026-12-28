@@ -1076,3 +1076,204 @@ fn a_decode_for_the_old_monitor_is_never_shown() {
     let cached = p.cached(&file).expect("the new decode is cached");
     assert!(near(&cached.image.data()[..4], [234, 51, 35, 255], 3), "the cache holds the new monitor's pixels");
 }
+
+// --- animated GIF / WebP / APNG previews and cache budgets ------------------------------------
+
+const ANIM_SIDE: u32 = 16;
+
+fn anim_solid(c: [u8; 4]) -> image::RgbaImage {
+    image::RgbaImage::from_pixel(ANIM_SIDE, ANIM_SIDE, image::Rgba(c))
+}
+
+fn anim_colour(i: usize) -> [u8; 4] {
+    let i = i as u8;
+    [i.wrapping_mul(70).wrapping_add(20), 230u8.wrapping_sub(i.wrapping_mul(35)), 60, 255]
+}
+
+fn anim_gif(frames: usize, colours: &[[u8; 4]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+        enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+        for i in 0..frames {
+            let c = colours.get(i).copied().unwrap_or_else(|| anim_colour(i));
+            enc.encode_frame(image::Frame::from_parts(anim_solid(c), 0, 0, image::Delay::from_numer_denom_ms(50, 1)))
+                .unwrap();
+        }
+    }
+    out
+}
+
+fn anim_png(frames: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, ANIM_SIDE, ANIM_SIDE);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_animated(frames as u32, 0).unwrap();
+        let mut w = enc.write_header().unwrap();
+        for i in 0..frames {
+            w.set_frame_delay(50, 1000).unwrap();
+            w.write_image_data(anim_solid(anim_colour(i)).as_raw()).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    out
+}
+
+fn anim_le24(v: u32) -> [u8; 3] {
+    let b = v.to_le_bytes();
+    [b[0], b[1], b[2]]
+}
+
+fn anim_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut c = tag.to_vec();
+    c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    c.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        c.push(0);
+    }
+    c
+}
+
+fn anim_webp(colours: &[[u8; 4]], icc: Option<&[u8]>) -> Vec<u8> {
+    let mut body = b"WEBP".to_vec();
+    let mut flags = 0x02 | 0x10; // animation + alpha
+    if icc.is_some() {
+        flags |= 0x20; // ICC profile
+    }
+    let mut vp8x = vec![flags, 0, 0, 0];
+    vp8x.extend_from_slice(&anim_le24(ANIM_SIDE - 1));
+    vp8x.extend_from_slice(&anim_le24(ANIM_SIDE - 1));
+    body.extend(anim_chunk(b"VP8X", &vp8x));
+    if let Some(icc) = icc {
+        body.extend(anim_chunk(b"ICCP", icc));
+    }
+    body.extend(anim_chunk(b"ANIM", &[0; 6]));
+    for c in colours {
+        let mut still = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(anim_solid(*c)).write_to(&mut still, image::ImageFormat::WebP).unwrap();
+        let still = still.into_inner();
+        let mut anmf = Vec::new();
+        anmf.extend_from_slice(&anim_le24(0));
+        anmf.extend_from_slice(&anim_le24(0));
+        anmf.extend_from_slice(&anim_le24(ANIM_SIDE - 1));
+        anmf.extend_from_slice(&anim_le24(ANIM_SIDE - 1));
+        anmf.extend_from_slice(&anim_le24(50));
+        anmf.push(0b10);
+        anmf.extend_from_slice(&still[12..]);
+        body.extend(anim_chunk(b"ANMF", &anmf));
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+/// Receives events until `path`'s `Ready`, returning the preview (if any) and decoded image.
+fn preview_and_ready(rx: &Receiver<PipelineEvent>, path: &Path) -> (Option<iv_core::ImageBuf>, Arc<iv_codec::Decoded>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut preview = None;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("an event") {
+            PipelineEvent::Probed { path: p, .. } if p == path => {}
+            PipelineEvent::Preview { path: p, image } if p == path => preview = Some(image),
+            PipelineEvent::Ready { path: p, decoded, .. } if p == path => return (preview, decoded),
+            PipelineEvent::Failed { path: p, error, .. } if p == path => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn animation_preview_is_announced_before_full_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let gif = dir.path().join("a.gif");
+    let png = dir.path().join("a.png");
+    let webp = dir.path().join("a.webp");
+    std::fs::write(&gif, anim_gif(3, &[])).unwrap();
+    std::fs::write(&png, anim_png(3)).unwrap();
+    std::fs::write(&webp, anim_webp(&[anim_colour(0), anim_colour(1), anim_colour(2)], None)).unwrap();
+
+    for path in [&gif, &png, &webp] {
+        let (p, rx) = pipeline(u64::MAX, 1);
+        p.request(path, &[]);
+        let (preview, decoded) = preview_and_ready(&rx, path);
+        let preview = preview.unwrap_or_else(|| panic!("{}: preview before ready", path.display()));
+        let first = &decoded.animation.as_ref().expect("animation").frames[0].image;
+        assert_eq!((preview.width(), preview.height()), (ANIM_SIDE, ANIM_SIDE));
+        assert_eq!(preview.data(), first.data(), "{}: preview is frame 0", path.display());
+        assert!(!p.cached(path).unwrap().info.frame_count.is_none(), "{}: count known", path.display());
+        settle(&p);
+    }
+
+    // a single-frame GIF has no animation preview event
+    let one = dir.path().join("one.gif");
+    std::fs::write(&one, anim_gif(1, &[])).unwrap();
+    let (p, rx) = pipeline(u64::MAX, 1);
+    p.request(&one, &[]);
+    let (preview, decoded) = preview_and_ready(&rx, &one);
+    assert!(preview.is_none(), "no preview for a still GIF");
+    assert!(decoded.animation.is_none());
+    settle(&p);
+}
+
+#[test]
+fn an_animation_over_half_the_budget_is_not_prefetched() {
+    let dir = tempfile::tempdir().unwrap();
+    // five 16x16 frames: 5 * 1024 = 5120 cached bytes, over half of the 8000-byte budget
+    let bytes = anim_gif(5, &[]);
+    let files: Vec<PathBuf> = (0..4)
+        .map(|i| {
+            let p = dir.path().join(format!("a{i}.gif"));
+            std::fs::write(&p, &bytes).unwrap();
+            p
+        })
+        .collect();
+    let budget = 8000u64;
+    let (p, rx) = pipeline(budget, 3);
+    p.request(&files[0], &files[1..]);
+    let first = ready_for(&rx, &files[0]);
+    assert_eq!(first.animation.as_ref().unwrap().frames.len(), 5);
+    settle(&p);
+    for f in &files[1..] {
+        assert!(p.cached(f).is_none(), "{} must not be prefetched", f.display());
+    }
+    assert_eq!(p.stats().cached, 1);
+    assert!(p.stats().used_bytes <= budget, "{:?}", p.stats());
+    assert_eq!(p.stats().reserved_bytes, 0);
+
+    // opening one decodes it on demand, with its preview before the full decode
+    p.request(&files[1], &[]);
+    let (preview, decoded) = preview_and_ready(&rx, &files[1]);
+    assert!(preview.is_some());
+    assert_eq!(decoded.animation.as_ref().unwrap().frames.len(), 5);
+    settle(&p);
+}
+
+#[test]
+fn a_wide_gamut_animation_preview_matches_the_full_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    // P3 (234, 51, 35) is sRGB red; the second frame is another P3 colour
+    let file = dir.path().join("p3.webp");
+    std::fs::write(&file, anim_webp(&[[234, 51, 35, 255], [10, 200, 40, 255]], Some(&p3))).unwrap();
+    let (p, rx) = pipeline(u64::MAX, 1);
+    assert!(p.display_profile().is_none());
+    p.request(&file, &[]);
+    let (preview, decoded) = preview_and_ready(&rx, &file);
+    let preview = preview.expect("preview before ready");
+    assert_eq!(preview.data(), decoded.image.data(), "preview and full frame 0 match after colour management");
+    assert!(near(&preview.data()[..4], [255, 0, 0, 255], 4), "preview converted to sRGB: {:?}", &preview.data()[..4]);
+    settle(&p);
+
+    // and on a Display P3 monitor the P3 pixels pass through, still matching the full decode
+    let (p, rx) = pipeline(u64::MAX, 1);
+    assert!(p.set_display_profile(display(moxcms::ColorProfile::new_display_p3())));
+    p.request(&file, &[]);
+    let (preview, decoded) = preview_and_ready(&rx, &file);
+    let preview = preview.expect("preview before ready");
+    assert_eq!(preview.data(), decoded.image.data(), "same pixels on a P3 monitor");
+    assert!(near(&preview.data()[..4], [234, 51, 35, 255], 2), "{:?}", &preview.data()[..4]);
+    settle(&p);
+}

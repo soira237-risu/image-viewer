@@ -708,18 +708,18 @@ mod tests {
         let enc = Encoders::default();
         let registry = iv_codec::default_registry();
         let path = tempfile::tempdir().unwrap().path().join("a.gif");
-        for (count, after_decode) in [(1, InPlace::Write(FormatId::Gif)), (3, InPlace::Animated)] {
+        for (count, expected) in [(1usize, InPlace::Write(FormatId::Gif)), (3, InPlace::Animated)] {
             let src = Source::from_bytes("a.gif", gif(count));
-            // what the viewer has between the probe and the full decode
+            // what the viewer has between the probe and the full decode: GIF counts from headers
             let probed = registry.probe(&src).unwrap();
-            assert_eq!(frames(&probed, None), Frames::Unknown, "{count} frames");
-            assert_eq!(in_place(&enc, &path, probed.format, frames(&probed, None)), InPlace::NotLoaded);
+            assert_eq!(probed.frame_count, Some(count as u32), "{count} frames");
+            assert_eq!(in_place(&enc, &path, probed.format, frames(&probed, None)), expected, "{count} frames");
             // once the decode is in, the viewer's info is the decoded one
             let decoded = registry.decode(&src, &CancelToken::never()).unwrap();
             let known = frames(&decoded.info, Some(&decoded));
-            assert_eq!(in_place(&enc, &path, decoded.info.format, known), after_decode, "{count} frames");
+            assert_eq!(in_place(&enc, &path, decoded.info.format, known), expected, "{count} frames");
         }
-        // animated WebP and APNG probe without a count too; a probed count is trusted
+        // an unknown count is never trusted; a probed count is
         let info = |format, frame_count| ImageInfo {
             format,
             codec: "test",

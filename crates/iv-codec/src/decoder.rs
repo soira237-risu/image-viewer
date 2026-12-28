@@ -55,6 +55,20 @@ pub struct FirstFrame {
     pub dropped_frames: usize,
 }
 
+impl FirstFrame {
+    /// The first frame of a full decode, its other frames dropped.
+    pub fn from_decoded(mut decoded: Decoded) -> Self {
+        let dropped_frames = match decoded.animation.take() {
+            Some(animation) => {
+                decoded.info.frame_count = Some(animation.frames.len() as u32);
+                animation.frames.len().saturating_sub(1)
+            }
+            None => 0,
+        };
+        Self { decoded, dropped_frames }
+    }
+}
+
 /// Fully composited animation frames (each one a complete canvas, ready to show), played in a loop.
 #[derive(Clone, Debug)]
 pub struct Animation {
@@ -104,14 +118,6 @@ pub trait Decoder: Send + Sync {
     /// implementation calls [`Decoder::decode`] and discards the other frames, so decoders that
     /// can skip them should override it.
     fn decode_first_frame(&self, src: &Source, format: FormatId, cancel: &CancelToken) -> Result<FirstFrame> {
-        let mut decoded = self.decode(src, format, cancel)?;
-        let dropped_frames = match decoded.animation.take() {
-            Some(animation) => {
-                decoded.info.frame_count = Some(animation.frames.len() as u32);
-                animation.frames.len().saturating_sub(1)
-            }
-            None => 0,
-        };
-        Ok(FirstFrame { decoded, dropped_frames })
+        self.decode(src, format, cancel).map(FirstFrame::from_decoded)
     }
 }

@@ -410,7 +410,7 @@ fn gif_decodes_exactly_when_the_palette_fits() {
     let expected = RgbaImage::from_fn(12, 7, |x, y| Rgba(colours[((x / 3 + y) % 4) as usize]));
     let bytes = encode(&DynamicImage::ImageRgba8(expected.clone()), ImageFormat::Gif);
     let probed = default_registry().probe(&Source::from_bytes("a.gif", bytes.clone())).unwrap();
-    assert_eq!(probed.frame_count, None, "a header probe cannot count GIF frames");
+    assert_eq!(probed.frame_count, Some(1), "a header probe counts GIF frames without decoding");
     let d = decode("a.gif", bytes);
     assert_exact(&d, &expected);
     assert_eq!(d.info.format, FormatId::Gif);

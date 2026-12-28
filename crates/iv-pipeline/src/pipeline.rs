@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use iv_codec::color::image_to_display;
+use iv_codec::color::{image_to_display, image_to_srgb};
 use iv_codec::{Decoded, DisplayProfile, Registry};
 use iv_core::{CancelToken, Error, FormatId, HdrGain, ImageBuf, ImageInfo, PixelFormat, ToneCurve};
 use rayon::prelude::*;
@@ -508,6 +508,10 @@ impl Shared {
             // asking for it started no second job. It is announced like a foreground load and
             // decoded whatever its size.
             let shown = |job: &Job| job.kind == Kind::Foreground || self.is_current(&job.path);
+            // Animated GIF/WebP/APNG previews decode their first frame; a still image of those
+            // formats has no preview to offer, so skip the call (and its header read) entirely.
+            let anim_format = matches!(info.format, FormatId::Gif | FormatId::Webp | FormatId::Png);
+            let wants_preview = !anim_format || info.frame_count != Some(1);
             let mut probed = false;
             if shown(&job) {
                 (self.sink)(PipelineEvent::Probed { path: job.path.clone(), info: info.clone() });
@@ -523,8 +527,17 @@ impl Shared {
                     (self.sink)(PipelineEvent::Probed { path: job.path.clone(), info });
                 }
                 // a broken or missing preview is not an error: the decode follows
-                if let Ok(Some(image)) = self.registry.preview(&src, PREVIEW_TARGET, &cancel) {
-                    let image = image_to_display(to_display(image), icc.as_deref(), job.display.as_deref());
+                if wants_preview && let Ok(Some(image)) = self.registry.preview(&src, PREVIEW_TARGET, &cancel) {
+                    let image = to_display(image);
+                    let image = match job.display.as_deref().filter(|t| !t.is_srgb()) {
+                        Some(target) => image_to_display(image, icc.as_deref(), Some(target)),
+                        // Animation frames are decoded in the file's own profile space; with no
+                        // monitor profile they still need converting to sRGB, like the full decode.
+                        None if anim_format => {
+                            icc.as_deref().and_then(|icc| image_to_srgb(&image, icc).ok().flatten()).unwrap_or(image)
+                        }
+                        None => image,
+                    };
                     (self.sink)(PipelineEvent::Preview { path: job.path.clone(), image });
                 }
             }

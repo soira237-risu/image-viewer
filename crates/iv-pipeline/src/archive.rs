@@ -823,7 +823,9 @@ pub fn list_images(archive: &Path) -> Result<Vec<PathBuf>> {
         Some(Kind::Zip) => {
             let (_, index) = zip_index(archive)?;
             (0..index.metadata.len())
-                .filter_map(|i| index.metadata.entry(i).ok()?.name().ok().and_then(|n| clean_name(&n).map(Cow::into_owned)))
+                .filter_map(|i| {
+                    index.metadata.entry(i).ok()?.name().ok().and_then(|n| clean_name(&n).map(Cow::into_owned))
+                })
                 .collect()
         }
         Some(Kind::SevenZ) => seven_z_names(archive)?,
