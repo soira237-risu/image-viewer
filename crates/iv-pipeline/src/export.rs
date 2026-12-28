@@ -217,10 +217,9 @@ pub fn encode(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
     let iv_codec::Decoded { info, image, animation, .. } = registry.decode_unmanaged(&src, &CancelToken::never())?;
     drop(src);
     let dropped_frames = animation.map_or(0, |a| a.frames.len().saturating_sub(1));
-    let edited = apply::apply_ops(&image, info.orientation, &req.ops)?;
-    // only the metadata is needed from here on: the decoded pixels are freed before the
-    // encoder's copy is made
-    drop(image);
+    let edited = apply::apply_ops_owned(image, info.orientation, &req.ops)?;
+    // only the metadata is needed from here on: the decoded pixels were consumed (and freed)
+    // before the encoder's copy is made
 
     // a format that cannot hold the profile (AVIF, BMP, QOI, GIF) gets the pixels converted to
     // sRGB instead, so the file looks as the original did; a profile that cannot be applied
