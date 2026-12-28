@@ -232,8 +232,9 @@ pub fn replay(from: &Stage, exif: Orientation, ops: &[Op]) -> Result<Replayed> {
                 }
             }
             Op::TrimAlpha { threshold } => {
-                if let Some(rect) = filters::trim_alpha_rect(&cur, *threshold)? {
-                    cur = crop(&filters::to_rgba8(&cur)?, rect)?;
+                let rgba = filters::to_rgba8(&cur)?;
+                if let Some(rect) = filters::trim_alpha_rect_rgba(&rgba, *threshold)? {
+                    cur = crop(&rgba, rect)?;
                     // the restore base is cut to the same rectangle, so it still lines up
                     if let Some(base) = &restore_base {
                         restore_base = Some(crop(base, rect)?);
