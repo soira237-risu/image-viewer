@@ -6,7 +6,7 @@
 //! float light, 1.0 = SDR white ([`crate::cicp::to_scrgb`]); with wide-gamut SDR primaries they
 //! get a profile made from the code points ([`Cicp::sdr_icc`]).
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use image::codecs::webp::WebPDecoder;
 use image::{AnimationDecoder, ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use iv_core::{
     CancelToken, Error, FormatId, ImageBuf, ImageInfo, MAX_BUFFER_BYTES, Orientation, PixelFormat, Result, Source,
+    SourceReader,
 };
 
 use crate::cicp::{self, Cicp};
@@ -52,6 +53,704 @@ pub(crate) fn png_cicp(src: &Source) -> Option<Cicp> {
 }
 
 const ID: &str = "image-rs";
+
+const PNG_SIG: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+const PNG_IEND_TAIL: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
+
+/// Largest `eXIf` chunk kept whole in `ImageInfo::exif`. Larger chunks only contribute their
+/// leading bytes for the orientation tag; the rest is skipped.
+const MAX_PNG_EXIF: u32 = 1 << 20;
+/// Bytes of a larger `eXIf` chunk read for the orientation tag.
+const MAX_PNG_EXIF_PREFIX: u32 = 64 * 1024;
+
+/// The header data of a PNG, collected before the first `IDAT` in one streaming pass. Chunks
+/// whose bodies cannot change the probe result or the pixels (`tEXt`, `zTXt`, `iTXt`, ...) are
+/// skipped with a seek instead of being read.
+struct PngHeader {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    trns: bool,
+    has_actl: bool,
+    icc_profile: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
+    orientation: Orientation,
+    cicp_chunk: Option<[u8; 4]>,
+    frame_dims: Option<(u32, u32)>,
+}
+
+fn png_err(e: png::DecodingError) -> Error {
+    match e {
+        png::DecodingError::IoError(io) => Error::Io(io),
+        other => Error::decode(ID, format!("PNG: {other}")),
+    }
+}
+
+fn png_limits() -> png::Limits {
+    png::Limits { bytes: usize::try_from(MAX_BUFFER_BYTES).unwrap_or(usize::MAX) }
+}
+
+fn read_png_body(reader: &mut impl BufRead, len: u32) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let total = len as usize;
+    body.try_reserve(total.min(64 * 1024))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "out of memory reading PNG chunk"))?;
+    let mut remaining = total;
+    while remaining > 0 {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated PNG chunk"));
+        }
+        let take = remaining.min(buf.len());
+        body.try_reserve(take)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "out of memory reading PNG chunk"))?;
+        body.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        remaining -= take;
+    }
+    Ok(body)
+}
+
+fn read_png_crc(reader: &mut impl Read) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    reader.read_exact(&mut b)?;
+    Ok(u32::from_be_bytes(b))
+}
+
+fn crc_ok(kind: &[u8; 4], body: &[u8], stored: u32) -> bool {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(kind);
+    hasher.update(body);
+    hasher.finalize() == stored
+}
+
+fn skip_png_chunk(reader: &mut impl Seek, len: u32) -> Result<()> {
+    // A chunk and its CRC; a seek past the end is caught by the next header read.
+    reader.seek(SeekFrom::Current(i64::from(len) + 4))?;
+    Ok(())
+}
+
+/// Walks the PNG chunks up to the first `IDAT` without reading bodies that cannot affect probe or
+/// pixel decoding. Mirrors the checks the `png` crate makes on the chunks that matter.
+fn png_scan(reader: &mut (impl BufRead + Seek)) -> Result<PngHeader> {
+    let mut sig = [0u8; 8];
+    reader.read_exact(&mut sig)?;
+    if sig != PNG_SIG {
+        return Err(Error::decode(ID, "invalid PNG signature"));
+    }
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut have_ihdr = false;
+    let mut have_plte = false;
+    let mut have_trns = false;
+    let mut have_iccp = false;
+    let mut have_exif = false;
+    let mut have_actl = false;
+    let mut seen_cicp = false;
+    let mut icc_profile = None;
+    let mut exif = None;
+    let mut exif_orientation = Orientation::Normal;
+    let mut cicp_chunk = None;
+    let mut frame_dims = None;
+    let mut current_seq_no: Option<u32> = None;
+    let mut chunk_index = 0usize;
+    let (idat_pos, idat_len) = loop {
+        let mut head = [0u8; 8];
+        reader.read_exact(&mut head)?;
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let kind: [u8; 4] = head[4..8].try_into().expect("four bytes");
+        if !have_ihdr && kind != *b"IHDR" {
+            return Err(Error::decode(ID, format!("chunk {:?} appeared before IHDR", String::from_utf8_lossy(&kind))));
+        }
+        let walk_index = chunk_index;
+        chunk_index += 1;
+        match &kind {
+            b"IHDR" => {
+                if have_ihdr {
+                    return Err(Error::decode(ID, "duplicate IHDR chunk"));
+                }
+                if len != 13 {
+                    return Err(Error::decode(ID, "IHDR chunk length is not 13"));
+                }
+                let mut b = [0u8; 13];
+                reader.read_exact(&mut b)?;
+                let stored = read_png_crc(reader)?;
+                if !crc_ok(&kind, &b, stored) {
+                    return Err(Error::decode(ID, "IHDR chunk CRC mismatch"));
+                }
+                width = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                height = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+                bit_depth = b[8];
+                color_type = b[9];
+                if width == 0 || height == 0 {
+                    return Err(Error::decode(ID, "invalid PNG dimensions"));
+                }
+                if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
+                    return Err(Error::decode(ID, format!("invalid PNG bit depth {bit_depth}")));
+                }
+                if !matches!(color_type, 0 | 2 | 3 | 4 | 6) {
+                    return Err(Error::decode(ID, format!("invalid PNG colour type {color_type}")));
+                }
+                let bad_combo = matches!(bit_depth, 1 | 2 | 4) && !matches!(color_type, 0 | 3);
+                let bad_combo = bad_combo || (bit_depth == 16 && color_type == 3);
+                if bad_combo {
+                    return Err(Error::decode(ID, "invalid PNG colour type and bit depth combination"));
+                }
+                if b[10] != 0 || b[11] != 0 || !matches!(b[12], 0 | 1) {
+                    return Err(Error::decode(ID, "invalid PNG compression, filter or interlace method"));
+                }
+                have_ihdr = true;
+            }
+            b"IDAT" => break (reader.stream_position()?, len),
+            b"IEND" => {
+                if len != 0 {
+                    return Err(Error::decode(ID, "IEND chunk length is not 0"));
+                }
+                return Err(Error::decode(ID, "PNG has no image data"));
+            }
+            b"fdAT" => return Err(Error::decode(ID, "fdAT chunk before IDAT")),
+            b"PLTE" => {
+                if !(3..=768).contains(&len) {
+                    return Err(Error::decode(ID, "PLTE chunk length is out of range"));
+                }
+                if have_plte {
+                    return Err(Error::decode(ID, "duplicate PLTE chunk"));
+                }
+                let body = read_png_body(reader, len)?;
+                let stored = read_png_crc(reader)?;
+                if !crc_ok(&kind, &body, stored) {
+                    return Err(Error::decode(ID, "PLTE chunk CRC mismatch"));
+                }
+                have_plte = true;
+            }
+            b"tRNS" => {
+                if !(1..=256).contains(&len) {
+                    skip_png_chunk(reader, len)?;
+                    continue;
+                }
+                let body = read_png_body(reader, len)?;
+                let stored = read_png_crc(reader)?;
+                if !crc_ok(&kind, &body, stored) {
+                    continue;
+                }
+                if have_trns {
+                    continue;
+                }
+                let valid = match color_type {
+                    0 => body.len() >= 2,
+                    2 => body.len() >= 6,
+                    3 => have_plte,
+                    _ => false,
+                };
+                if valid {
+                    have_trns = true;
+                }
+            }
+            b"acTL" => {
+                if len != 8 {
+                    skip_png_chunk(reader, len)?;
+                    continue;
+                }
+                let mut b = [0u8; 8];
+                reader.read_exact(&mut b)?;
+                let stored = read_png_crc(reader)?;
+                if !crc_ok(&kind, &b, stored) || have_actl {
+                    continue;
+                }
+                let num_frames = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                let num_plays = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+                if num_frames != 0 && num_frames <= 0x7FFF_FFFF && num_plays <= 0x7FFF_FFFF {
+                    have_actl = true;
+                }
+            }
+            b"fcTL" => {
+                if len != 26 {
+                    return Err(Error::decode(ID, "fcTL chunk length is not 26"));
+                }
+                let mut b = [0u8; 26];
+                reader.read_exact(&mut b)?;
+                let stored = read_png_crc(reader)?;
+                if !crc_ok(&kind, &b, stored) {
+                    continue;
+                }
+                let next_seq = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                let expected = current_seq_no.map_or(0, |n| n.wrapping_add(1));
+                if next_seq != expected {
+                    return Err(Error::decode(ID, "fcTL sequence number out of order"));
+                }
+                current_seq_no = Some(next_seq);
+                let fw = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+                let fh = u32::from_be_bytes([b[8], b[9], b[10], b[11]]);
+                let fx = u32::from_be_bytes([b[12], b[13], b[14], b[15]]);
+                let fy = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+                let in_bounds = fw != 0
+                    && fh != 0
+                    && width.checked_sub(fx).is_some_and(|w| fw <= w)
+                    && height.checked_sub(fy).is_some_and(|h| fh <= h);
+                if !in_bounds {
+                    return Err(Error::decode(ID, "fcTL frame bounds outside the image"));
+                }
+                if fx != 0 || fy != 0 || fw != width || fh != height {
+                    return Err(Error::decode(ID, "fcTL for the default image does not match IHDR"));
+                }
+                if !matches!(b[24], 0..=2) || !matches!(b[25], 0..=1) {
+                    return Err(Error::decode(ID, "invalid fcTL dispose or blend operation"));
+                }
+                frame_dims = Some((fw, fh));
+            }
+            b"cICP" => {
+                if len != 4 {
+                    skip_png_chunk(reader, len)?;
+                    continue;
+                }
+                let mut b = [0u8; 4];
+                reader.read_exact(&mut b)?;
+                let stored = read_png_crc(reader)?;
+                if walk_index < 4096 && cicp_chunk.is_none() {
+                    cicp_chunk = Some(b);
+                }
+                if !crc_ok(&kind, &b, stored) {
+                    continue;
+                }
+                if seen_cicp || have_plte {
+                    continue;
+                }
+                if b[3] > 1 {
+                    return Err(Error::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid PNG cICP full-range flag",
+                    )));
+                }
+                if b[2] != 0 {
+                    return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidData, "invalid PNG cICP matrix")));
+                }
+                seen_cicp = true;
+            }
+            b"iCCP" => {
+                if len > 0x7FFF_FFFF {
+                    skip_png_chunk(reader, len)?;
+                    continue;
+                }
+                let body = read_png_body(reader, len)?;
+                let stored = read_png_crc(reader)?;
+                if !crc_ok(&kind, &body, stored) || have_iccp {
+                    continue;
+                }
+                have_iccp = true;
+                if let Some(profile) = png_iccp_profile(&body) {
+                    icc_profile = Some(profile);
+                }
+            }
+            b"eXIf" => {
+                if len > 0x7FFF_FFFF {
+                    skip_png_chunk(reader, len)?;
+                    continue;
+                }
+                if len > MAX_PNG_EXIF {
+                    let read_len = len.min(MAX_PNG_EXIF_PREFIX);
+                    let body = read_png_body(reader, read_len)?;
+                    skip_png_chunk(reader, len - read_len)?;
+                    if !have_exif {
+                        have_exif = true;
+                        exif_orientation =
+                            image::metadata::Orientation::from_exif_chunk(&body).map(orientation).unwrap_or_default();
+                    }
+                    continue;
+                }
+                let body = read_png_body(reader, len)?;
+                let stored = read_png_crc(reader)?;
+                if !crc_ok(&kind, &body, stored) || have_exif {
+                    continue;
+                }
+                have_exif = true;
+                exif_orientation =
+                    image::metadata::Orientation::from_exif_chunk(&body).map(orientation).unwrap_or_default();
+                exif = Some(body);
+            }
+            _ => {
+                if kind[0] & 0x20 == 0 {
+                    return Err(Error::decode(
+                        ID,
+                        format!("unrecognized critical PNG chunk {:?}", String::from_utf8_lossy(&kind)),
+                    ));
+                }
+                skip_png_chunk(reader, len)?;
+            }
+        }
+    };
+    // Fast path: the usual PNG ends exactly with its 12-byte IEND chunk. If it does not (for
+    // example harmless trailing bytes after IEND), walk the remaining chunks to find a valid
+    // IEND; a truncated file still fails before finding one.
+    let tail_ok = if reader.seek(SeekFrom::End(-12)).is_ok() {
+        let mut tail = [0u8; 12];
+        reader.read_exact(&mut tail).is_ok() && tail == PNG_IEND_TAIL
+    } else {
+        false
+    };
+    if !tail_ok {
+        png_find_iend_after_idat(reader, idat_pos, idat_len)?;
+    }
+    let header = PngHeader {
+        width,
+        height,
+        bit_depth,
+        color_type,
+        trns: have_trns,
+        has_actl: have_actl,
+        icc_profile,
+        exif,
+        orientation: exif_orientation,
+        cicp_chunk,
+        frame_dims,
+    };
+    png_check_limits(&header)?;
+    Ok(header)
+}
+
+/// Walks from the first `IDAT` to a valid `IEND` chunk, skipping bodies; accepts harmless
+/// trailing bytes after `IEND` but rejects files truncated before it.
+fn png_find_iend_after_idat(reader: &mut (impl Read + Seek), idat_pos: u64, idat_len: u32) -> Result<()> {
+    const MAX_PNG_TAIL_CHUNKS: usize = 1 << 16;
+    reader.seek(SeekFrom::Start(idat_pos))?;
+    reader.seek(SeekFrom::Current(i64::from(idat_len) + 4))?;
+    for _ in 0..MAX_PNG_TAIL_CHUNKS {
+        let mut head = [0u8; 8];
+        reader.read_exact(&mut head)?;
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let kind: [u8; 4] = head[4..8].try_into().expect("four bytes");
+        if &kind == b"IEND" {
+            if len != 0 {
+                return Err(Error::decode(ID, "IEND chunk length is not 0"));
+            }
+            let stored = read_png_crc(reader)?;
+            if !crc_ok(&kind, &[], stored) {
+                return Err(Error::decode(ID, "IEND chunk CRC mismatch"));
+            }
+            return Ok(());
+        }
+        reader.seek(SeekFrom::Current(i64::from(len) + 4))?;
+    }
+    Err(Error::decode(ID, "PNG has too many chunks before IEND"))
+}
+
+/// Decompresses an `iCCP` chunk's profile, rejecting malformed keyword/compression headers. Errors
+/// are ignored by the caller, as the `png` crate ignores a broken profile.
+fn png_iccp_profile(body: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0usize;
+    let mut keyword_ok = false;
+    for len in 0..=80 {
+        let &raw = body.get(at)?;
+        at += 1;
+        if (raw == 0 && len == 0) || (raw != 0 && len == 80) {
+            return None;
+        }
+        if raw == 0 {
+            keyword_ok = true;
+            break;
+        }
+    }
+    if !keyword_ok {
+        return None;
+    }
+    if *body.get(at)? != 0 {
+        return None;
+    }
+    let compressed = &body[at + 1..];
+    let max_out = usize::try_from(MAX_BUFFER_BYTES).unwrap_or(usize::MAX);
+    crate::inflate::zlib_decompress(compressed, max_out).ok()
+}
+
+/// Limits the `png` crate enforces in `read_info`: the output buffer must fit the address space
+/// and the first output row must fit the decoder's allocation limit.
+fn png_check_limits(h: &PngHeader) -> Result<()> {
+    let sample_bytes = if h.bit_depth == 16 { 2u64 } else { 1 };
+    let initial_samples = match h.color_type {
+        0 => 1u64,
+        2 => 3,
+        3 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Ok(()),
+    };
+    let initial_bytes = if h.color_type == 3 { 1 } else { sample_bytes };
+    let line0 = u64::from(h.width).saturating_mul(initial_samples * initial_bytes);
+    let fits = line0.checked_mul(u64::from(h.height)).is_some_and(|n| n <= isize::MAX as u64);
+    if !fits {
+        return Err(Error::decode(ID, "PNG image buffer size exceeds the address space"));
+    }
+    let samples = match h.color_type {
+        0 if h.trns => 2u64,
+        0 => 1,
+        2 if h.trns => 4,
+        2 => 3,
+        3 if h.trns => 4,
+        3 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Ok(()),
+    };
+    let out_bytes = if h.bit_depth == 16 && h.color_type != 3 { 2 } else { 1 };
+    let sub_width = h.frame_dims.map_or(h.width, |(w, _)| w) as u64;
+    let row_bytes = sub_width.saturating_mul(samples * out_bytes);
+    if row_bytes > MAX_BUFFER_BYTES {
+        return Err(Error::decode(ID, "PNG row exceeds the memory limit"));
+    }
+    Ok(())
+}
+
+/// Builds the `ImageInfo` and HDR code points from a scanned PNG header, applying the same
+/// `cICP` precedence over `iCCP` as `info_from`.
+fn png_info_from_header(h: PngHeader) -> Result<(ImageInfo, Option<Cicp>)> {
+    let mut info = ImageInfo {
+        format: FormatId::Png,
+        codec: ID,
+        width: h.width,
+        height: h.height,
+        frame_count: if h.has_actl { None } else { Some(1) },
+        has_alpha: matches!(h.color_type, 4 | 6) || h.trns,
+        bits_per_channel: if h.bit_depth == 16 { 16 } else { 8 },
+        orientation: h.orientation,
+        icc_profile: h.icc_profile.map(Arc::from),
+        exif: h.exif.map(Arc::from),
+    };
+    let cicp = (info.frame_count == Some(1))
+        .then(|| h.cicp_chunk.map(Cicp::from_png_chunk).filter(|c| c.matrix == cicp::MATRIX_IDENTITY))
+        .flatten();
+    let Some(c) = cicp else { return Ok((info, None)) };
+    if c.is_hdr() {
+        info.bits_per_channel = 32;
+        info.icc_profile = None;
+        return Ok((info, Some(c)));
+    }
+    if matches!(c.primaries, cicp::PRIMARIES_BT709 | cicp::UNSPECIFIED) {
+        info.icc_profile = None;
+    } else if let Some(icc) = c.sdr_icc() {
+        info.icc_profile = Some(icc);
+    }
+    Ok((info, None))
+}
+
+/// A `BufRead + Seek` view of a PNG that omits ancillary chunks not needed for pixel decoding
+/// (metadata, text, EXIF, ICC) by seeking over them. Critical chunks, `tRNS` and APNG control
+/// chunks pass through unchanged with their original CRCs.
+struct PngChunkReader {
+    inner: SourceReader,
+    pending: [u8; 8],
+    pending_len: usize,
+    pending_pos: usize,
+    pass: u64,
+    stop_after_pass: bool,
+    done: bool,
+}
+
+fn read_png_header_or_eof(reader: &mut impl Read, head: &mut [u8; 8]) -> io::Result<bool> {
+    let mut filled = 0;
+    while filled < head.len() {
+        match reader.read(&mut head[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated PNG chunk header"));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn keep_png_chunk(kind: &[u8; 4]) -> bool {
+    kind[0] & 0x20 == 0 || matches!(kind, b"tRNS" | b"acTL" | b"fcTL" | b"fdAT")
+}
+
+impl PngChunkReader {
+    fn new(mut inner: SourceReader) -> io::Result<Self> {
+        let mut sig = [0u8; 8];
+        inner.read_exact(&mut sig)?;
+        if sig != PNG_SIG {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid PNG signature"));
+        }
+        Ok(Self { inner, pending: sig, pending_len: 8, pending_pos: 0, pass: 0, stop_after_pass: false, done: false })
+    }
+}
+
+impl Read for PngChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let available = self.fill_buf()?;
+        let n = available.len().min(buf.len());
+        buf[..n].copy_from_slice(&available[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for PngChunkReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        loop {
+            if self.pending_pos < self.pending_len {
+                return Ok(&self.pending[self.pending_pos..self.pending_len]);
+            }
+            if self.pass > 0 {
+                let buf = self.inner.fill_buf()?;
+                if buf.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated PNG chunk"));
+                }
+                let take = (buf.len() as u64).min(self.pass) as usize;
+                return Ok(&buf[..take]);
+            }
+            if self.done {
+                return Ok(&[]);
+            }
+            let mut head = [0u8; 8];
+            if !read_png_header_or_eof(&mut self.inner, &mut head)? {
+                self.done = true;
+                return Ok(&[]);
+            }
+            let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+            let kind: [u8; 4] = head[4..8].try_into().expect("four bytes");
+            if keep_png_chunk(&kind) {
+                self.pending = head;
+                self.pending_len = 8;
+                self.pending_pos = 0;
+                self.pass = u64::from(len) + 4;
+                self.stop_after_pass = &kind == b"IEND";
+                return Ok(&self.pending[..]);
+            }
+            self.inner.seek(SeekFrom::Current(i64::from(len) + 4))?;
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        if self.pending_pos < self.pending_len {
+            let n = amt.min(self.pending_len - self.pending_pos);
+            self.pending_pos += n;
+            debug_assert_eq!(n, amt);
+            if self.pending_pos == self.pending_len {
+                self.pending_pos = 0;
+                self.pending_len = 0;
+            }
+        } else {
+            self.inner.consume(amt);
+            self.pass -= amt as u64;
+            if self.pass == 0 && self.stop_after_pass {
+                self.stop_after_pass = false;
+                self.done = true;
+            }
+        }
+    }
+}
+
+impl Seek for PngChunkReader {
+    fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "filtered PNG stream is not seekable"))
+    }
+}
+
+/// Decodes a still PNG's pixels directly with the `png` crate into the pipeline's RGBA layout.
+fn png_decode_rgba(reader: PngChunkReader, width: u32, height: u32) -> Result<ImageBuf> {
+    let mut dec = png::Decoder::new_with_limits(reader, png_limits());
+    dec.set_transformations(png::Transformations::EXPAND);
+    dec.set_ignore_text_chunk(true);
+    dec.set_ignore_iccp_chunk(true);
+    let mut png_reader = dec.read_info().map_err(png_err)?;
+    let (color, depth) = png_reader.output_color_type();
+    let (channels, sample_bytes) = match (color, depth) {
+        (png::ColorType::Grayscale, png::BitDepth::Eight) => (1u64, 1u64),
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => (2, 1),
+        (png::ColorType::Rgb, png::BitDepth::Eight) => (3, 1),
+        (png::ColorType::Rgba, png::BitDepth::Eight) => (4, 1),
+        (png::ColorType::Grayscale, png::BitDepth::Sixteen) => (1, 2),
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => (2, 2),
+        (png::ColorType::Rgb, png::BitDepth::Sixteen) => (3, 2),
+        (png::ColorType::Rgba, png::BitDepth::Sixteen) => (4, 2),
+        _ => return Err(Error::decode(ID, format!("unsupported PNG output {color:?} {depth:?}"))),
+    };
+    let out_format = if sample_bytes == 2 { PixelFormat::Rgba16 } else { PixelFormat::Rgba8 };
+    let pixels = u64::from(width) * u64::from(height);
+    let in_len = pixels
+        .checked_mul(channels * sample_bytes)
+        .ok_or_else(|| Error::decode(ID, "PNG pixel buffer size overflow"))?;
+    let out_len = ImageBuf::byte_len(width, height, out_format)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(out_len as usize).map_err(|_| Error::TooLarge { width, height, bytes: out_len })?;
+    buf.resize(out_len as usize, 0);
+    png_reader.next_frame(&mut buf[..in_len as usize]).map_err(png_err)?;
+    if sample_bytes == 2 {
+        for c in buf[..in_len as usize].as_chunks_mut::<2>().0 {
+            *c = u16::from_be_bytes(*c).to_ne_bytes();
+        }
+    }
+    match (channels, sample_bytes) {
+        (1, 1) => widen_to_rgba::<1, 1>(&mut buf, [u8::MAX]),
+        (2, 1) => widen_to_rgba::<2, 1>(&mut buf, [u8::MAX]),
+        (3, 1) => widen_to_rgba::<3, 1>(&mut buf, [u8::MAX]),
+        (4, 1) => {}
+        (1, 2) => widen_to_rgba::<1, 2>(&mut buf, u16::MAX.to_ne_bytes()),
+        (2, 2) => widen_to_rgba::<2, 2>(&mut buf, u16::MAX.to_ne_bytes()),
+        (3, 2) => widen_to_rgba::<3, 2>(&mut buf, u16::MAX.to_ne_bytes()),
+        (4, 2) => {}
+        _ => unreachable!("mapped above"),
+    }
+    ImageBuf::new(width, height, out_format, buf)
+}
+
+fn png_probe(src: &Source) -> Result<ImageInfo> {
+    let mut reader = src.reader()?;
+    let header = png_scan(&mut reader)?;
+    Ok(png_info_from_header(header)?.0)
+}
+
+fn png_decode_still(reader: SourceReader, info: ImageInfo, hdr: Option<Cicp>, cancel: &CancelToken) -> Result<Decoded> {
+    let out_format = match info.bits_per_channel {
+        16 => PixelFormat::Rgba16,
+        32 => PixelFormat::RgbaF32,
+        _ => PixelFormat::Rgba8,
+    };
+    ImageBuf::byte_len(info.width, info.height, out_format)?;
+    let filtered = PngChunkReader::new(reader).map_err(Error::Io)?;
+    let mut image = png_decode_rgba(filtered, info.width, info.height)?;
+    cancel.check()?;
+    if let Some(c) = hdr {
+        image = cicp::to_scrgb(&image, c)?;
+        cancel.check()?;
+    }
+    Ok(Decoded::still(info, image))
+}
+
+fn png_decode(src: &Source, cancel: &CancelToken) -> Result<Decoded> {
+    cancel.check()?;
+    let mut reader = src.reader()?;
+    let header = png_scan(&mut reader)?;
+    let has_actl = header.has_actl;
+    let (mut info, hdr) = png_info_from_header(header)?;
+    if has_actl {
+        reader.seek(SeekFrom::Start(0))?;
+        let filtered = PngChunkReader::new(reader).map_err(Error::Io)?;
+        let dec = PngDecoder::new(filtered).map_err(err)?;
+        if dec.is_apng().map_err(err)?
+            && let Some(mut frames) = collect_frames(dec.apng().map_err(err)?.into_frames(), cancel)?
+        {
+            info.frame_count = Some(frames.len() as u32);
+            info.bits_per_channel = 8;
+            if frames.len() == 1 {
+                return Ok(Decoded::still(info, frames.remove(0).image));
+            }
+            let image = frames[0].image.clone();
+            return Ok(Decoded { info, image, animation: Some(Animation { frames }), color_managed: false, hdr: None });
+        }
+        // Animation over the frame limit (or a file the png crate did not treat as APNG): show
+        // the default image from a fresh reader.
+        let fresh = src.reader()?;
+        return png_decode_still(fresh, info, hdr, cancel);
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    png_decode_still(reader, info, hdr, cancel)
+}
 
 const FORMATS: &[FormatId] = &[
     FormatId::Png,
@@ -315,6 +1014,13 @@ fn decode_frames(src: &Source, format: FormatId, cancel: &CancelToken) -> Result
         }
         _ => return Ok(None),
     };
+    collect_frames(frames, cancel)
+}
+
+fn collect_frames<I>(frames: I, cancel: &CancelToken) -> Result<Option<Vec<AnimationFrame>>>
+where
+    I: Iterator<Item = image::ImageResult<image::Frame>>,
+{
     let mut out = Vec::new();
     let mut total = 0u64;
     for frame in frames {
@@ -341,11 +1047,17 @@ impl Decoder for ImageRsDecoder {
     }
 
     fn probe(&self, src: &Source, format: FormatId) -> Result<ImageInfo> {
+        if format == FormatId::Png {
+            return png_probe(src);
+        }
         let mut dec = open(src, format)?;
         Ok(info_from(&mut dec, src, format)?.0)
     }
 
     fn decode(&self, src: &Source, format: FormatId, cancel: &CancelToken) -> Result<Decoded> {
+        if format == FormatId::Png {
+            return png_decode(src, cancel);
+        }
         cancel.check()?;
         let mut dec = open(src, format)?;
         let (mut info, hdr) = info_from(&mut dec, src, format)?;

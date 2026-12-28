@@ -9,6 +9,7 @@ mod decode;
 mod encode;
 mod hdr;
 mod metadata;
+mod png_regression;
 
 /// File builders shared by several modules (and by iv-pipeline's tests).
 mod support {
