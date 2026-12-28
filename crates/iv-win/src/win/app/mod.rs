@@ -1685,11 +1685,16 @@ mod tests {
         assert_eq!(shell::live_global_mem(), before, "failed copy formats freed");
         assert!(app.notice.is_some(), "the failure is shown");
 
-        // a newer copy cancels the older one it replaces
-        let (old, new) = (CancelToken::new(), CancelToken::new());
-        app.copy_cancel = old.clone();
-        app.copy_cancel.cancel();
-        app.copy_cancel = new.clone();
-        assert!(old.is_cancelled() && !new.is_cancelled());
+        // a file or path copied while an image copy is being built: the image is told to stop,
+        // and is dropped even when it was already finished
+        let pending = CancelToken::new();
+        app.copy_cancel = pending.clone();
+        app.supersede_copy();
+        assert!(pending.is_cancelled());
+        app.notice = None;
+        let items = vec![Clip::standard_with(crate::clipboard::CF_DIB, 16, |b| b.fill(3)).unwrap()];
+        app.handle_clipboard_ready(2, Ok((64, 64, items)), Duration::from_millis(1));
+        assert_eq!(shell::live_global_mem(), before, "superseded copy formats freed");
+        assert!(app.notice.is_none(), "the newer copy's notice stays");
     }
 }

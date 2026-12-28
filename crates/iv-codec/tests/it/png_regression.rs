@@ -566,7 +566,7 @@ fn png_icc_exif_and_cicp() {
 
     // Oversized eXIf: orientation is read from the leading bytes; the body is capped/skipped.
     let mut huge_exif = tiff.clone();
-    huge_exif.resize(2 * 1024 * 1024, 0x5a);
+    huge_exif.resize((16 << 20) + 1, 0x5a);
     let huge = insert_after_ihdr(&base, &chunk(b"eXIf", &huge_exif));
     let info = probe("huge_exif.png", huge.clone());
     assert_eq!(info.orientation, Orientation::Rotate90);
@@ -649,8 +649,8 @@ fn png_apng_and_giant_pre_idat_metadata() {
     let reg = default_registry();
     let p_clean = reg.probe(&Source::from_bytes("clean.png", clean.clone())).unwrap();
     let p_heavy = reg.probe(&Source::from_bytes("heavy.png", heavy.clone())).unwrap();
-    assert_eq!(p_clean.frame_count, None);
-    assert_eq!(p_heavy.frame_count, None);
+    assert_eq!(p_clean.frame_count, Some(3));
+    assert_eq!(p_heavy.frame_count, Some(3));
     assert!(same_info(&p_clean, &p_heavy));
 
     let d_clean = reg.decode_unmanaged(&Source::from_bytes("clean.png", clean), &CancelToken::never()).unwrap();
@@ -702,17 +702,33 @@ fn png_apng_and_giant_pre_idat_metadata() {
     assert_eq!(d2.image.data(), pattern.as_raw().as_slice());
 }
 
+/// An `eXIf` chunk past 1 MiB (a large maker note or thumbnail) reaches `ImageInfo::exif` whole:
+/// an export would otherwise lose it without a word.
+#[test]
+fn png_large_exif_is_kept_whole() {
+    let mut exif = b"MM\0*\0\0\0\x08\0\0\0\0\0\0".to_vec();
+    exif.resize((1 << 20) + 4096, 7);
+    let png = insert_after_ihdr(&small_rgba_png(), &chunk(b"eXIf", &exif));
+    assert_eq!(probe("exif.png", png.clone()).exif.as_deref(), Some(exif.as_slice()));
+    assert_eq!(decode_unmanaged("exif.png", png).0.exif.as_deref(), Some(exif.as_slice()));
+}
+
 #[test]
 fn png_corrupt_and_truncated_are_errors_not_panics() {
     let reg = default_registry();
     let cancel = CancelToken::never();
     let valid = small_rgba_png();
 
-    // Every prefix truncation fails both probe and decode, never panics.
+    // Every prefix truncation is accepted or refused as the `image` crate's PNG decoder does: the
+    // header alone is enough for a probe, and a file whose pixels are all there still opens when
+    // only the last bytes are missing.
     for cut in 0..valid.len() {
-        let src = Source::from_bytes("cut.png", valid[..cut].to_vec());
-        assert!(reg.probe(&src).is_err(), "probe accepted truncation at {cut}");
-        assert!(reg.decode_unmanaged(&src, &cancel).is_err(), "decode accepted truncation at {cut}");
+        let bytes = valid[..cut].to_vec();
+        let probes = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&bytes)).is_ok();
+        let decodes = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).is_ok();
+        let src = Source::from_bytes("cut.png", bytes);
+        assert_eq!(reg.probe(&src).is_ok(), probes, "probe of a file cut at {cut}");
+        assert_eq!(reg.decode_unmanaged(&src, &cancel).is_ok(), decodes, "decode of a file cut at {cut}");
     }
 
     // Explicitly truncate inside the IDAT data and its CRC.

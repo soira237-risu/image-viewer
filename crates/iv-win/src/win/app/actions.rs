@@ -139,8 +139,7 @@ impl App {
             return self.set_notice(self.t().copy_not_loaded.into());
         };
         let ops = active[done..].to_vec();
-        self.copy_cancel.cancel();
-        self.copy_gen += 1;
+        self.supersede_copy();
         let generation = self.copy_gen;
         let cancel = CancelToken::new();
         self.copy_cancel = cancel.clone();
@@ -159,6 +158,13 @@ impl App {
             self.trace.mark(&format!("copy not started: {e}"));
             self.set_notice(fill(self.t().clipboard_failed, &[("error", &e.to_string())]));
         }
+    }
+
+    /// Something newer goes on the clipboard: an image copy still being built must not replace it
+    /// when it finishes.
+    pub(super) fn supersede_copy(&mut self) {
+        self.copy_cancel.cancel();
+        self.copy_gen += 1;
     }
 
     /// The image copy numbered `generation` is built ([`App::copy_image`]): the formats go on the
@@ -200,7 +206,10 @@ impl App {
             return;
         }
         match shell::copy_file(hwnd, &path) {
-            Ok(()) => self.set_notice(t.copied_file.into()),
+            Ok(()) => {
+                self.supersede_copy();
+                self.set_notice(t.copied_file.into());
+            }
             Err(e) => self.set_notice(fill(t.clipboard_failed, &[("error", &e)])),
         }
     }
@@ -214,7 +223,10 @@ impl App {
         }
         let t = self.t();
         match shell::copy_text(hwnd, &path.to_string_lossy()) {
-            Ok(()) => self.set_notice(t.copied_path.into()),
+            Ok(()) => {
+                self.supersede_copy();
+                self.set_notice(t.copied_path.into());
+            }
             Err(e) => self.set_notice(fill(t.clipboard_failed, &[("error", &e)])),
         }
     }

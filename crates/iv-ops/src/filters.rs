@@ -344,12 +344,11 @@ pub fn rotate_free(img: &ImageBuf, degrees: f32, auto_crop: bool) -> Result<Imag
         if csx < -0.5 || csy < -0.5 || csx > max_x || csy > max_y {
             return [0; 4];
         }
-        let sxf = csx as f32;
-        let syf = csy as f32;
-        let x0 = sxf.floor() as isize;
-        let y0 = syf.floor() as isize;
-        let fx = sxf - x0 as f32;
-        let fy = syf - y0 as f32;
+        // split in f64: an f32 coordinate has too few fraction bits on a very wide image
+        let x0 = csx.floor() as isize;
+        let y0 = csy.floor() as isize;
+        let fx = (csx - x0 as f64) as f32;
+        let fy = (csy - y0 as f64) as f32;
         let (ifx, ify) = (1.0 - fx, 1.0 - fy);
         let w00 = ifx * ify;
         let w10 = fx * ify;
@@ -475,15 +474,13 @@ pub fn rotate_free(img: &ImageBuf, degrees: f32, auto_crop: bool) -> Result<Imag
             let csy = sy;
             sx += step_sx;
             sy += step_sy;
-            let sxf = csx as f32;
-            let syf = csy as f32;
-            let x0 = sxf.floor() as isize;
-            let y0 = syf.floor() as isize;
-            let fx = sxf - x0 as f32;
-            let fy = syf - y0 as f32;
+            // positive here, so truncating is the floor
+            let (x0, y0) = (csx as usize, csy as usize);
+            let fx = (csx - x0 as f64) as f32;
+            let fy = (csy - y0 as f64) as f32;
             let (ifx, ify) = (1.0 - fx, 1.0 - fy);
             let (w00, w10, w01, w11) = (ifx * ify, fx * ify, ifx * fy, fx * fy);
-            let off00 = (y0 as usize * sw + x0 as usize) * 4;
+            let off00 = (y0 * sw + x0) * 4;
             let off10 = off00 + 4;
             let off01 = off00 + sw * 4;
             let off11 = off01 + 4;
@@ -1005,6 +1002,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Past 2^18 pixels an `f32` coordinate has only five fraction bits left: sampling must not
+    /// go through one.
+    #[test]
+    fn rotate_free_stays_exact_on_a_very_wide_image() {
+        let (w, h) = (270_000u32, 2u32);
+        let data: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v = i.wrapping_mul(2_654_435_761);
+                [(v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8, 255]
+            })
+            .collect();
+        let img = ImageBuf::new(w, h, PixelFormat::Rgba8, data).unwrap();
+        let got = rotate_free(&img, 0.0275, false).unwrap();
+        let want = rotate_free_reference(&img, 0.0275, false);
+        assert_eq!((got.width(), got.height()), (want.width(), want.height()));
+        let worst = got.data().iter().zip(want.data()).map(|(g, e)| g.abs_diff(*e)).max();
+        assert!(worst <= Some(1), "max diff {worst:?}");
     }
 
     #[test]
