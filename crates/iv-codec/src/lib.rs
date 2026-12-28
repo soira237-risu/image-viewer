@@ -25,6 +25,7 @@ mod jxl_encode;
 pub mod metadata;
 mod registry;
 pub mod sniff;
+mod stream;
 pub(crate) mod ultrahdr;
 mod webp_container;
 

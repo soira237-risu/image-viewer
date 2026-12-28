@@ -11,6 +11,8 @@
 //! - **ComfyUI**: the `prompt` (API graph) and `workflow` JSON, with the sampler's settings and
 //!   the prompts it was wired to.
 
+use std::borrow::Cow;
+
 use iv_core::{FormatId, ImageBuf, ImageInfo, PixelFormat};
 
 use crate::inflate::gunzip;
@@ -279,13 +281,8 @@ pub fn from_stealth(payload: &StealthPayload) -> Option<AiMeta> {
 /// JSON objects in an XMP packet: the packet itself is XML, so look for `{…}` spans (with XML
 /// entities undone).
 fn xmp_json_candidates(xmp: &str) -> Vec<String> {
-    let unescaped = xmp
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&#10;", "\n")
-        .replace("&amp;", "&");
+    let unescaped = unescape_xmp(xmp);
+    let unescaped: &str = &unescaped;
     let mut out = Vec::new();
     let b = unescaped.as_bytes();
     let mut i = 0;
@@ -320,6 +317,50 @@ fn xmp_json_candidates(xmp: &str) -> Vec<String> {
         i = end + 1;
     }
     out
+}
+
+/// Undoes the XML entities XMP escapes JSON with in one pass (no copy at all when there are
+/// none). The entities are those the old six sequential `replace`s handled; none of the
+/// replacements produces a `&` that could feed another entity, so one left-to-right pass gives
+/// the same string (and `&amp;quot;` still becomes `&quot;`, not `"`).
+fn unescape_xmp(xmp: &str) -> Cow<'_, str> {
+    if !xmp.as_bytes().contains(&b'&') {
+        return Cow::Borrowed(xmp);
+    }
+    let bytes = xmp.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &bytes[i..];
+            let entity = if rest.starts_with(b"&quot;") {
+                Some(("\"", 6))
+            } else if rest.starts_with(b"&apos;") {
+                Some(("'", 6))
+            } else if rest.starts_with(b"&lt;") {
+                Some(("<", 4))
+            } else if rest.starts_with(b"&gt;") {
+                Some((">", 4))
+            } else if rest.starts_with(b"&#10;") {
+                Some(("\n", 5))
+            } else if rest.starts_with(b"&amp;") {
+                Some(("&", 5))
+            } else {
+                None
+            };
+            if let Some((replacement, len)) = entity {
+                out.push_str(&xmp[copied..i]);
+                out.push_str(replacement);
+                i += len;
+                copied = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&xmp[copied..]);
+    Cow::Owned(out)
 }
 
 // ---- NovelAI ----
@@ -933,5 +974,36 @@ mod tests {
         assert_eq!(found, vec![r#"{"prompt":"cat","seed":7}"#.to_string()]);
         let Some(AiMeta::NovelAi(m)) = from_container(&[], Some(xmp)) else { panic!("not found") };
         assert_eq!((m.prompt.as_str(), m.seed, m.source_kind), ("cat", Some(7), MetaSource::WebpExifXmp));
+    }
+
+    #[test]
+    fn single_pass_xmp_unescape_matches_the_six_replaces_exactly() {
+        let old = |s: &str| {
+            s.replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&#10;", "\n")
+                .replace("&amp;", "&")
+        };
+        let cases = [
+            "plain text {\"a\":1}",
+            "&quot;quoted&quot; &apos;x&apos;",
+            "&lt;tag&gt; &#10; next",
+            "&amp;quot; stays &quot; literally",
+            "&amp;lt;&amp;gt;&amp;amp;",
+            "&quot&amp;t; and &quo&amp;t;",
+            "&&quot;&#10;&#10;&gt;&lt;&apos;&amp;",
+            "no trailing entity &amp",
+            "unicode 한국어 &lt;한글&gt; {\"seed\":&quot;7&quot;}",
+            "&amp;#10; is not an entity after &amp;",
+        ];
+        for case in cases {
+            let want = old(case);
+            assert_eq!(unescape_xmp(case).as_ref(), want.as_str(), "{case}");
+        }
+        // and the found JSON candidates are unchanged for escaped packets
+        let xmp = r#"<x:xmpmeta exif:UserComment="{&quot;prompt&quot;:&quot;a &amp; b&quot;,&quot;seed&quot;:7}"/></x:xmpmeta>"#;
+        assert_eq!(xmp_json_candidates(xmp), vec![r#"{"prompt":"a & b","seed":7}"#.to_string()]);
     }
 }
