@@ -2,7 +2,7 @@
 //! the entry name, e.g. `C:\comics\vol1.cbz\pages/001.jpg`. Everything keyed by path (cache,
 //! prefetch, navigation, Save As) works on entries unchanged; only reading goes through here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -117,7 +117,7 @@ fn is_image_entry(name: &str) -> bool {
 }
 
 /// Which file on disk the cached entries came from: a replaced or edited archive is read afresh.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ArchiveId {
     path: PathBuf,
     len: u64,
@@ -142,6 +142,9 @@ struct SevenZCache {
     archive: Option<ArchiveId>,
     /// Name → (bytes, last use).
     entries: HashMap<String, (Arc<[u8]>, u64)>,
+    /// Last use tick → name, oldest first, so eviction finds the least recently used entry in
+    /// O(log n) instead of scanning every cached entry.
+    order: BTreeMap<u64, String>,
     bytes: usize,
     tick: u64,
 }
@@ -155,39 +158,50 @@ impl SevenZCache {
     }
 
     fn get(&mut self, name: &str) -> Option<Arc<[u8]>> {
-        self.tick += 1;
+        self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        self.entries.get_mut(name).map(|(bytes, used)| {
-            *used = tick;
-            bytes.clone()
-        })
+        let (bytes, used) = self.entries.get_mut(name)?;
+        let old = *used;
+        *used = tick;
+        let bytes = bytes.clone();
+        self.order.remove(&old);
+        self.order.insert(tick, name.to_string());
+        Some(bytes)
     }
 
     fn insert(&mut self, name: String, bytes: Arc<[u8]>) {
         if bytes.len() > SEVEN_Z_CACHE_BYTES {
             return;
         }
-        if let Some((old, _)) = self.entries.remove(&name) {
+        if let Some((old, used)) = self.entries.remove(&name) {
             self.bytes -= old.len();
+            self.order.remove(&used);
         }
         while self.bytes + bytes.len() > SEVEN_Z_CACHE_BYTES {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, used))| *used).map(|(n, _)| n.clone()) else {
-                break;
-            };
+            let Some((&oldest_tick, _)) = self.order.first_key_value() else { break };
+            let Some(oldest) = self.order.remove(&oldest_tick) else { break };
             if let Some((old, _)) = self.entries.remove(&oldest) {
                 self.bytes -= old.len();
             }
         }
-        self.tick += 1;
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
         self.bytes += bytes.len();
-        self.entries.insert(name, (bytes, self.tick));
+        self.order.insert(tick, name.clone());
+        self.entries.insert(name, (bytes, tick));
     }
 }
 
 /// Upper bound for cached encoded entries.
 const SEVEN_Z_CACHE_BYTES: usize = 128 * 1024 * 1024;
-/// Image entries of the same solid block decompressed past the requested one.
+/// Image entries of the same solid block decompressed past the requested one on the first pass
+/// through a block. Reading a random page keeps this small window so a single-page open does not
+/// pay for the rest of a large block.
 const SEVEN_Z_READ_AHEAD: usize = 6;
+/// Most bytes read past the target in one pass once a forward pattern shows the user is walking
+/// through the block sequentially. Three quarters of the cache leaves room for the pages before
+/// the target; a block that fits is read in one pass.
+const SEVEN_Z_READ_AHEAD_BYTES: u64 = (SEVEN_Z_CACHE_BYTES as u64) * 7 / 8;
 
 fn seven_z_cache() -> MutexGuard<'static, SevenZCache> {
     static CACHE: OnceLock<Mutex<SevenZCache>> = OnceLock::new();
@@ -202,10 +216,13 @@ fn seven_z_walk() -> MutexGuard<'static, ()> {
     WALK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Frees the encoded 7z pages kept for quick page turns, e.g. once the viewer has left the
-/// archive. Reading an entry again just decompresses it again.
+/// Frees the encoded 7z pages kept for quick page turns, the parsed headers and the sequential
+/// read-ahead state, e.g. once the viewer has left the archive. Reading an entry again just
+/// decompresses it again.
 pub fn release_cache() {
     *seven_z_cache() = SevenZCache::default();
+    seven_z_index_cache().clear();
+    seven_z_blocks().clear();
 }
 
 /// Largest 7z header (the file list), in KiB, read and decompressed. The header is the archive's
@@ -247,10 +264,215 @@ fn cached_7z(id: &ArchiveId, entry: &str) -> Option<Arc<[u8]>> {
     cache.get(entry)
 }
 
+/// Parsed archive header and the clean-name lookup derived from it.
+struct SevenZIndex {
+    archive: sevenz_rust2::Archive,
+    /// Clean entry name → index in `archive.files`. The first entry with a name wins, as the
+    /// linear lookup in `seven_z_read` did.
+    by_name: HashMap<String, usize>,
+    /// Rough memory footprint of the parsed index, for the cache's byte budget.
+    bytes: usize,
+}
+
+impl SevenZIndex {
+    fn new(archive: sevenz_rust2::Archive) -> Self {
+        let mut by_name = HashMap::new();
+        let mut bytes = std::mem::size_of::<sevenz_rust2::Archive>();
+        for (i, f) in archive.files.iter().enumerate() {
+            bytes = bytes.saturating_add(std::mem::size_of::<sevenz_rust2::ArchiveEntry>());
+            bytes = bytes.saturating_add(f.name.len());
+            if f.has_stream
+                && !f.is_directory()
+                && let Some(name) = clean_name(f.name())
+            {
+                by_name.entry(name).or_insert(i);
+            }
+        }
+        Self { archive, by_name, bytes }
+    }
+}
+
+/// Parsed 7z headers kept for quick reopening. Holds only the parsed index, never a file
+/// handle: the archive file can be moved, deleted or replaced at any time.
+#[derive(Default)]
+struct SevenZIndexCache {
+    entries: Vec<SevenZIndexEntry>,
+    bytes: usize,
+    tick: u64,
+}
+
+struct SevenZIndexEntry {
+    id: ArchiveId,
+    index: Arc<SevenZIndex>,
+    bytes: usize,
+    tick: u64,
+}
+
+/// Most archives whose parsed headers are kept.
+const SEVEN_Z_INDEX_CACHE_MAX: usize = 8;
+/// Upper bound for all parsed headers kept, so a few hostile headers cannot hold gigabytes of
+/// index memory in the cache.
+const SEVEN_Z_INDEX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+impl SevenZIndexCache {
+    fn get(&mut self, id: &ArchiveId) -> Option<Arc<SevenZIndex>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.iter_mut().find(|e| &e.id == id)?;
+        entry.tick = tick;
+        Some(entry.index.clone())
+    }
+
+    fn insert(&mut self, id: ArchiveId, index: Arc<SevenZIndex>) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let bytes = index.bytes;
+        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
+            let old = self.entries.remove(pos);
+            self.bytes -= old.bytes;
+        }
+        if bytes > SEVEN_Z_INDEX_CACHE_BYTES {
+            return;
+        }
+        while self.entries.len() >= SEVEN_Z_INDEX_CACHE_MAX || self.bytes + bytes > SEVEN_Z_INDEX_CACHE_BYTES {
+            let Some(pos) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.tick).map(|(i, _)| i) else {
+                break;
+            };
+            let old = self.entries.remove(pos);
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        self.entries.push(SevenZIndexEntry { id, index, bytes, tick });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+fn seven_z_index_cache() -> MutexGuard<'static, SevenZIndexCache> {
+    static CACHE: OnceLock<Mutex<SevenZIndexCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cached_7z_index(id: &ArchiveId) -> Option<Arc<SevenZIndex>> {
+    seven_z_index_cache().get(id)
+}
+
+fn seven_z_load_index<R: Read + Seek>(
+    id: &ArchiveId,
+    file: &mut R,
+) -> std::result::Result<Arc<SevenZIndex>, sevenz_rust2::Error> {
+    let index = Arc::new(SevenZIndex::new(seven_z_index(file)?));
+    seven_z_index_cache().insert(id.clone(), index.clone());
+    Ok(index)
+}
+
+/// Recent read-ahead state for one solid block of one archive. A forward miss just past where
+/// the last pass stopped means sequential browsing, so the window widens; a random jump keeps
+/// the small first-pass window.
+#[derive(Default)]
+struct BlockReadState {
+    last_ordinal: Option<usize>,
+    reach_ordinal: usize,
+    sequential_misses: u32,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct SevenZBlockStates {
+    states: HashMap<(ArchiveId, usize), BlockReadState>,
+    tick: u64,
+}
+
+const SEVEN_Z_BLOCK_STATE_MAX: usize = 64;
+
+/// How far past the target one pass reads.
+#[derive(Clone, Copy)]
+struct ReadAheadPlan {
+    /// Image entries after the target to keep; `usize::MAX` means until the byte budget or the
+    /// end of the block.
+    entries: usize,
+    /// Most bytes of images after the target to read into the cache on this pass.
+    bytes: u64,
+}
+
+/// Chooses the read-ahead window. The first pass through a block uses [`SEVEN_Z_READ_AHEAD`]
+/// so opening one random page stays cheap. After a forward miss shows sequential browsing, a
+/// block that fits the cache budget is read to its end in one pass; a larger block widens
+/// geometrically until the byte budget takes over.
+fn plan_read_ahead(sequential_misses: u32, remaining_images: usize, remaining_bytes: u64) -> ReadAheadPlan {
+    let budget = SEVEN_Z_READ_AHEAD_BYTES;
+    let entries = if sequential_misses == 0 {
+        SEVEN_Z_READ_AHEAD
+    } else if remaining_bytes <= budget {
+        usize::MAX
+    } else {
+        match sequential_misses {
+            1 => 16,
+            2 => 64,
+            3 => 256,
+            _ => usize::MAX,
+        }
+    };
+    ReadAheadPlan { entries: entries.min(remaining_images), bytes: budget }
+}
+
+impl SevenZBlockStates {
+    fn begin(
+        &mut self,
+        id: &ArchiveId,
+        block: usize,
+        target_ordinal: usize,
+        remaining_images: usize,
+        remaining_bytes: u64,
+    ) -> ReadAheadPlan {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let state = self.states.entry((id.clone(), block)).or_default();
+        let sequential = state
+            .last_ordinal
+            .is_some_and(|last| target_ordinal > last && target_ordinal <= state.reach_ordinal.saturating_add(1));
+        if sequential {
+            state.sequential_misses = state.sequential_misses.saturating_add(1);
+        } else {
+            state.sequential_misses = 0;
+        }
+        state.last_ordinal = Some(target_ordinal);
+        state.reach_ordinal = target_ordinal;
+        state.tick = tick;
+        let sequential_misses = state.sequential_misses;
+        if self.states.len() > SEVEN_Z_BLOCK_STATE_MAX
+            && let Some(oldest) = self.states.iter().min_by_key(|(_, s)| s.tick).map(|(k, _)| k.clone())
+        {
+            self.states.remove(&oldest);
+        }
+        plan_read_ahead(sequential_misses, remaining_images, remaining_bytes)
+    }
+
+    fn finish(&mut self, id: &ArchiveId, block: usize, target_ordinal: usize, after_target: usize) {
+        if let Some(state) = self.states.get_mut(&(id.clone(), block))
+            && state.last_ordinal == Some(target_ordinal)
+        {
+            state.reach_ordinal = target_ordinal.saturating_add(after_target);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.states.clear();
+    }
+}
+
+fn seven_z_blocks() -> MutexGuard<'static, SevenZBlockStates> {
+    static STATES: OnceLock<Mutex<SevenZBlockStates>> = OnceLock::new();
+    STATES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// One entry of a 7z archive. Only the compression block holding it is decompressed: in a
 /// non-solid archive that is the entry alone; in a solid block, every entry before it (kept,
-/// see [`SevenZCache`]) and up to [`SEVEN_Z_READ_AHEAD`] images after it. Stops early, with
-/// [`Error::Cancelled`], once `cancel` is set.
+/// see [`SevenZCache`]) and the read-ahead window chosen by [`plan_read_ahead`]. Stops early,
+/// with [`Error::Cancelled`], once `cancel` is set.
 fn seven_z_read(archive: &Path, entry: &str, limit: u64, cancel: &CancelToken) -> Result<Arc<[u8]>> {
     let id = ArchiveId::of(archive)?;
     if let Some(hit) = cached_7z(&id, entry) {
@@ -265,27 +487,66 @@ fn seven_z_read(archive: &Path, entry: &str, limit: u64, cancel: &CancelToken) -
     let fail = |e: sevenz_rust2::Error| Error::decode("7z", format!("{entry}: {}", seven_z_error(e)));
     let password = sevenz_rust2::Password::empty();
     let mut file = BufReader::new(File::open(archive)?);
-    let index = seven_z_index(&mut file).map_err(fail)?;
+    let index = match cached_7z_index(&id) {
+        Some(index) => index,
+        None => seven_z_load_index(&id, &mut file).map_err(fail)?,
+    };
     let missing = || Error::decode("7z", format!("{entry}: not in the archive"));
-    let target = index
-        .files
-        .iter()
-        .position(|f| f.has_stream && !f.is_directory() && clean_name(f.name()).as_deref() == Some(entry))
-        .ok_or_else(missing)?;
-    let block = index.stream_map.file_block_index[target].ok_or_else(missing)?;
-    let target = &index.files[target];
+    let target_index = *index.by_name.get(entry).ok_or_else(missing)?;
+    let block = index.archive.stream_map.file_block_index[target_index].ok_or_else(missing)?;
+    let target = &index.archive.files[target_index];
 
-    let mut found = None;
-    let mut after_target = 0;
-    let mut cancelled = false;
     // One thread: the multithreaded LZMA2 reader decompresses each run of chunks between
     // dictionary resets whole into memory, on several threads at once and ahead of what is read,
     // which no entry limit bounds (one run can be the whole block). Read on one thread, memory
     // stays at the dictionary, which is held to SEVEN_Z_DICTIONARY_KIB.
-    sevenz_rust2::BlockDecoder::new_with_memory_limit(1, SEVEN_Z_DICTIONARY_KIB, block, &index, &password, &mut file)
+    let decoder = sevenz_rust2::BlockDecoder::new_with_memory_limit(
+        1,
+        SEVEN_Z_DICTIONARY_KIB,
+        block,
+        &index.archive,
+        &password,
+        &mut file,
+    );
+    // Where the target sits among the block's images, and how much follows it (declared sizes,
+    // used only to choose the read-ahead window).
+    let (target_ordinal, remaining_images, remaining_bytes) = {
+        let entries = decoder.entries();
+        let mut ordinal = 0usize;
+        let mut target_ordinal = None;
+        let mut images_after = 0usize;
+        let mut bytes_after = 0u64;
+        for e in entries {
+            if !e.has_stream || e.is_directory() {
+                continue;
+            }
+            let Some(name) = clean_name(e.name()) else { continue };
+            if !is_image_entry(&name) {
+                continue;
+            }
+            if std::ptr::eq(e, target) {
+                target_ordinal = Some(ordinal);
+            } else if target_ordinal.is_some() {
+                images_after += 1;
+                bytes_after = bytes_after.saturating_add(e.size());
+            }
+            ordinal += 1;
+        }
+        (target_ordinal.ok_or_else(missing)?, images_after, bytes_after)
+    };
+    let plan = seven_z_blocks().begin(&id, block, target_ordinal, remaining_images, remaining_bytes);
+
+    let mut found = None;
+    let mut after_target = 0;
+    let mut bytes_after = 0u64;
+    let mut cancelled = false;
+    let decoded = decoder
         .for_each_entries(&mut |e, data| {
             if cancel.is_cancelled() {
                 cancelled = true;
+                return Ok(false);
+            }
+            if found.is_some() && (after_target >= plan.entries || bytes_after >= plan.bytes) {
                 return Ok(false);
             }
             let is_target = std::ptr::eq(e, target);
@@ -295,6 +556,10 @@ fn seven_z_read(archive: &Path, entry: &str, limit: u64, cancel: &CancelToken) -
             }
             // pages kept from an earlier pass are not copied again (the decoder skips their data)
             let kept = if is_target { None } else { cached_7z(&id, &name) };
+            let newly_read = kept.is_none() && !is_target;
+            if !is_target && found.is_some() {
+                after_target += 1;
+            }
             let bytes = match kept {
                 Some(bytes) => bytes,
                 None => {
@@ -313,14 +578,16 @@ fn seven_z_read(archive: &Path, entry: &str, limit: u64, cancel: &CancelToken) -
             };
             if is_target {
                 found = Some(bytes);
-            } else if found.is_some() {
-                after_target += 1;
+            } else if newly_read && found.is_some() {
+                bytes_after = bytes_after.saturating_add(bytes.len() as u64);
             }
-            // go a little past the target (the next pages are about to be asked for), then stop:
-            // the rest of the block is not decompressed
-            Ok(found.is_none() || after_target < SEVEN_Z_READ_AHEAD)
+            // stop when the read-ahead window or its byte budget is reached; if the target was
+            // found it is returned even when a cancel stopped the walk early
+            Ok(!(found.is_some() && (after_target >= plan.entries || bytes_after >= plan.bytes)))
         })
-        .map_err(fail)?;
+        .map_err(fail);
+    seven_z_blocks().finish(&id, block, target_ordinal, after_target);
+    decoded?;
     match found {
         Some(bytes) => Ok(bytes),
         None if cancelled => Err(Error::Cancelled),
@@ -330,9 +597,21 @@ fn seven_z_read(archive: &Path, entry: &str, limit: u64, cancel: &CancelToken) -
 
 /// Entry names of a 7z archive with `/` separators, unsafe names left out. Directories skipped.
 fn seven_z_names(archive: &Path) -> Result<Vec<String>> {
-    let index =
-        seven_z_index(&mut BufReader::new(File::open(archive)?)).map_err(|e| Error::decode("7z", seven_z_error(e)))?;
-    Ok(index.files.iter().filter(|f| !f.is_directory() && f.has_stream).filter_map(|f| clean_name(f.name())).collect())
+    let id = ArchiveId::of(archive)?;
+    let index = match cached_7z_index(&id) {
+        Some(index) => index,
+        None => {
+            let mut file = BufReader::new(File::open(archive)?);
+            seven_z_load_index(&id, &mut file).map_err(|e| Error::decode("7z", seven_z_error(e)))?
+        }
+    };
+    Ok(index
+        .archive
+        .files
+        .iter()
+        .filter(|f| f.has_stream && !f.is_directory())
+        .filter_map(|f| clean_name(f.name()))
+        .collect())
 }
 
 /// One entry of a ZIP archive by its cleaned name (see [`clean_name`]).
@@ -651,6 +930,11 @@ mod seven_z_tests {
         let mut names: Vec<String> = cache.entries.keys().cloned().collect();
         names.sort();
         assert_eq!(cache.bytes, cache.entries.values().map(|(b, _)| b.len()).sum::<usize>(), "byte count");
+        assert!(cache.bytes <= SEVEN_Z_CACHE_BYTES, "cache stays within its byte budget");
+        assert_eq!(cache.order.len(), cache.entries.len(), "one order entry per cached page");
+        for (tick, name) in &cache.order {
+            assert_eq!(cache.entries.get(name).map(|(_, used)| *used), Some(*tick), "order tick for {name}");
+        }
         names
     }
 
@@ -781,6 +1065,255 @@ mod seven_z_tests {
         assert_eq!(names, ["a", "c", "d"]);
         cache.insert("d".into(), big(10));
         assert_eq!(cache.bytes, 2 * third + 10, "a replaced entry is not counted twice");
+        assert_eq!(cache.order.len(), cache.entries.len(), "replacing does not duplicate an order entry");
+        // many entries of equal size: eviction keeps the most recent ones and the budget holds
+        let mut many = SevenZCache::default();
+        let each = SEVEN_Z_CACHE_BYTES / 5;
+        for i in 0..8 {
+            many.insert(format!("p{i}"), big(each));
+            assert!(many.bytes <= SEVEN_Z_CACHE_BYTES);
+            assert_eq!(many.order.len(), many.entries.len());
+        }
+        let kept: Vec<String> = many.entries.keys().cloned().collect();
+        assert_eq!(kept.len(), 5, "only as many entries as fit remain");
+        assert!(kept.iter().any(|n| n == "p7") && !kept.iter().any(|n| n == "p0"), "oldest entries were evicted");
+        many.insert("too-big".into(), big(SEVEN_Z_CACHE_BYTES + 1));
+        assert!(!many.entries.contains_key("too-big"), "an entry larger than the budget is refused");
+        assert_eq!(many.order.len(), many.entries.len());
+    }
+
+    #[test]
+    fn the_header_cache_is_bounded_by_count_and_bytes() {
+        let mut cache = SevenZIndexCache::default();
+        let id = |n: usize| ArchiveId { path: PathBuf::from(format!("a{n}.cb7")), len: n as u64, modified: None };
+        let index = |bytes: usize| {
+            Arc::new(SevenZIndex { archive: sevenz_rust2::Archive::default(), by_name: HashMap::new(), bytes })
+        };
+        for i in 0..SEVEN_Z_INDEX_CACHE_MAX + 2 {
+            cache.insert(id(i), index(10));
+        }
+        assert_eq!(cache.entries.len(), SEVEN_Z_INDEX_CACHE_MAX);
+        assert!(cache.bytes <= SEVEN_Z_INDEX_CACHE_BYTES);
+        assert!(cache.get(&id(0)).is_none(), "the oldest header was evicted");
+        assert!(cache.get(&id(SEVEN_Z_INDEX_CACHE_MAX + 1)).is_some(), "the newest header is kept");
+        cache.insert(id(99), index(SEVEN_Z_INDEX_CACHE_BYTES + 1));
+        assert!(cache.get(&id(99)).is_none(), "a header over the byte budget is not kept");
+        cache.insert(id(20), index(SEVEN_Z_INDEX_CACHE_BYTES - 1));
+        cache.insert(id(21), index(SEVEN_Z_INDEX_CACHE_BYTES - 1));
+        assert_eq!(cache.entries.len(), 1, "only one of two headers that cannot both fit remains");
+        assert!(cache.get(&id(21)).is_some());
+        assert!(cache.bytes <= SEVEN_Z_INDEX_CACHE_BYTES);
+        cache.clear();
+        assert!(cache.entries.is_empty() && cache.bytes == 0);
+    }
+
+    #[test]
+    fn read_ahead_plans_scale_with_sequential_misses_and_cap_at_the_budget() {
+        let over = SEVEN_Z_READ_AHEAD_BYTES + 1;
+        let first = plan_read_ahead(0, 1000, over);
+        assert_eq!(first.entries, SEVEN_Z_READ_AHEAD, "a cold single-page open keeps the small window");
+        assert_eq!(first.bytes, SEVEN_Z_READ_AHEAD_BYTES);
+        assert!(first.bytes <= SEVEN_Z_CACHE_BYTES as u64);
+        assert_eq!(plan_read_ahead(0, 3, 10).entries, 3, "never more entries than the block has");
+
+        // a block that fits the budget is read to its end on the second forward miss
+        assert_eq!(plan_read_ahead(1, 500, SEVEN_Z_READ_AHEAD_BYTES).entries, 500);
+        // a larger block widens geometrically, then the byte budget takes over
+        assert_eq!(plan_read_ahead(1, 5000, over).entries, 16);
+        assert_eq!(plan_read_ahead(2, 5000, over).entries, 64);
+        assert_eq!(plan_read_ahead(3, 5000, over).entries, 256);
+        assert_eq!(plan_read_ahead(4, 5000, over).entries, 5000);
+        assert_eq!(plan_read_ahead(5, 5000, over).entries, 5000);
+    }
+
+    #[test]
+    fn block_read_state_detects_forward_walks_and_bounds_itself() {
+        let mut states = SevenZBlockStates::default();
+        let id = ArchiveId { path: PathBuf::from("a.cb7"), len: 1, modified: None };
+        let over = SEVEN_Z_READ_AHEAD_BYTES + 1;
+        let first = states.begin(&id, 0, 10, 100, over);
+        assert_eq!(first.entries, SEVEN_Z_READ_AHEAD);
+        states.finish(&id, 0, 10, 6);
+        // a miss just past what the pass read ahead means the user is walking forward
+        let second = states.begin(&id, 0, 17, 90, over);
+        assert_eq!(second.entries, 16);
+        states.finish(&id, 0, 17, 16);
+        // a far jump resets to the small first-pass window
+        let jump = states.begin(&id, 0, 80, 10, 100);
+        assert_eq!(jump.entries, SEVEN_Z_READ_AHEAD);
+        // a block that fits the budget is read to the end on a forward miss
+        assert_eq!(states.begin(&id, 1, 0, 20, 100).entries, SEVEN_Z_READ_AHEAD);
+        states.finish(&id, 1, 0, 6);
+        assert_eq!(states.begin(&id, 1, 7, 13, 100).entries, 13);
+        for block in 0..SEVEN_Z_BLOCK_STATE_MAX + 5 {
+            states.begin(&id, 1000 + block, 0, 1, 1);
+        }
+        assert!(states.states.len() <= SEVEN_Z_BLOCK_STATE_MAX, "the block state map stays bounded");
+        states.clear();
+        assert!(states.states.is_empty());
+    }
+
+    #[test]
+    fn list_images_and_reads_keep_a_bounded_header_cache() {
+        let _turn = exclusive();
+        let dir = tempfile::tempdir().unwrap();
+        let source = fixture("book.cb7");
+        let mut last = None;
+        for i in 0..SEVEN_Z_INDEX_CACHE_MAX + 2 {
+            let copy = dir.path().join(format!("book{i}.cb7"));
+            std::fs::copy(&source, &copy).unwrap();
+            assert_eq!(page_names(&copy), ["p2.png", "p10.png"]);
+            last = Some(copy);
+        }
+        let last = last.unwrap();
+        let id = ArchiveId::of(&last).unwrap();
+        assert!(cached_7z_index(&id).is_some(), "listing populated the header cache");
+        {
+            let cache = seven_z_index_cache();
+            assert_eq!(cache.entries.len(), SEVEN_Z_INDEX_CACHE_MAX, "header cache is bounded");
+            assert!(cache.bytes <= SEVEN_Z_INDEX_CACHE_BYTES);
+            assert_eq!(cache.bytes, cache.entries.iter().map(|e| e.bytes).sum::<usize>());
+        }
+        assert_eq!(&*source_for(&last.join("p10.png")).unwrap().read_all().unwrap(), b"ten");
+        release_cache();
+        assert!(cached_7z_index(&id).is_none(), "release_cache clears the header cache");
+        assert!(cached_names().is_empty());
+    }
+
+    #[test]
+    fn a_replaced_archive_invalidates_its_cached_header_and_pages() {
+        let _turn = exclusive();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.cb7");
+        std::fs::copy(fixture("solid.cb7"), &path).unwrap();
+        assert_eq!(&*source_for(&page(&path, 10)).unwrap().read_all().unwrap(), b"page 10");
+        assert!(cached_7z_index(&ArchiveId::of(&path).unwrap()).is_some());
+
+        // replace the file at the same path with a different archive
+        std::fs::copy(fixture("book.cb7"), &path).unwrap();
+        assert_eq!(page_names(&path), ["p2.png", "p10.png"]);
+        assert_eq!(&*source_for(&path.join("p10.png")).unwrap().read_all().unwrap(), b"ten");
+        assert_eq!(&*source_for(&path.join("p2.png")).unwrap().read_all().unwrap(), b"two");
+        assert!(page_names(&path).contains(&"p10.png".to_string()));
+    }
+
+    #[test]
+    fn archive_files_can_be_deleted_renamed_and_replaced_right_after_reading() {
+        let _turn = exclusive();
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["cb7", "7z"] {
+            let a = dir.path().join(format!("a.{ext}"));
+            let b = dir.path().join(format!("b.{ext}"));
+            std::fs::copy(fixture("solid.cb7"), &a).unwrap();
+            assert_eq!(page_names(&a).len(), 10);
+            assert_eq!(&*source_for(&page(&a, 2)).unwrap().read_all().unwrap(), b"page 02");
+            // no cached file handle: rename and delete succeed immediately on Windows too
+            std::fs::rename(&a, &b).unwrap();
+            assert_eq!(&*source_for(&page(&b, 3)).unwrap().read_all().unwrap(), b"page 03");
+            std::fs::remove_file(&b).unwrap();
+            assert!(!b.exists());
+            // a new archive at the old path is read afresh
+            std::fs::copy(fixture("book.cb7"), &a).unwrap();
+            assert_eq!(&*source_for(&a.join("p10.png")).unwrap().read_all().unwrap(), b"ten");
+        }
+    }
+
+    #[test]
+    fn corrupt_truncated_and_missing_entries_are_reported() {
+        let _turn = exclusive();
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.cb7");
+        std::fs::write(&bad, b"7z\xbc\xaf\x27\x1cgarbage").unwrap();
+        assert!(list_images(&bad).is_err());
+        assert!(source_for(&bad.join("p1.png")).is_err());
+        let bytes = std::fs::read(fixture("solid.cb7")).unwrap();
+        let truncated = dir.path().join("truncated.cb7");
+        std::fs::write(&truncated, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(list_images(&truncated).is_err());
+        assert!(source_for(&truncated.join("p1.png")).is_err());
+        assert!(source_for(&fixture("solid.cb7").join("missing.png")).is_err());
+        assert!(cached_names().is_empty(), "a missing entry is found before anything is decompressed");
+    }
+
+    #[test]
+    fn cancelling_stops_without_extra_read_ahead_and_keeps_cached_hits() {
+        let _turn = exclusive();
+        let cb7 = fixture("solid.cb7");
+        assert_eq!(&*source_for(&page(&cb7, 2)).unwrap().read_all().unwrap(), b"page 02");
+        let cached = cached_names();
+        assert_eq!(cached.len(), 2 + SEVEN_Z_READ_AHEAD);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        // a cached page is returned even with a cancelled token
+        assert_eq!(&*source_for_cancellable(&page(&cb7, 5), &cancel).unwrap().read_all().unwrap(), b"page 05");
+        // an uncached page stops before decompressing (no extra pages kept)
+        let err = source_for_cancellable(&page(&cb7, 10), &cancel).expect_err("cancelled");
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert_eq!(cached_names(), cached, "no extra pages were read ahead");
+    }
+
+    #[test]
+    fn a_sequential_walk_widens_the_read_ahead_window() {
+        let _turn = exclusive();
+        let cb7 = fixture("solid.cb7");
+        assert_eq!(&*source_for(&page(&cb7, 1)).unwrap().read_all().unwrap(), b"page 01");
+        let want: Vec<String> = (1..=1 + SEVEN_Z_READ_AHEAD as u32).map(|n| format!("p{n:02}.png")).collect();
+        assert_eq!(cached_names(), want);
+        {
+            let states = seven_z_blocks();
+            let state = states.states.values().next().unwrap();
+            assert_eq!(state.last_ordinal, Some(0));
+            assert_eq!(state.reach_ordinal, SEVEN_Z_READ_AHEAD);
+            assert_eq!(state.sequential_misses, 0);
+        }
+        // p08 is the next page past the first pass: sequential, widens to the block's end
+        assert_eq!(&*source_for(&page(&cb7, 8)).unwrap().read_all().unwrap(), b"page 08");
+        assert_eq!(cached_names().len(), 10, "the rest of the block was read in this pass");
+        {
+            let states = seven_z_blocks();
+            let state = states.states.values().next().unwrap();
+            assert_eq!(state.sequential_misses, 1);
+            assert_eq!(state.reach_ordinal, 9);
+        }
+        // a far jump after a fresh cache is not mistaken for sequential browsing
+        release_cache();
+        assert_eq!(&*source_for(&page(&cb7, 2)).unwrap().read_all().unwrap(), b"page 02");
+        assert_eq!(&*source_for(&page(&cb7, 10)).unwrap().read_all().unwrap(), b"page 10");
+        let states = seven_z_blocks();
+        let state = states.states.values().next().unwrap();
+        assert_eq!(state.sequential_misses, 0, "a jump keeps the first-pass read-ahead");
+        assert_eq!(state.last_ordinal, Some(9));
+    }
+
+    #[test]
+    fn concurrent_reads_on_same_and_different_archives_are_consistent() {
+        let _turn = exclusive();
+        let solid = fixture("solid.cb7");
+        let nonsolid = fixture("pages.cb7");
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for t in 0..3 {
+                let solid = solid.clone();
+                handles.push(scope.spawn(move || {
+                    for n in 1..=10 {
+                        let p = page(&solid, (n + t) % 10 + 1);
+                        let expected = format!("page {:02}", (n + t) % 10 + 1);
+                        assert_eq!(&*source_for(&p).unwrap().read_all().unwrap(), expected.as_bytes());
+                    }
+                }));
+                let nonsolid = nonsolid.clone();
+                handles.push(scope.spawn(move || {
+                    for n in 1..=10 {
+                        let p = page(&nonsolid, (n + t) % 10 + 1);
+                        let expected = format!("page {:02}", (n + t) % 10 + 1);
+                        assert_eq!(&*source_for(&p).unwrap().read_all().unwrap(), expected.as_bytes());
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 
     #[test]
