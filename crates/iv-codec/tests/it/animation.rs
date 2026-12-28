@@ -134,3 +134,114 @@ fn single_frame_gif_is_a_still_image() {
     assert!(d.animation.is_none());
     assert_eq!(d.info.frame_count, Some(1));
 }
+
+/// One-frame APNG (an `acTL` with `num_frames = 1`).
+fn apng_single() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, W, H);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_animated(1, 0).unwrap();
+        let mut writer = enc.write_header().unwrap();
+        writer.set_frame_delay(100, 1000).unwrap();
+        writer.write_image_data(solid(colours()[0]).as_raw()).unwrap();
+        writer.finish().unwrap();
+    }
+    out
+}
+
+fn still_webp() -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(solid(colours()[0])).write_to(&mut out, image::ImageFormat::WebP).unwrap();
+    out.into_inner()
+}
+
+fn still_png() -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(solid(colours()[0])).write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// Sets the `num_frames` field of the first `acTL` chunk in `png`.
+fn with_actl_frames(mut png: Vec<u8>, frames: u32) -> Vec<u8> {
+    let at = png.windows(4).position(|w| w == b"acTL").expect("acTL chunk");
+    png[at + 4..at + 8].copy_from_slice(&frames.to_be_bytes());
+    png
+}
+
+#[test]
+fn probe_counts_animation_frames_without_decoding() {
+    let reg = default_registry();
+    let cases: [(&str, Vec<u8>); 3] =
+        [("a.gif", gif([50, 60, 70])), ("a.png", apng([40, 80, 120])), ("a.webp", webp_animation([30, 60, 90]))];
+    for (name, bytes) in cases {
+        let src = Source::from_bytes(name, bytes);
+        let probed = reg.probe(&src).unwrap();
+        assert_eq!(probed.frame_count, Some(3), "{name}: header count");
+        let preview = reg.preview(&src, 1920, &CancelToken::never()).unwrap().expect("first frame preview");
+        assert_eq!((preview.width(), preview.height()), (W, H), "{name}");
+        let d = reg.decode_unmanaged(&src, &CancelToken::never()).unwrap();
+        let first = &d.animation.as_ref().unwrap().frames[0].image;
+        assert_eq!(preview.data(), first.data(), "{name}: preview is frame 0 bit for bit");
+        assert_eq!(d.info.frame_count, Some(3), "{name}");
+    }
+}
+
+#[test]
+fn still_images_have_no_animation_preview() {
+    let reg = default_registry();
+    let mut one_gif = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut one_gif);
+        enc.encode_frame(Frame::new(solid([1, 2, 3, 255]))).unwrap();
+    }
+    let cases: [(&str, Vec<u8>); 4] =
+        [("one.gif", one_gif), ("one.png", apng_single()), ("one.webp", still_webp()), ("a.png", still_png())];
+    for (name, bytes) in cases {
+        let src = Source::from_bytes(name, bytes);
+        let probed = reg.probe(&src).unwrap();
+        assert_eq!(probed.frame_count, Some(1), "{name}");
+        assert!(reg.preview(&src, 1920, &CancelToken::never()).unwrap().is_none(), "{name}: no preview");
+    }
+}
+
+#[test]
+fn an_animation_over_the_cap_has_no_count_or_preview() {
+    let reg = default_registry();
+    let huge = with_actl_frames(apng([40, 80, 120]), u32::MAX);
+    let src = Source::from_bytes("huge.png", huge);
+    assert_eq!(reg.probe(&src).unwrap().frame_count, None, "over MAX_ANIMATION_BYTES");
+    assert!(reg.preview(&src, 1920, &CancelToken::never()).unwrap().is_none());
+    // decode still terminates (and does not panic) on the absurd header
+    let _ = reg.decode(&src, &CancelToken::never());
+}
+
+#[test]
+fn truncated_and_corrupt_animations_are_safe() {
+    let reg = default_registry();
+    let files = [gif([50, 60, 70]), apng([40, 80, 120]), webp_animation([30, 60, 90])];
+    for full in files {
+        for len in 0..=full.len() {
+            let src = Source::from_bytes("cut", full[..len].to_vec());
+            let _ = reg.probe(&src);
+            let _ = reg.preview(&src, 1920, &CancelToken::never());
+            let _ = reg.decode(&src, &CancelToken::never());
+        }
+    }
+    // hostile chunk / block lengths must not loop or panic either
+    let mut bad_gif = gif([50, 60, 70]);
+    let last = bad_gif.len() - 2;
+    bad_gif[last] = 0xff;
+    let mut bad_webp = webp_animation([30, 60, 90]);
+    let anmf = bad_webp.windows(4).position(|w| w == b"ANMF").unwrap();
+    bad_webp[anmf + 4..anmf + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut bad_png = apng([40, 80, 120]);
+    bad_png[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+    for bytes in [bad_gif, bad_webp, bad_png] {
+        let src = Source::from_bytes("bad", bytes);
+        let _ = reg.probe(&src);
+        let _ = reg.preview(&src, 1920, &CancelToken::never());
+        let _ = reg.decode(&src, &CancelToken::never());
+    }
+}

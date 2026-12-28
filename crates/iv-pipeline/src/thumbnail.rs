@@ -5,7 +5,8 @@
 use std::io::{Read, Seek};
 
 use iv_codec::Registry;
-use iv_core::{CancelToken, Error, ImageBuf, ImageInfo, PixelFormat, Result, Source};
+use iv_codec::color::image_to_srgb;
+use iv_core::{CancelToken, Error, FormatId, ImageBuf, ImageInfo, PixelFormat, Result, Source};
 
 /// The class id of the viewer's thumbnail provider (`crates/iv-thumb`), which registering in
 /// the settings window writes: `{d8db828f-95c2-42e9-aeb2-8024b33517f1}`.
@@ -61,6 +62,10 @@ pub fn thumbnail(registry: &Registry, src: &Source, side: u32, cancel: &CancelTo
         _ => None,
     };
     let stored = match preview {
+        // An animation's preview is its first frame in the file's own profile space.
+        Some(p) if matches!(info.format, FormatId::Gif | FormatId::Webp | FormatId::Png) => {
+            info.icc_profile.as_deref().and_then(|icc| image_to_srgb(&p, icc).ok().flatten()).unwrap_or(p)
+        }
         Some(p) => p,
         None => registry.decode(src, cancel)?.image,
     };
