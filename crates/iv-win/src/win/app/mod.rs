@@ -401,8 +401,8 @@ pub struct App {
     crop_drag: Option<(CropHandle, Rect, (f64, f64))>,
     /// Hovered crop handle (for dynamic resize cursors in `WM_SETCURSOR`).
     crop_hover: Option<CropHandle>,
-    /// Cached smooth pixel-dimension badge drawn beside the crop box.
-    crop_label: Option<(String, u32, raster::Label)>,
+    /// Cached smooth pixel-dimension badges drawn beside the crop box (bounded LRU).
+    crop_label: super::label::LabelLruCache,
     /// Materialized preview pixels when the edit stack contains pixel ops.
     edited_cache: Option<EditedCache>,
     /// Active freehand brush drag painted incrementally onto a working copy.
@@ -470,8 +470,9 @@ pub struct App {
     hud_hover: Option<HudAction>,
     hud_pressed: Option<HudAction>,
     hud_layout: HudLayout,
-    /// The HUD's status text as last rasterised (whole, supersampled), its DPI, and the result.
-    hud_label: Option<(String, u32, raster::Label)>,
+    /// The HUD's status text as last rasterised (whole, supersampled), keyed by text and DPI in
+    /// a bounded LRU cache.
+    hud_label: super::label::LabelLruCache,
     mouse_tracked: bool,
     /// The monitor the window is on and its colour profile.
     monitor_colour: super::monitor_icc::Tracker,
@@ -551,7 +552,7 @@ impl App {
             selection: None,
             crop_drag: None,
             crop_hover: None,
-            crop_label: None,
+            crop_label: Default::default(),
             edited_cache: None,
             brush_live: None,
             edit_job: None,
@@ -593,7 +594,7 @@ impl App {
             hud_hover: None,
             hud_pressed: None,
             hud_layout: HudLayout::default(),
-            hud_label: None,
+            hud_label: Default::default(),
             mouse_tracked: false,
             monitor_colour: Default::default(),
         }
