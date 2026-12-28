@@ -57,6 +57,108 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// A precomputed byte key whose lexicographic order is exactly [`natural_cmp`]'s order.
+///
+/// Sorting names with `sort_by_cached_key(|s| NaturalKey::new(s))` walks and lowercases each
+/// name once instead of on every comparison, so the sort does `O(n log n)` byte comparisons of
+/// pre-encoded keys rather than `O(n log n)` chunk walks and case folds.
+///
+/// Encoding (byte lexicographic order matches the chunk comparison):
+/// - a number chunk is `TAG_NUMBER`, its trimmed length as big-endian `u64`, the trimmed ASCII
+///   digits, then the original length as big-endian `u64` (arbitrary lengths, no overflow);
+/// - a text chunk is `TAG_TEXT`, its lowercased UTF-8 bytes order-preservingly escaped (`0x00` →
+///   `0x01 0x01`, `0x01` → `0x01 0x02`), then `0x00` (`0x00` is below every content byte);
+/// - the sequence ends with `0x00` (below both token tags), followed by the raw string bytes as
+///   the final case-sensitive tie-breaker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NaturalKey(Vec<u8>);
+
+const TAG_NUMBER: u8 = 0x01;
+const TAG_TEXT: u8 = 0x02;
+const END: u8 = 0x00;
+
+fn push_text_byte(out: &mut Vec<u8>, b: u8) {
+    match b {
+        0x00 => out.extend_from_slice(&[0x01, 0x01]),
+        0x01 => out.extend_from_slice(&[0x01, 0x02]),
+        _ => out.push(b),
+    }
+}
+
+fn encode_number(digits: &str, out: &mut Vec<u8>) {
+    let trimmed = digits.trim_start_matches('0');
+    out.extend_from_slice(&(trimmed.len() as u64).to_be_bytes());
+    out.extend_from_slice(trimmed.as_bytes());
+    out.extend_from_slice(&(digits.len() as u64).to_be_bytes());
+}
+
+impl NaturalKey {
+    /// The sort key of `s`. Its byte order is [`natural_cmp`]'s order for all strings.
+    pub fn new(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        // tags, terminators and the raw tie-breaker are a few extra bytes per chunk; names have
+        // only a handful of chunks, so this avoids almost every reallocation.
+        let mut out = Vec::with_capacity(bytes.len() + 16);
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                out.push(TAG_NUMBER);
+                encode_number(&s[start..i], &mut out);
+            } else {
+                let start = i;
+                // ASCII digit bytes never occur inside a multi-byte UTF-8 sequence, so scanning
+                // bytes finds the chunk boundary at a valid char boundary.
+                while i < bytes.len() && !bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                out.push(TAG_TEXT);
+                for ch in s[start..i].chars() {
+                    if ch.is_ascii() {
+                        push_text_byte(&mut out, (ch as u8).to_ascii_lowercase());
+                    } else {
+                        for lower in ch.to_lowercase() {
+                            let mut buf = [0u8; 4];
+                            for &b in lower.encode_utf8(&mut buf).as_bytes() {
+                                push_text_byte(&mut out, b);
+                            }
+                        }
+                    }
+                }
+                out.push(END);
+            }
+        }
+        out.push(END);
+        out.extend_from_slice(bytes);
+        Self(out)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Ord for NaturalKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl PartialOrd for NaturalKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl From<&str> for NaturalKey {
+    fn from(s: &str) -> Self {
+        Self::new(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +200,190 @@ mod tests {
     fn non_ascii_text_is_compared_case_insensitively() {
         assert_eq!(natural_cmp("Ärger", "ärger2"), Ordering::Less);
         assert_eq!(sorted(vec!["사진10", "사진2"]), vec!["사진2", "사진10"]);
+    }
+
+    fn assert_same_order(a: &str, b: &str) {
+        assert_eq!(
+            NaturalKey::new(a).cmp(&NaturalKey::new(b)),
+            natural_cmp(a, b),
+            "NaturalKey and natural_cmp disagree for {a:?} vs {b:?}"
+        );
+    }
+
+    #[test]
+    fn natural_key_matches_natural_cmp_on_adversarial_strings() {
+        let long_a = format!("x{}", "1".repeat(200));
+        let long_b = format!("x{}", "1".repeat(199) + "2");
+        let long_c = format!("x{}", "1".repeat(201));
+        let zeroed = format!("x{}", "0".repeat(180) + "1");
+        let zeroed2 = format!("x{}", "0".repeat(181) + "1");
+        let huge_a = format!("x{}", "9".repeat(70_000));
+        let huge_b = format!("x{}1", "9".repeat(69_999));
+        let huge_c = format!("x{}", "9".repeat(70_001));
+        let control = "\0\x01\x02\x7f\0\x01";
+        let cases: Vec<&str> = vec![
+            "",
+            "0",
+            "00",
+            "000",
+            "1",
+            "01",
+            "001",
+            "0001",
+            "9",
+            "10",
+            "09",
+            "010",
+            "99",
+            "100",
+            "123456789012345678901234567890",
+            "123456789012345678901234567891",
+            &long_a,
+            &long_b,
+            &long_c,
+            &zeroed,
+            &zeroed2,
+            &huge_a,
+            &huge_b,
+            &huge_c,
+            "a",
+            "A",
+            "a1",
+            "A1",
+            "a01",
+            "a001",
+            "ab",
+            "a b",
+            "a/b",
+            "a\\b",
+            "/",
+            "\0",
+            "\0a",
+            "a\0",
+            "a\0b",
+            "\x01",
+            "\x02",
+            "\x00\x01\x00",
+            control,
+            "a\x001",
+            "a1\0",
+            "p\x012",
+            "p\x0120",
+            "p\x022",
+            "p\x0202",
+            "Ärger",
+            "ärger",
+            "ärger2",
+            "ÄRGER",
+            "straße",
+            "STRASSE",
+            "İstanbul",
+            "i\u{307}stanbul",
+            "Istanbul",
+            "ı",
+            "사진10",
+            "사진2",
+            "日本語",
+            "日本",
+            "語",
+            "😀",
+            "😁",
+            "ﬀ",
+            "ff",
+            "FF",
+            "Ωmega",
+            "ωmega",
+            "Σ",
+            "σ",
+            "ς",
+            "ch2/01.jpg",
+            "ch10/01.jpg",
+            "x\u{0}1",
+            "x\u{0}01",
+            "x1\u{0}",
+            "x1",
+        ];
+        for a in &cases {
+            for b in &cases {
+                assert_same_order(a, b);
+            }
+        }
+        let mut by_natural = cases.clone();
+        by_natural.sort_by(|a, b| natural_cmp(a, b));
+        let mut by_key = cases.clone();
+        by_key.sort_by_cached_key(|s| NaturalKey::new(s));
+        assert_eq!(by_key, by_natural, "sorting with keys must match natural_cmp");
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn random_string(rng: &mut Rng) -> String {
+        const PIECES: &[&str] = &[
+            "a", "A", "z", "Z", "m", "M", "0", "1", "2", "9", "\0", "\x01", "\x02", "\x7f", " ", "-", ".", "/", "\\",
+            "Ä", "ä", "ß", "ẞ", "İ", "ı", "Σ", "σ", "ς", "사", "진", "日", "😀", "𝟘", "e\u{301}", "\u{0301}",
+        ];
+        let mut s = String::new();
+        let tokens = rng.below(7);
+        for _ in 0..tokens {
+            if rng.below(2) == 0 {
+                // a digit run, sometimes with leading zeros and often longer than u64
+                let zeros = rng.below(6);
+                for _ in 0..zeros {
+                    s.push('0');
+                }
+                let len = 1 + rng.below(90);
+                for _ in 0..len {
+                    s.push((b'0' + rng.below(10) as u8) as char);
+                }
+            } else {
+                for _ in 0..(1 + rng.below(5)) {
+                    s.push_str(PIECES[rng.below(PIECES.len())]);
+                }
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn natural_key_matches_natural_cmp_on_random_adversarial_pairs() {
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        for _ in 0..30_000 {
+            let a = random_string(&mut rng);
+            let b = random_string(&mut rng);
+            assert_same_order(&a, &b);
+        }
+        // sorting a larger mixed collection with keys must match the comparator exactly
+        let mut names: Vec<String> = (0..2_000).map(|_| random_string(&mut rng)).collect();
+        for i in 0..50 {
+            names.push(names[i].clone());
+        }
+        let mut by_natural = names.clone();
+        by_natural.sort_by(|a, b| natural_cmp(a, b));
+        let mut by_key = names;
+        by_key.sort_by_cached_key(|s| NaturalKey::new(s));
+        assert_eq!(by_key, by_natural);
+    }
+
+    #[test]
+    fn natural_key_does_not_overflow_on_numbers_longer_than_u16_lengths() {
+        let a = format!("x{}", "1".repeat(70_000));
+        let b = format!("x{}", "1".repeat(69_999) + "2");
+        let c = format!("x{}", "1".repeat(70_001));
+        assert_eq!(NaturalKey::new(&a).cmp(&NaturalKey::new(&b)), Ordering::Less);
+        assert_eq!(NaturalKey::new(&b).cmp(&NaturalKey::new(&c)), Ordering::Less);
+        assert_eq!(NaturalKey::new(&a).cmp(&NaturalKey::new(&c)), Ordering::Less);
     }
 }

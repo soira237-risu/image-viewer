@@ -2,6 +2,7 @@
 //! the entry name, e.g. `C:\comics\vol1.cbz\pages/001.jpg`. Everything keyed by path (cache,
 //! prefetch, navigation, Save As) works on entries unchanged; only reading goes through here.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use iv_core::{CancelToken, Error, FormatId, Result, Source};
 
-use crate::natord::natural_cmp;
+use crate::natord::NaturalKey;
 
 const ZIP: &[&str] = &["zip", "cbz"];
 const SEVEN_Z: &[&str] = &["7z", "cb7"];
@@ -94,8 +95,8 @@ fn read_entry(r: &mut dyn Read, declared: u64, limit: u64) -> std::io::Result<Ve
 /// when the name cannot be a page of the archive's virtual folder: absolute (`/x`, `C:/x`), with
 /// `.`, `..` or empty components, or with a `:` (a drive or an NTFS stream). As virtual paths
 /// such names would point outside the archive or fail to round-trip through [`split`].
-fn clean_name(raw: &str) -> Option<String> {
-    let name = raw.replace('\\', "/");
+fn clean_name(raw: &str) -> Option<Cow<'_, str>> {
+    let name = if raw.as_bytes().contains(&b'\\') { Cow::Owned(raw.replace('\\', "/")) } else { Cow::Borrowed(raw) };
     if name.starts_with('/') || name.contains(':') || name.contains('\0') {
         return None;
     }
@@ -307,7 +308,7 @@ fn seven_z_read(archive: &Path, entry: &str, limit: u64, cancel: &CancelToken) -
                     };
                     let mut cache = seven_z_cache();
                     cache.select(&id);
-                    cache.insert(name, bytes.clone());
+                    cache.insert(name.into_owned(), bytes.clone());
                     bytes
                 }
             };
@@ -332,7 +333,12 @@ fn seven_z_read(archive: &Path, entry: &str, limit: u64, cancel: &CancelToken) -
 fn seven_z_names(archive: &Path) -> Result<Vec<String>> {
     let index =
         seven_z_index(&mut BufReader::new(File::open(archive)?)).map_err(|e| Error::decode("7z", seven_z_error(e)))?;
-    Ok(index.files.iter().filter(|f| !f.is_directory() && f.has_stream).filter_map(|f| clean_name(f.name())).collect())
+    Ok(index
+        .files
+        .iter()
+        .filter(|f| !f.is_directory() && f.has_stream)
+        .filter_map(|f| clean_name(f.name()).map(Cow::into_owned))
+        .collect())
 }
 
 /// One entry of a ZIP archive by its cleaned name (see [`clean_name`]).
@@ -343,7 +349,9 @@ fn zip_read(archive: &Path, entry: &str, limit: u64) -> Result<Vec<u8>> {
     // form (`file_names` lists entries in index order)
     let index = zip
         .index_for_name(entry)
-        .or_else(|| zip.file_names().position(|n| n.ok().and_then(|n| clean_name(&n)).as_deref() == Some(entry)))
+        .or_else(|| {
+            zip.file_names().position(|n| n.ok().is_some_and(|n| clean_name(n.as_ref()).as_deref() == Some(entry)))
+        })
         .ok_or_else(|| Error::decode("zip", format!("{entry}: not in the archive")))?;
     let mut file = zip.by_index(index).map_err(|e| Error::decode("zip", format!("{entry}: {e}")))?;
     if file.compressed_size() > archive_len {
@@ -358,14 +366,15 @@ fn zip_read(archive: &Path, entry: &str, limit: u64) -> Result<Vec<u8>> {
 /// archive are left out.
 pub fn list_images(archive: &Path) -> Result<Vec<PathBuf>> {
     let mut names: Vec<String> = match kind(archive) {
-        Some(Kind::Zip) => {
-            open_zip(archive)?.file_names().filter_map(|n| n.ok().and_then(|n| clean_name(&n))).collect()
-        }
+        Some(Kind::Zip) => open_zip(archive)?
+            .file_names()
+            .filter_map(|n| n.ok().and_then(|n| clean_name(n.as_ref()).map(Cow::into_owned)))
+            .collect(),
         Some(Kind::SevenZ) => seven_z_names(archive)?,
         None => return Err(Error::UnsupportedFormat),
     };
     names.retain(|n| is_image_entry(n));
-    names.sort_by(|a, b| natural_cmp(a, b));
+    names.sort_by_cached_key(|n| NaturalKey::new(n));
     names.dedup();
     Ok(names.iter().map(|n| entry_path(archive, n)).collect())
 }
@@ -406,6 +415,23 @@ pub fn is_archive_content(head: &[u8]) -> bool {
     sniff_kind(head).is_some()
 }
 
+/// The first image entry in natural order, as a single `O(n)` pass without allocating or sorting
+/// every entry name. Equal keys (duplicate names) keep the earlier entry, like a stable sort.
+fn first_image<T: AsRef<str>>(entries: impl Iterator<Item = (usize, T)>) -> Option<(String, usize)> {
+    let mut best: Option<(NaturalKey, String, usize)> = None;
+    for (index, raw) in entries {
+        let Some(name) = clean_name(raw.as_ref()) else { continue };
+        if !is_image_entry(&name) {
+            continue;
+        }
+        let key = NaturalKey::new(&name);
+        if best.as_ref().is_none_or(|(best_key, _, _)| key.cmp(best_key).is_lt()) {
+            best = Some((key, name.into_owned(), index));
+        }
+    }
+    best.map(|(_, name, index)| (name, index))
+}
+
 /// The first page of an archive (ZIP or 7z, told apart by content), read from `reader`: the
 /// image entry that comes first in natural order, as [`list_images`] lists them, held to
 /// [`MAX_ENTRY_BYTES`]. `None` when the archive holds no image. For a file that only gives a
@@ -414,23 +440,14 @@ pub fn cover<R: Read + Seek>(mut reader: R) -> Result<Option<Source>> {
     let mut head = Vec::with_capacity(6);
     (&mut reader).take(6).read_to_end(&mut head)?;
     reader.seek(SeekFrom::Start(0))?;
-    let first = |names: &mut Vec<(String, usize)>| {
-        names.retain(|(n, _)| is_image_entry(n));
-        names.sort_by(|a, b| natural_cmp(&a.0, &b.0));
-        names.first().cloned()
-    };
     let (entry, bytes) = match sniff_kind(&head) {
         Some(Kind::Zip) => {
             let archive_len = reader.seek(SeekFrom::End(0))?;
             reader.seek(SeekFrom::Start(0))?;
             let mut zip = zip::ZipArchive::new(reader).map_err(|e| Error::decode("zip", e))?;
             // `file_names` lists entries in index order
-            let mut names: Vec<(String, usize)> = zip
-                .file_names()
-                .enumerate()
-                .filter_map(|(i, n)| n.ok().and_then(|n| clean_name(&n)).map(|n| (n, i)))
-                .collect();
-            let Some((entry, index)) = first(&mut names) else { return Ok(None) };
+            let names = zip.file_names().enumerate().filter_map(|(i, n)| n.ok().map(|n| (i, n)));
+            let Some((entry, index)) = first_image(names) else { return Ok(None) };
             let mut file = zip.by_index(index).map_err(|e| Error::decode("zip", format!("{entry}: {e}")))?;
             if file.compressed_size() > archive_len {
                 return Err(Error::decode("zip", format!("{entry}: compressed size is larger than the archive")));
@@ -443,14 +460,13 @@ pub fn cover<R: Read + Seek>(mut reader: R) -> Result<Option<Source>> {
         Some(Kind::SevenZ) => {
             let fail = |e: sevenz_rust2::Error| Error::decode("7z", seven_z_error(e));
             let index = seven_z_index(&mut reader).map_err(fail)?;
-            let mut names: Vec<(String, usize)> = index
+            let names = index
                 .files
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| f.has_stream && !f.is_directory())
-                .filter_map(|(i, f)| clean_name(f.name()).map(|n| (n, i)))
-                .collect();
-            let Some((entry, target)) = first(&mut names) else { return Ok(None) };
+                .map(|(i, f)| (i, f.name()));
+            let Some((entry, target)) = first_image(names) else { return Ok(None) };
             let missing = || Error::decode("7z", format!("{entry}: not in the archive"));
             let block = index.stream_map.file_block_index[target].ok_or_else(missing)?;
             let target = &index.files[target];
@@ -576,9 +592,50 @@ mod tests {
     fn clean_names() {
         assert_eq!(clean_name("a\\b\\c.jpg").as_deref(), Some("a/b/c.jpg"));
         assert_eq!(clean_name("dir/").as_deref(), Some("dir/"));
+        assert!(matches!(clean_name("dir/a.jpg"), Some(Cow::Borrowed(_))), "no copy without backslashes");
+        assert!(matches!(clean_name("dir\\a.jpg"), Some(Cow::Owned(_))), "backslashes are normalised");
         for bad in ["..\\x.jpg", "a/../x.jpg", "\\\\host\\share\\x.jpg", "D:x.jpg", ".", "", "a/./b.jpg"] {
             assert_eq!(clean_name(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn cover_and_list_images_pick_the_same_first_page_on_a_shuffled_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("many.cbz");
+        let n = 600usize;
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        // 37 is coprime with 600: every index is visited, in a shuffled order
+        for i in 0..n {
+            let idx = (i * 37) % n;
+            entries.push((format!("ch{:02}/p{:03}.png", idx / 20, idx % 20), format!("payload-{idx}").into_bytes()));
+        }
+        entries.push(("notes.txt".into(), b"no".to_vec()));
+        entries.push(("../evil.png".into(), b"evil".to_vec()));
+        entries.push(("__MACOSX/ch00/._p000.png".into(), b"fork".to_vec()));
+        entries.push(("ch00\\p999.png".into(), b"backslash".to_vec()));
+        let refs: Vec<(&str, &[u8])> = entries.iter().map(|(name, data)| (name.as_str(), data.as_slice())).collect();
+        make_zip(&cbz, &refs);
+
+        let mut expected: Vec<String> = entries
+            .iter()
+            .filter_map(|(name, _)| clean_name(name).map(Cow::into_owned))
+            .filter(|name| is_image_entry(name))
+            .collect();
+        expected.sort_by(|a, b| crate::natord::natural_cmp(a, b));
+        expected.dedup();
+        let listed: Vec<String> = page_names(&cbz);
+        assert_eq!(listed, expected);
+
+        let first = &listed[0];
+        let src = cover(BufReader::new(File::open(&cbz).unwrap())).unwrap().unwrap();
+        assert_eq!(src.display_name(), first.rsplit('/').next().unwrap());
+        let expected_payload = entries
+            .iter()
+            .find(|(name, _)| clean_name(name).as_deref() == Some(first.as_str()))
+            .map(|(_, data)| data.clone())
+            .unwrap();
+        assert_eq!(&*src.read_all().unwrap(), expected_payload.as_slice());
     }
 
     /// Byte offsets of every `sig` in `bytes`.
