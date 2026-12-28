@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use crate::{Error, Result};
+use rayon::prelude::*;
+
+use crate::{Error, PARALLEL_PIXELS, Result, split_across_threads};
 
 /// Share of the screen's peak below which light passes unchanged.
 const KNEE: f32 = 0.5;
@@ -99,14 +101,30 @@ fn clean(c: f32) -> f32 {
 /// least 1): the brightest channel of the brightest pixels, leaving out the brightest
 /// [`PEAK_OUTLIERS`] of the visible pixels. Fully transparent pixels do not count.
 pub fn hdr_peak(samples: &[f32]) -> f32 {
-    let mut h = PeakHistogram::default();
-    for p in samples.as_chunks::<4>().0 {
-        if p[3].is_nan() || p[3] <= 0.0 {
-            continue;
+    fn add_pixels(h: &mut PeakHistogram, pixels: &[[f32; 4]]) {
+        for p in pixels {
+            if p[3].is_nan() || p[3] <= 0.0 {
+                continue;
+            }
+            h.add(p[0].max(p[1]).max(p[2]));
         }
-        h.add(p[0].max(p[1]).max(p[2]));
     }
-    h.peak()
+    let pixels = samples.as_chunks::<4>().0;
+    if split_across_threads(pixels.len()) {
+        pixels
+            .par_chunks(PARALLEL_PIXELS)
+            .map(|chunk| {
+                let mut h = PeakHistogram::default();
+                add_pixels(&mut h, chunk);
+                h
+            })
+            .reduce(PeakHistogram::default, |a, b| a.merge(&b))
+            .peak()
+    } else {
+        let mut h = PeakHistogram::default();
+        add_pixels(&mut h, pixels);
+        h.peak()
+    }
 }
 
 const PEAK_BINS: usize = (MAX_STOPS * BINS_PER_STOP) as usize;
@@ -320,5 +338,106 @@ mod tests {
         }
         assert_eq!(a.merge(&b).peak(), hdr_peak(img.as_flattened()));
         assert_eq!(PeakHistogram::default().peak(), 1.0);
+    }
+
+    fn sequential_hdr_peak(samples: &[f32]) -> f32 {
+        let mut h = PeakHistogram::default();
+        for p in samples.as_chunks::<4>().0 {
+            if p[3].is_nan() || p[3] <= 0.0 {
+                continue;
+            }
+            h.add(p[0].max(p[1]).max(p[2]));
+        }
+        h.peak()
+    }
+
+    fn adverse_samples(pixels: usize) -> Vec<f32> {
+        let mut data = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            let p = match i % 29 {
+                0 => [f32::NAN, f32::INFINITY, -1.0, 1.0],
+                1 => [1000.0, 400.0, 50.0, 1.0],
+                2 => [0.2, 0.3, 0.4, 1.0],
+                3 => [8.0, 8.0, 8.0, f32::NAN],
+                4 => [8.0, 8.0, 8.0, 0.0],
+                5 => [8.0, 8.0, 8.0, -0.5],
+                6 => [f32::NAN, f32::NAN, f32::NAN, 1.0],
+                7 => [f32::INFINITY, 0.0, 1.0, f32::INFINITY],
+                _ => [
+                    ((i * 17) % 1000) as f32 / 41.0,
+                    ((i * 31) % 1000) as f32 / 67.0,
+                    ((i * 13) % 1000) as f32 / 103.0,
+                    if i % 13 == 0 {
+                        0.0
+                    } else if i % 13 == 1 {
+                        f32::NAN
+                    } else {
+                        1.0
+                    },
+                ],
+            };
+            data.extend_from_slice(&p);
+        }
+        data
+    }
+
+    fn peak_samples(pixels: usize) -> Vec<f32> {
+        let mut data = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            let p = match i % 10_000 {
+                0 => [500.0, 10.0, 1.0, 1.0],
+                1 => [f32::INFINITY, 0.0, 0.0, 1.0],
+                2 => [f32::NAN, f32::NEG_INFINITY, -3.0, 1.0],
+                3 => [1000.0, 1000.0, 1000.0, 0.0],
+                _ => [
+                    ((i * 7) % 64) as f32 / 8.0 + 0.5,
+                    ((i * 11) % 32) as f32 / 8.0,
+                    ((i * 5) % 16) as f32 / 8.0,
+                    if i % 97 == 0 { f32::NAN } else { 1.0 },
+                ],
+            };
+            data.extend_from_slice(&p);
+        }
+        data
+    }
+
+    #[test]
+    fn parallel_hdr_peak_is_bit_identical_to_sequential() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let check = |name: &str, samples: &[f32]| {
+            let seq = sequential_hdr_peak(samples);
+            let par = pool.install(|| hdr_peak(samples));
+            assert_eq!(par.to_bits(), seq.to_bits(), "{name}: parallel {par} vs sequential {seq}");
+        };
+
+        check("empty", &[]);
+        check("single", &[1e30, 0.0, 0.0, 1.0]);
+        check("sdr", &[0.5, 0.2, 0.1, 1.0]);
+        for pixels in
+            [1usize, 4, 33 * 17, crate::PARALLEL_PIXELS - 1, crate::PARALLEL_PIXELS, crate::PARALLEL_PIXELS + 1]
+        {
+            assert_eq!(pool.install(|| crate::split_across_threads(pixels)), pixels >= crate::PARALLEL_PIXELS);
+            let adverse = adverse_samples(pixels);
+            check(&format!("adverse {pixels}"), &adverse);
+            let peaks = peak_samples(pixels);
+            check(&format!("peaks {pixels}"), &peaks);
+        }
+
+        let invisible: Vec<f32> =
+            (0..crate::PARALLEL_PIXELS + 5).flat_map(|i| [8.0, 8.0, 8.0, [f32::NAN, 0.0, -0.5][i % 3]]).collect();
+        check("invisible", &invisible);
+        assert_eq!(pool.install(|| hdr_peak(&invisible)).to_bits(), 1.0f32.to_bits());
+
+        let sdr: Vec<f32> = (0..crate::PARALLEL_PIXELS + 5).flat_map(|_| [0.8, 0.7, 0.6, 1.0]).collect();
+        check("sdr large", &sdr);
+        assert_eq!(pool.install(|| hdr_peak(&sdr)).to_bits(), 1.0f32.to_bits());
+
+        let hostile: Vec<f32> =
+            (0..crate::PARALLEL_PIXELS + 5).flat_map(|_| [f32::INFINITY, f32::NAN, -1.0, 1.0]).collect();
+        check("hostile", &hostile);
+        assert_eq!(pool.install(|| hdr_peak(&hostile)), 65536.0);
+
+        let peaks = peak_samples(100_000);
+        assert!(pool.install(|| hdr_peak(&peaks)) > 1.0);
     }
 }
