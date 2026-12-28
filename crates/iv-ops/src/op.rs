@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use iv_core::Orientation;
+use rayon::prelude::*;
 
 /// A rectangle in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,33 +74,181 @@ impl Adjust {
     }
 }
 
+/// Colour temperature and saturation of one adjustment, with every constant the per-pixel
+/// arithmetic uses computed once.
+#[derive(Clone, Copy, Debug)]
+struct MixStep {
+    has_temp: bool,
+    tr: f32,
+    tg: f32,
+    has_sat: bool,
+    s: f32,
+}
+
+impl MixStep {
+    fn from_adjust(a: &Adjust) -> Self {
+        let t = a.temperature.clamp(-1.0, 1.0);
+        Self {
+            has_temp: a.temperature != 0.0,
+            tr: t * 0.14,
+            tg: t * 0.02,
+            has_sat: a.saturation != 0.0,
+            s: 1.0 + a.saturation,
+        }
+    }
+
+    #[inline(always)]
+    fn mix(&self, [mut r, mut g, mut b]: [f32; 3]) -> [f32; 3] {
+        if self.has_temp {
+            r = (r + self.tr).clamp(0.0, 1.0);
+            g = (g + self.tg).clamp(0.0, 1.0);
+            b = (b - self.tr).clamp(0.0, 1.0);
+        }
+        if !self.has_sat {
+            return [r, g, b];
+        }
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let s = self.s;
+        [r, g, b].map(|c| (luma + (c - luma) * s).clamp(0.0, 1.0))
+    }
+}
+
+/// The per-channel tone curve of one adjustment, precomputed into the exact constants the
+/// original arithmetic uses.
+#[derive(Clone, Copy, Debug)]
+struct ToneStep {
+    b: f32,
+    scale: f32,
+    inv_g: f32,
+}
+
+impl ToneStep {
+    fn from_adjust(a: &Adjust) -> Self {
+        let gamma = a.gamma.clamp(0.1, 10.0);
+        Self { b: a.brightness, scale: 1.0 + a.contrast, inv_g: 1.0 / gamma }
+    }
+
+    #[inline(always)]
+    fn no_gamma(&self, c: f32) -> f32 {
+        let c = c + self.b;
+        ((c - 0.5) * self.scale + 0.5).clamp(0.0, 1.0)
+    }
+
+    #[inline(always)]
+    fn with_gamma(&self, c: f32) -> f32 {
+        self.no_gamma(c).powf(self.inv_g)
+    }
+}
+
+/// One remaining adjustment after the first channel-mixing one, specialised by whether it has a
+/// mix or a gamma power at all so the common paths never branch on or call them.
+#[derive(Clone, Copy, Debug)]
+enum RestStep {
+    TonePlain(ToneStep),
+    TonePower(ToneStep),
+    FullPlain(ToneStep, MixStep),
+    FullPower(ToneStep, MixStep),
+}
+
+impl RestStep {
+    fn from_adjust(a: &Adjust) -> Self {
+        let mix = MixStep::from_adjust(a);
+        let has_mix = mix.has_temp || mix.has_sat;
+        let gamma = a.gamma.clamp(0.1, 10.0);
+        let has_gamma = gamma != 1.0;
+        let tone = ToneStep::from_adjust(a);
+        match (has_mix, has_gamma) {
+            (false, false) => Self::TonePlain(tone),
+            (false, true) => Self::TonePower(tone),
+            (true, false) => Self::FullPlain(tone, mix),
+            (true, true) => Self::FullPower(tone, mix),
+        }
+    }
+
+    #[inline(always)]
+    fn apply(&self, [r, g, b]: [f32; 3]) -> [f32; 3] {
+        match *self {
+            Self::TonePlain(t) => [t.no_gamma(r), t.no_gamma(g), t.no_gamma(b)],
+            Self::TonePower(t) => [t.with_gamma(r), t.with_gamma(g), t.with_gamma(b)],
+            Self::FullPlain(t, m) => m.mix([t.no_gamma(r), t.no_gamma(g), t.no_gamma(b)]),
+            Self::FullPower(t, m) => m.mix([t.with_gamma(r), t.with_gamma(g), t.with_gamma(b)]),
+        }
+    }
+}
+
+/// Builds a per-level table, in parallel for large tables when more than one thread is going.
+fn build_levels(levels: usize, f: impl Fn(usize) -> f32 + Sync) -> Vec<f32> {
+    let mut out = vec![0.0f32; levels];
+    if levels >= 4096 && rayon::current_num_threads() > 1 {
+        out.par_chunks_mut(1024).enumerate().for_each(|(ci, chunk)| {
+            let base = ci * 1024;
+            for (j, slot) in chunk.iter_mut().enumerate() {
+                *slot = f(base + j);
+            }
+        });
+    } else {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = f(i);
+        }
+    }
+    out
+}
+
 /// A chain of [`Adjust`]s prepared for integer channels of `N` levels (256 for 8-bit, 65536 for
-/// 16-bit): exactly what folding [`Adjust::apply`] over `c / (N - 1)` gives, with the first
-/// adjustment's tone curve looked up instead of computed per pixel. When no adjustment in the
-/// chain changes saturation or temperature, the channels never mix and the whole chain is one table.
+/// 16-bit): exactly what folding [`Adjust::apply`] over `c / (N - 1)` gives. Every tone curve up to
+/// and including the first adjustment that mixes channels is folded into one per-level table, so
+/// its tone powers are never evaluated per pixel; the remaining adjustments run in specialised
+/// steps. When no adjustment in the chain changes saturation or temperature, the channels never
+/// mix and the whole chain is one table.
 ///
 /// The screen preview and saving both map pixels through this, so what is shown is what is
 /// saved.
 pub struct ToneTable {
-    first: Adjust,
-    /// The first adjustment's tone curve at every input level.
-    first_tone: Vec<f32>,
-    rest: Vec<Adjust>,
+    /// Tone of every adjustment up to and including the first mixing one, per input level.
+    pre: Vec<f32>,
+    /// The first mixing adjustment's mix.
+    first_mix: MixStep,
+    /// The adjustments after the first mixing one.
+    rest: Vec<RestStep>,
     /// The whole chain per channel, when it never mixes channels.
     direct: Option<Vec<u16>>,
+    /// The same table as bytes when it was built for 256 levels.
+    direct8: Option<[u8; 256]>,
     max: f32,
 }
 
 impl ToneTable {
     /// `None` for an empty chain (nothing to do). `levels` is 256 or 65536.
     pub fn new(adjusts: &[Adjust], levels: usize) -> Option<Self> {
-        let (&first, rest) = adjusts.split_first()?;
+        if adjusts.is_empty() {
+            return None;
+        }
         let max = (levels - 1) as f32;
-        let first_tone: Vec<f32> = (0..levels).map(|i| first.tone(i as f32 / max)).collect();
-        let direct = adjusts.iter().all(|a| a.saturation == 0.0 && a.temperature == 0.0).then(|| {
-            first_tone.iter().map(|&c| (rest.iter().fold(c, |c, a| a.tone(c)) * max).round() as u16).collect()
-        });
-        Some(Self { first, first_tone, rest: rest.to_vec(), direct, max })
+        let mixing = adjusts.iter().position(|a| a.saturation != 0.0 || a.temperature != 0.0);
+        let Some(first_mix) = mixing else {
+            let pre = build_levels(levels, |i| adjusts.iter().fold(i as f32 / max, |c, a| a.tone(c)));
+            let direct: Vec<u16> = pre.iter().map(|&c| (c * max).round() as u16).collect();
+            let direct8 = (levels == 256).then(|| std::array::from_fn(|i| direct[i] as u8));
+            return Some(Self {
+                pre: Vec::new(),
+                first_mix: MixStep::from_adjust(&adjusts[0]),
+                rest: Vec::new(),
+                direct: Some(direct),
+                direct8,
+                max,
+            });
+        };
+        let pre = build_levels(levels, |i| adjusts[..=first_mix].iter().fold(i as f32 / max, |c, a| a.tone(c)));
+        let rest: Vec<RestStep> = adjusts[first_mix + 1..].iter().map(RestStep::from_adjust).collect();
+        Some(Self { pre, first_mix: MixStep::from_adjust(&adjusts[first_mix]), rest, direct: None, direct8: None, max })
+    }
+
+    #[inline(always)]
+    fn rest_apply(&self, mut c: [f32; 3]) -> [f32; 3] {
+        for step in &self.rest {
+            c = step.apply(c);
+        }
+        c
     }
 
     /// Maps the colour channels of one pixel (each below the table's level count).
@@ -108,15 +257,75 @@ impl ToneTable {
         if let Some(direct) = &self.direct {
             return rgb.map(|c| direct[c as usize]);
         }
-        let toned = self.first.mix(rgb.map(|c| self.first_tone[c as usize]));
-        let out = self.rest.iter().fold(toned, |c, a| a.apply(c));
-        out.map(|c| (c * self.max).round() as u16)
+        let pre = &self.pre;
+        let toned = self.first_mix.mix([pre[rgb[0] as usize], pre[rgb[1] as usize], pre[rgb[2] as usize]]);
+        let out = self.rest_apply(toned);
+        let max = self.max;
+        out.map(|c| (c * max).round() as u16)
     }
 
     /// [`Self::map`] for 8-bit channels (a table made with 256 levels).
     #[inline]
     pub fn map8(&self, rgb: [u8; 3]) -> [u8; 3] {
-        self.map(rgb.map(u16::from)).map(|c| c as u8)
+        if let Some(direct8) = &self.direct8 {
+            return rgb.map(|c| direct8[c as usize]);
+        }
+        if let Some(direct) = &self.direct {
+            return rgb.map(|c| direct[c as usize] as u8);
+        }
+        let pre = &self.pre;
+        let toned = self.first_mix.mix([pre[rgb[0] as usize], pre[rgb[1] as usize], pre[rgb[2] as usize]]);
+        let out = self.rest_apply(toned);
+        let max = self.max;
+        out.map(|c| ((c * max).round() as u16) as u8)
+    }
+
+    /// Applies the table to whole RGBA8 pixels in place.
+    #[inline]
+    pub fn apply_rgba8_slice(&self, pixels: &mut [[u8; 4]]) {
+        if let Some(direct8) = &self.direct8 {
+            for p in pixels.iter_mut() {
+                p[0] = direct8[p[0] as usize];
+                p[1] = direct8[p[1] as usize];
+                p[2] = direct8[p[2] as usize];
+            }
+            return;
+        }
+        if let Some(direct) = &self.direct {
+            for p in pixels.iter_mut() {
+                p[0] = direct[p[0] as usize] as u8;
+                p[1] = direct[p[1] as usize] as u8;
+                p[2] = direct[p[2] as usize] as u8;
+            }
+            return;
+        }
+        let pre = &self.pre;
+        let max = self.max;
+        for p in pixels.iter_mut() {
+            let toned = self.first_mix.mix([pre[p[0] as usize], pre[p[1] as usize], pre[p[2] as usize]]);
+            let [r, g, b] = self.rest_apply(toned);
+            p[0] = ((r * max).round() as u16) as u8;
+            p[1] = ((g * max).round() as u16) as u8;
+            p[2] = ((b * max).round() as u16) as u8;
+        }
+    }
+
+    /// Applies the table from RGBA16 `src` pixels to RGBA16 `out` pixels.
+    #[inline]
+    pub fn apply_rgba16_slice(&self, src: &[[u16; 4]], out: &mut [[u16; 4]]) {
+        if let Some(direct) = &self.direct {
+            for (o, s) in out.iter_mut().zip(src) {
+                *o = [direct[s[0] as usize], direct[s[1] as usize], direct[s[2] as usize], s[3]];
+            }
+            return;
+        }
+        let pre = &self.pre;
+        let max = self.max;
+        for (o, s) in out.iter_mut().zip(src) {
+            let toned = self.first_mix.mix([pre[s[0] as usize], pre[s[1] as usize], pre[s[2] as usize]]);
+            let [r, g, b] = self.rest_apply(toned);
+            *o = [(r * max).round() as u16, (g * max).round() as u16, (b * max).round() as u16, s[3]];
+        }
     }
 }
 
@@ -471,5 +680,89 @@ mod tests {
                 assert_eq!(t.map([v, v / 2, v / 3]), [v, v / 2, v / 3]);
             }
         }
+    }
+
+    /// Every specialised path (folded first mixing tone curve, preclassified rest steps,
+    /// parallel 16-bit table build, and slice loops) must match the plain per-pixel arithmetic
+    /// bit for bit, including extreme values and odd channel combinations.
+    #[test]
+    fn tone_table_specialised_paths_are_bit_exact() {
+        let tone = |b: f32, c: f32, g: f32| Adjust { brightness: b, contrast: c, gamma: g, ..Default::default() };
+        let chains: Vec<Vec<Adjust>> = vec![
+            vec![Adjust::default()],
+            vec![Adjust { brightness: -0.35, contrast: 0.75, gamma: 0.1, saturation: 0.6, temperature: -0.8 }],
+            vec![Adjust { gamma: 5.0, saturation: -1.0, ..Default::default() }],
+            vec![
+                tone(0.2, -0.4, 1.8),
+                Adjust { saturation: 0.45, ..Default::default() },
+                tone(-0.1, 0.6, 0.5),
+                Adjust { temperature: 0.9, ..Default::default() },
+            ],
+            vec![tone(0.1, 0.0, 0.7), tone(-0.05, 0.2, 1.4), tone(0.0, -0.3, 2.2)],
+            vec![
+                Adjust { saturation: 1.0, temperature: 1.0, ..Default::default() },
+                Adjust { saturation: -1.0, temperature: -1.0, ..Default::default() },
+            ],
+            (0..12)
+                .map(|i| Adjust {
+                    brightness: (i % 5) as f32 * 0.03 - 0.05,
+                    contrast: (i % 3) as f32 * 0.1,
+                    gamma: if i % 2 == 0 { 1.25 } else { 0.8 },
+                    ..Default::default()
+                })
+                .collect(),
+        ];
+        for chain in &chains {
+            let t8 = ToneTable::new(chain, 256).unwrap();
+            let t16 = ToneTable::new(chain, 65536).unwrap();
+            for v in [0u16, 1, 2, 63, 64, 127, 128, 129, 254, 255] {
+                for rgb in [[v, 0, 255], [128, v, 37], [200, 90, v], [v, v, v]] {
+                    let want = reference(chain, rgb, 255.0);
+                    assert_eq!(t8.map(rgb), want, "{chain:?} {rgb:?}");
+                    assert_eq!(
+                        t8.map8([rgb[0] as u8, rgb[1] as u8, rgb[2] as u8]),
+                        [want[0] as u8, want[1] as u8, want[2] as u8],
+                        "{chain:?} {rgb:?}"
+                    );
+                }
+            }
+            for v in [0u16, 1, 127, 32767, 32768, 65534, 65535] {
+                for rgb in [[v, 0, 65535], [30000, v, 37], [65535 - v, v / 2, v]] {
+                    assert_eq!(t16.map(rgb), reference(chain, rgb, 65535.0), "{chain:?} {rgb:?}");
+                }
+            }
+            let mut px8: Vec<[u8; 4]> = (0..4096)
+                .map(|i| [(i * 37 % 256) as u8, (i * 91 % 256) as u8, (i / 7 % 256) as u8, (i * 13 % 256) as u8])
+                .collect();
+            for v in [0u8, 1, 127, 128, 254, 255] {
+                px8.push([v, 255 - v, v / 2, 7]);
+            }
+            let orig8 = px8.clone();
+            t8.apply_rgba8_slice(&mut px8);
+            for (got, src) in px8.iter().zip(&orig8) {
+                let want = reference(chain, [src[0] as u16, src[1] as u16, src[2] as u16], 255.0);
+                assert_eq!(*got, [want[0] as u8, want[1] as u8, want[2] as u8, src[3]], "{chain:?} {src:?}");
+            }
+            let src16: Vec<[u16; 4]> = (0..2048)
+                .map(|i| {
+                    let v = i as u32;
+                    [
+                        (v * 7919 % 65536) as u16,
+                        (v * 104729 % 65536) as u16,
+                        (v * 37 % 65536) as u16,
+                        (v * 13 % 65536) as u16,
+                    ]
+                })
+                .chain([[0, 65535, 1, 9], [65535, 0, 32768, 10], [127, 128, 65534, 11]])
+                .collect();
+            let mut out16 = vec![[0u16; 4]; src16.len()];
+            t16.apply_rgba16_slice(&src16, &mut out16);
+            for (got, src) in out16.iter().zip(&src16) {
+                let want = reference(chain, [src[0], src[1], src[2]], 65535.0);
+                assert_eq!(*got, [want[0], want[1], want[2], src[3]], "{chain:?} {src:?}");
+            }
+        }
+        assert!(ToneTable::new(&[], 256).is_none());
+        assert!(ToneTable::new(&[], 65536).is_none());
     }
 }
