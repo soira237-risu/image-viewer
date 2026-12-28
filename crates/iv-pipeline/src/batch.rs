@@ -18,6 +18,7 @@ use iv_ops::{Geometry, Op};
 
 use crate::archive;
 use crate::export::{ExportOutcome, ExportRequest, export, with_extension};
+use crate::natord::NaturalKey;
 
 /// What to convert and how.
 #[derive(Clone, Debug)]
@@ -206,7 +207,7 @@ pub fn list(inputs: &[PathBuf], recursive: bool, exclude: Option<&Path>) -> List
             out.found.push(Found { path: input.clone(), rel: file_name(input), len });
         }
     }
-    out.found.sort_by(|a, b| crate::natord::natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy()));
+    out.found.sort_by_cached_key(|a| NaturalKey::new(&a.path.to_string_lossy()));
     out.found.dedup_by(|a, b| a.path == b.path);
     out
 }

@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use iv_core::FormatId;
 
-use crate::natord::natural_cmp;
+use crate::natord::NaturalKey;
 
 /// What a folder's images are sorted by. Ties (and [`SortBy::Name`]) use natural file-name
 /// order, so the order is always total.
@@ -51,9 +51,17 @@ pub struct SortKey {
     pub name: String,
     pub modified: Option<SystemTime>,
     pub size: u64,
+    /// Precomputed natural order of `name`, so sorting and binary/linear comparisons do not
+    /// re-walk and re-casefold every name on each comparison.
+    natural: NaturalKey,
 }
 
 impl SortKey {
+    fn named(name: String) -> Self {
+        let natural = NaturalKey::new(&name);
+        Self { name, modified: None, size: 0, natural }
+    }
+
     /// The key of `path` as it is on disk now (name only when it cannot be read).
     pub fn read(path: &Path) -> Self {
         let meta = std::fs::metadata(path).ok();
@@ -61,16 +69,19 @@ impl SortKey {
     }
 
     fn new(path: &Path, meta: Option<&std::fs::Metadata>) -> Self {
+        let name = name_of(path);
+        let natural = NaturalKey::new(&name);
         Self {
-            name: name_of(path),
+            name,
             modified: meta.and_then(|m| m.modified().ok()),
             size: meta.map_or(0, std::fs::Metadata::len),
+            natural,
         }
     }
 
     /// Where `self` sorts relative to `other` in `order`.
     pub fn cmp_in(&self, other: &Self, order: SortOrder) -> Ordering {
-        let name = natural_cmp(&self.name, &other.name);
+        let name = self.natural.cmp(&other.natural);
         let key = match order.by {
             SortBy::Name => return if order.descending { name.reverse() } else { name },
             SortBy::Modified => self.modified.cmp(&other.modified),
@@ -127,7 +138,7 @@ impl FolderList {
     /// The images of the archive file `archive`, in natural order.
     pub fn for_archive(archive: &Path) -> std::io::Result<Self> {
         let files = crate::archive::list_images(archive).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let keys = files.iter().map(|f| SortKey { name: name_of(f), ..SortKey::default() }).collect();
+        let keys = files.iter().map(|f| SortKey::named(name_of(f))).collect();
         // already in natural order: archive pages are never re-sorted
         Ok(Self { dir: archive.to_path_buf(), files, keys, order: SortOrder::default(), archive: true })
     }
@@ -215,7 +226,9 @@ impl FolderList {
         let i = self.position(old)?;
         self.files[i] = new.to_path_buf();
         let key = &mut self.keys[i];
-        key.name = name_of(new);
+        let name = name_of(new);
+        key.natural = NaturalKey::new(&name);
+        key.name = name;
         // a rename keeps the date and size; read them again in case the file changed meanwhile
         if !self.archive
             && let Ok(meta) = std::fs::metadata(new)
@@ -238,7 +251,7 @@ impl FolderList {
 
     /// Where `path` sorts in this list by its name alone: see [`Self::index_after_key`].
     pub fn index_after(&self, path: &Path) -> Option<usize> {
-        self.index_after_key(&SortKey { name: name_of(path), ..SortKey::default() })
+        self.index_after_key(&SortKey::named(name_of(path)))
     }
 
     /// Where a file with sort key `key` sorts in this list: the index of the first entry that
