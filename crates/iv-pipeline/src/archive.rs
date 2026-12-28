@@ -70,25 +70,65 @@ fn open_zip(archive: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
     zip::ZipArchive::new(BufReader::new(File::open(archive)?)).map_err(|e| Error::decode("zip", e))
 }
 
+/// The parsed central directory and name lookup of `archive`, parsed once and kept in the
+/// bounded [`ZipIndexCache`]. The archive is stat'ed on every call; a replaced or edited file
+/// has a different [`ArchiveId`] and is parsed afresh.
+fn zip_index(archive: &Path) -> Result<(ArchiveId, Arc<ZipIndex>)> {
+    let id = ArchiveId::of(archive)?;
+    if let Some(hit) = zip_index_cache().get(&id) {
+        return Ok((id, hit));
+    }
+    // Parse outside the cache lock so reads of other archives are not blocked by this file's
+    // I/O. The archive (and its file handle) is dropped right after its metadata is taken.
+    let index = Arc::new(ZipIndex::new(open_zip(archive)?.metadata()));
+    let mut cache = zip_index_cache();
+    // another worker may have parsed the same archive while this one did
+    if let Some(hit) = cache.get(&id) {
+        return Ok((id, hit));
+    }
+    cache.insert(id.clone(), index.clone());
+    Ok((id, index))
+}
+
 /// Largest archive entry read into memory. Sizes in archive headers are whatever the file says,
 /// and a few kilobytes of deflate or LZMA can expand to gigabytes: both the declared size and
 /// what is actually read are held to this.
 pub const MAX_ENTRY_BYTES: u64 = 1 << 30;
 
-/// Reads one entry of at most `limit` bytes. `declared` is the size the archive's header gives;
-/// it only sizes the first allocation (up to 64 MiB), it is never trusted beyond that.
-fn read_entry(r: &mut dyn Read, declared: u64, limit: u64) -> std::io::Result<Vec<u8>> {
+/// Reads one entry of at most `limit` bytes, calling `check` before each chunk. `declared` is
+/// the size the archive's header gives; it only sizes the first allocation (up to 64 MiB), it is
+/// never trusted beyond that.
+fn read_entry_until(
+    r: &mut dyn Read,
+    declared: u64,
+    limit: u64,
+    mut check: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<Vec<u8>> {
     let too_big =
         |bytes: u64| std::io::Error::other(format!("{bytes} bytes, over the {limit}-byte limit for one entry"));
     if declared > limit {
         return Err(too_big(declared));
     }
     let mut bytes = Vec::with_capacity(declared.min(64 << 20) as usize);
-    r.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(too_big(bytes.len() as u64));
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        check()?;
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let total = bytes.len() as u64 + n as u64;
+        if total > limit {
+            return Err(too_big(total));
+        }
+        bytes.extend_from_slice(&buf[..n]);
     }
     Ok(bytes)
+}
+
+/// [`read_entry_until`] without cancellation checks.
+fn read_entry(r: &mut dyn Read, declared: u64, limit: u64) -> std::io::Result<Vec<u8>> {
+    read_entry_until(r, declared, limit, || Ok(()))
 }
 
 /// An entry name with `/` separators (ZIPs written by some Windows tools use `\`), or `None`
@@ -118,7 +158,7 @@ fn is_image_entry(name: &str) -> bool {
 }
 
 /// Which file on disk the cached entries came from: a replaced or edited archive is read afresh.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ArchiveId {
     path: PathBuf,
     len: u64,
@@ -130,6 +170,132 @@ impl ArchiveId {
         let meta = std::fs::metadata(path)?;
         Ok(Self { path: path.to_path_buf(), len: meta.len(), modified: meta.modified().ok() })
     }
+}
+
+/// Parsed ZIP central directory and a name lookup table, reused across page reads of the same
+/// archive (keyed by [`ArchiveId`]). Only metadata is kept: no file handle stays open, so the
+/// archive can still be deleted, renamed or moved on Windows between reads.
+struct ZipIndex {
+    /// Central-directory metadata from the `zip` crate. Handed to
+    /// `ZipArchive::unsafe_new_with_metadata` over a freshly opened file, so reading a page does
+    /// not parse the whole central directory again.
+    metadata: Arc<zip::read::ZipArchiveMetadata>,
+    /// Entry name → central-directory index. Raw UTF-8 names are inserted first (an exact raw
+    /// match wins, as in `ZipArchive::index_for_name`), then cleaned names (see [`clean_name`])
+    /// for entries stored with `\` separators or non-UTF-8 raw names (e.g. CP437).
+    names: HashMap<Box<str>, usize>,
+}
+
+impl ZipIndex {
+    fn new(metadata: Arc<zip::read::ZipArchiveMetadata>) -> Self {
+        let count = metadata.len();
+        let mut names = HashMap::with_capacity(count);
+        for i in 0..count {
+            if let Ok(entry) = metadata.entry(i)
+                && let Ok(raw) = std::str::from_utf8(entry.name_raw())
+            {
+                names.entry(raw.into()).or_insert(i);
+            }
+        }
+        for i in 0..count {
+            if let Ok(entry) = metadata.entry(i)
+                && let Ok(name) = entry.name()
+                && let Some(clean) = clean_name(&name)
+            {
+                names.entry(clean.into()).or_insert(i);
+            }
+        }
+        Self { metadata, names }
+    }
+}
+
+/// Upper bound on the number of distinct archives whose parsed ZIP index is kept.
+const ZIP_INDEX_MAX_ARCHIVES: usize = 8;
+/// Upper bound on the total entries across all cached ZIP indexes (an index of 100 000 entries
+/// takes tens of MiB, so this keeps the cache bounded while browsing many large archives).
+const ZIP_INDEX_MAX_ENTRIES: usize = 256 * 1024;
+
+struct CachedZipIndex {
+    index: Arc<ZipIndex>,
+    used: u64,
+}
+
+/// Bounded LRU of parsed ZIP central directories. Kept separate from the 7z entry cache: ZIP
+/// indexes are tiny compared to decompressed entries and must outlive a page turn.
+struct ZipIndexCache {
+    entries: HashMap<ArchiveId, CachedZipIndex>,
+    total_entries: usize,
+    tick: u64,
+    max_archives: usize,
+    max_entries: usize,
+}
+
+impl Default for ZipIndexCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_entries: 0,
+            tick: 0,
+            max_archives: ZIP_INDEX_MAX_ARCHIVES,
+            max_entries: ZIP_INDEX_MAX_ENTRIES,
+        }
+    }
+}
+
+impl ZipIndexCache {
+    fn get(&mut self, id: &ArchiveId) -> Option<Arc<ZipIndex>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.entries.get_mut(id).map(|entry| {
+            entry.used = tick;
+            entry.index.clone()
+        })
+    }
+
+    fn remove(&mut self, id: &ArchiveId) {
+        if let Some(old) = self.entries.remove(id) {
+            self.total_entries -= old.index.metadata.len();
+        }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| entry.used).map(|(id, _)| id.clone()) else {
+            return false;
+        };
+        self.remove(&oldest);
+        true
+    }
+
+    fn insert(&mut self, id: ArchiveId, index: Arc<ZipIndex>) {
+        // a replaced archive leaves its previous snapshot behind under another id
+        let stale: Vec<ArchiveId> = self.entries.keys().filter(|key| key.path == id.path).cloned().collect();
+        for old in stale {
+            self.remove(&old);
+        }
+        let count = index.metadata.len();
+        // never cache an index that alone exceeds the whole entry budget
+        if count > self.max_entries {
+            return;
+        }
+        while self.entries.len() >= self.max_archives {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        while self.total_entries + count > self.max_entries {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        self.tick += 1;
+        self.total_entries += count;
+        self.entries.insert(id, CachedZipIndex { index, used: self.tick });
+    }
+}
+
+fn zip_index_cache() -> MutexGuard<'static, ZipIndexCache> {
+    static CACHE: OnceLock<Mutex<ZipIndexCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Encoded bytes of 7z entries already extracted, for the archive being browsed. In a solid
@@ -203,10 +369,11 @@ fn seven_z_walk() -> MutexGuard<'static, ()> {
     WALK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Frees the encoded 7z pages kept for quick page turns, e.g. once the viewer has left the
-/// archive. Reading an entry again just decompresses it again.
+/// Frees the cached 7z pages and ZIP indexes kept for quick page turns, e.g. once the viewer has
+/// left the archive. Reading an entry again just reads or decompresses it again.
 pub fn release_cache() {
     *seven_z_cache() = SevenZCache::default();
+    *zip_index_cache() = ZipIndexCache::default();
 }
 
 /// Largest 7z header (the file list), in KiB, read and decompressed. The header is the archive's
@@ -341,24 +508,35 @@ fn seven_z_names(archive: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-/// One entry of a ZIP archive by its cleaned name (see [`clean_name`]).
-fn zip_read(archive: &Path, entry: &str, limit: u64) -> Result<Vec<u8>> {
-    let archive_len = std::fs::metadata(archive)?.len();
-    let mut zip = open_zip(archive)?;
-    // stored names usually match as they are; ones written with `\` are found by their clean
-    // form (`file_names` lists entries in index order)
-    let index = zip
-        .index_for_name(entry)
-        .or_else(|| {
-            zip.file_names().position(|n| n.ok().is_some_and(|n| clean_name(n.as_ref()).as_deref() == Some(entry)))
-        })
-        .ok_or_else(|| Error::decode("zip", format!("{entry}: not in the archive")))?;
-    let mut file = zip.by_index(index).map_err(|e| Error::decode("zip", format!("{entry}: {e}")))?;
-    if file.compressed_size() > archive_len {
+/// One entry of a ZIP archive by its cleaned name (see [`clean_name`]). The central directory is
+/// parsed once per file version (kept in [`ZipIndexCache`]); each read only opens the archive,
+/// seeks to the requested entry and decompresses it. Stops early with [`Error::Cancelled`] once
+/// `cancel` is set.
+fn zip_read(archive: &Path, entry: &str, limit: u64, cancel: &CancelToken) -> Result<Vec<u8>> {
+    cancel.check()?;
+    let (id, index) = zip_index(archive)?;
+    let entry_index =
+        *index.names.get(entry).ok_or_else(|| Error::decode("zip", format!("{entry}: not in the archive")))?;
+    // SAFETY: `index.metadata` was parsed from this archive and is keyed by `id` (path, length,
+    // modification time), checked against the file just stat'ed. If the file was replaced, `id`
+    // differs and `zip_index` parses the new file. The local header is still validated when the
+    // entry's data start is first read, and CRC/compression checks run on every entry read.
+    let mut zip = unsafe {
+        zip::ZipArchive::unsafe_new_with_metadata(BufReader::new(File::open(archive)?), index.metadata.clone())
+    };
+    let mut file = zip.by_index(entry_index).map_err(|e| Error::decode("zip", format!("{entry}: {e}")))?;
+    if file.compressed_size() > id.len {
         return Err(Error::decode("zip", format!("{entry}: compressed size is larger than the archive")));
     }
     let declared = file.size();
-    read_entry(&mut file, declared, limit).map_err(|e| Error::decode("zip", format!("{entry}: {e}")))
+    let read = read_entry_until(&mut file, declared, limit, || {
+        if cancel.is_cancelled() { Err(std::io::Error::other("operation cancelled")) } else { Ok(()) }
+    });
+    match read {
+        Ok(bytes) => Ok(bytes),
+        Err(_) if cancel.is_cancelled() => Err(Error::Cancelled),
+        Err(e) => Err(Error::decode("zip", format!("{entry}: {e}"))),
+    }
 }
 
 /// The image entries of `archive` as virtual paths, in natural order of their full names
@@ -366,10 +544,12 @@ fn zip_read(archive: &Path, entry: &str, limit: u64) -> Result<Vec<u8>> {
 /// archive are left out.
 pub fn list_images(archive: &Path) -> Result<Vec<PathBuf>> {
     let mut names: Vec<String> = match kind(archive) {
-        Some(Kind::Zip) => open_zip(archive)?
-            .file_names()
-            .filter_map(|n| n.ok().and_then(|n| clean_name(n.as_ref()).map(Cow::into_owned)))
-            .collect(),
+        Some(Kind::Zip) => {
+            let (_, index) = zip_index(archive)?;
+            (0..index.metadata.len())
+                .filter_map(|i| index.metadata.entry(i).ok()?.name().ok().and_then(|n| clean_name(&n).map(Cow::into_owned)))
+                .collect()
+        }
         Some(Kind::SevenZ) => seven_z_names(archive)?,
         None => return Err(Error::UnsupportedFormat),
     };
@@ -386,11 +566,12 @@ pub fn source_for(path: &Path) -> Result<Source> {
 }
 
 /// [`source_for`], giving up with [`Error::Cancelled`] once `cancel` is set while a 7z block is
-/// being decompressed (the decoding pipeline's page the user has already left).
+/// being decompressed or a ZIP entry is being read (the decoding pipeline's page the user has
+/// already left).
 pub fn source_for_cancellable(path: &Path, cancel: &CancelToken) -> Result<Source> {
     let Some((archive, entry)) = split(path) else { return Ok(Source::from_path(path)) };
     let bytes: Arc<[u8]> = match kind(&archive) {
-        Some(Kind::Zip) => zip_read(&archive, &entry, MAX_ENTRY_BYTES)?.into(),
+        Some(Kind::Zip) => zip_read(&archive, &entry, MAX_ENTRY_BYTES, cancel)?.into(),
         Some(Kind::SevenZ) => seven_z_read(&archive, &entry, MAX_ENTRY_BYTES, cancel)?,
         None => return Err(Error::UnsupportedFormat),
     };
@@ -505,6 +686,14 @@ mod tests {
 
     use super::*;
 
+    /// The archive caches are one per process: tests that reset or inspect them take turns.
+    pub(super) fn cache_turn() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        release_cache();
+        turn
+    }
+
     pub(super) fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let mut w = zip::ZipWriter::new(File::create(path).unwrap());
         for (name, data) in entries {
@@ -520,6 +709,7 @@ mod tests {
 
     #[test]
     fn lists_images_naturally_and_reads_entries() {
+        let _turn = cache_turn();
         let dir = tempfile::tempdir().unwrap();
         let cbz = dir.path().join("Vol 1.cbz");
         make_zip(
@@ -566,6 +756,7 @@ mod tests {
 
     #[test]
     fn backslash_names_open_and_escaping_names_are_left_out() {
+        let _turn = cache_turn();
         let dir = tempfile::tempdir().unwrap();
         // a real file next to the archive that a `../` entry would otherwise reach
         std::fs::write(dir.path().join("outside.png"), b"outside").unwrap();
@@ -646,6 +837,7 @@ mod tests {
 
     #[test]
     fn declared_sizes_past_the_limit_are_refused_before_allocating() {
+        let _turn = cache_turn();
         let dir = tempfile::tempdir().unwrap();
         let cbz = dir.path().join("lie.cbz");
         let mut w = zip::ZipWriter::new(File::create(&cbz).unwrap());
@@ -663,26 +855,327 @@ mod tests {
             bytes[at + 24..at + 28].copy_from_slice(&huge);
         }
         std::fs::write(&cbz, bytes).unwrap();
+        // listing fills the index cache; the read after it must still refuse the declared size
+        assert_eq!(list_images(&cbz).unwrap(), [entry_path(&cbz, "p.png")]);
         let page = entry_path(&cbz, "p.png");
-        let err = source_for(&page).expect_err("a 4 GiB claim is refused").to_string();
-        assert!(err.contains("limit"), "{err}");
+        for _ in 0..2 {
+            let err = source_for(&page).expect_err("a 4 GiB claim is refused").to_string();
+            assert!(err.contains("limit"), "{err}");
+        }
     }
 
     #[test]
     fn decompression_is_cut_off_at_the_limit() {
+        let _turn = cache_turn();
         let dir = tempfile::tempdir().unwrap();
         let cbz = dir.path().join("bomb.cbz");
         // 4 MiB of zeros deflate to a few kilobytes
         make_zip(&cbz, &[("p.png", &vec![0u8; 4 << 20])]);
         assert!(std::fs::metadata(&cbz).unwrap().len() < 64 * 1024);
-        let err = zip_read(&cbz, "p.png", 1 << 20).expect_err("over the limit").to_string();
+        let cancel = CancelToken::never();
+        let err = zip_read(&cbz, "p.png", 1 << 20, &cancel).expect_err("over the limit").to_string();
         assert!(err.contains("limit"), "{err}");
-        assert_eq!(zip_read(&cbz, "p.png", 4 << 20).unwrap().len(), 4 << 20, "exactly at the limit is fine");
+        assert_eq!(zip_read(&cbz, "p.png", 4 << 20, &cancel).unwrap().len(), 4 << 20, "exactly at the limit is fine");
 
         let mut short: &[u8] = &[1, 2, 3];
         assert!(read_entry(&mut short, 3, 3).is_ok());
         let mut long: &[u8] = &[1, 2, 3, 4];
         assert!(read_entry(&mut long, 1, 3).is_err(), "a header that understates the size is no way around it");
+    }
+
+    use std::time::{Duration, SystemTime};
+
+    fn index_of(path: &Path) -> Arc<ZipIndex> {
+        Arc::new(ZipIndex::new(open_zip(path).unwrap().metadata()))
+    }
+
+    #[test]
+    fn listing_a_zip_populates_the_index_so_the_first_page_read_hits() {
+        let _turn = cache_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("book.cbz");
+        make_zip(&cbz, &[("p1.png", b"one"), ("p2.png", b"two")]);
+        let pages = list_images(&cbz).unwrap();
+        let id = ArchiveId::of(&cbz).unwrap();
+        let cached = zip_index_cache().get(&id).expect("index cached while listing");
+        assert_eq!(cached.metadata.len(), 2);
+        assert_eq!(cached.names.get("p1.png"), Some(&0));
+        assert_eq!(cached.names.get("p2.png"), Some(&1));
+        assert_eq!(&*source_for(&pages[1]).unwrap().read_all().unwrap(), b"two");
+        let again = zip_index_cache().get(&id).expect("reading kept the cached index");
+        assert!(Arc::ptr_eq(&cached, &again), "reading did not parse the archive again");
+    }
+
+    #[test]
+    fn zip_lookup_prefers_exact_raw_name_over_cleaned_backslash_name() {
+        let _turn = cache_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("both.cbz");
+        make_zip(&cbz, &[("ch1\\01.png", b"backslash"), ("ch1/01.png", b"slash")]);
+        assert_eq!(page_names(&cbz), ["ch1/01.png"]);
+        // cold index parse, then the cached lookup: both pick the exact raw name as `index_for_name` did
+        for _ in 0..2 {
+            let got = source_for(&entry_path(&cbz, "ch1/01.png")).unwrap().read_all().unwrap();
+            assert_eq!(&*got, b"slash");
+        }
+    }
+
+    #[test]
+    fn the_archive_is_not_locked_between_reads_and_can_be_deleted_replaced_or_renamed() {
+        let _turn = cache_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("book.cbz");
+        make_zip(&cbz, &[("p.png", b"one")]);
+        assert_eq!(list_images(&cbz).unwrap(), [entry_path(&cbz, "p.png")]);
+        assert_eq!(&*source_for(&entry_path(&cbz, "p.png")).unwrap().read_all().unwrap(), b"one");
+        // on Windows an open handle would make this fail; the cache only keeps metadata
+        std::fs::remove_file(&cbz).expect("archive must not be held open after a read");
+        let readable = |p: &Path| source_for(p).ok().and_then(|s| s.read_all().ok()).is_some();
+        assert!(!readable(&entry_path(&cbz, "p.png")));
+        // a new archive at the same path must be read afresh, not through the old snapshot
+        make_zip(&cbz, &[("p.png", b"two"), ("q.png", b"extra")]);
+        assert_eq!(&*source_for(&entry_path(&cbz, "p.png")).unwrap().read_all().unwrap(), b"two");
+        assert!(source_for(&entry_path(&cbz, "nope.png")).is_err());
+        let moved = dir.path().join("moved.cbz");
+        assert_eq!(list_images(&cbz).unwrap().len(), 2);
+        std::fs::rename(&cbz, &moved).expect("archive must not be held open while cached");
+        assert!(!readable(&entry_path(&cbz, "p.png")), "old path is gone");
+        assert_eq!(&*source_for(&entry_path(&moved, "p.png")).unwrap().read_all().unwrap(), b"two");
+    }
+
+    #[test]
+    fn an_edited_archive_invalidates_the_cached_index() {
+        let _turn = cache_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("book.cbz");
+        make_zip(&cbz, &[("p.png", b"one")]);
+        assert_eq!(&*source_for(&entry_path(&cbz, "p.png")).unwrap().read_all().unwrap(), b"one");
+
+        // different content and length
+        make_zip(&cbz, &[("p.png", b"replacement with a different length")]);
+        let file = std::fs::OpenOptions::new().write(true).open(&cbz).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        drop(file);
+        assert_eq!(
+            &*source_for(&entry_path(&cbz, "p.png")).unwrap().read_all().unwrap(),
+            b"replacement with a different length"
+        );
+
+        // same content length, different bytes, changed mtime
+        make_zip(&cbz, &[("p.png", b"two")]);
+        let file = std::fs::OpenOptions::new().write(true).open(&cbz).unwrap();
+        file.set_modified(SystemTime::now() + Duration::from_secs(10)).unwrap();
+        drop(file);
+        assert_eq!(&*source_for(&entry_path(&cbz, "p.png")).unwrap().read_all().unwrap(), b"two");
+
+        let err = source_for(&entry_path(&cbz, "missing.png")).expect_err("missing").to_string();
+        assert!(err.contains("not in the archive"), "{err}");
+    }
+
+    #[test]
+    fn corrupt_encrypted_and_truncated_zips_are_refused() {
+        let _turn = cache_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.cbz");
+        make_zip(&good, &[("p.png", b"secret")]);
+        let bytes = std::fs::read(&good).unwrap();
+
+        // set the encrypted flag in both the local and the central header
+        let mut locked_bytes = bytes.clone();
+        for at in find_all(&locked_bytes, 0x0403_4b50) {
+            let flags = u16::from_le_bytes([locked_bytes[at + 6], locked_bytes[at + 7]]) | 1;
+            locked_bytes[at + 6..at + 8].copy_from_slice(&flags.to_le_bytes());
+        }
+        for at in find_all(&locked_bytes, 0x0201_4b50) {
+            let flags = u16::from_le_bytes([locked_bytes[at + 8], locked_bytes[at + 9]]) | 1;
+            locked_bytes[at + 8..at + 10].copy_from_slice(&flags.to_le_bytes());
+        }
+        let locked = dir.path().join("locked.cbz");
+        std::fs::write(&locked, &locked_bytes).unwrap();
+        let err = source_for(&entry_path(&locked, "p.png")).expect_err("encrypted").to_string().to_lowercase();
+        assert!(err.contains("password") || err.contains("encrypt"), "{err}");
+
+        let truncated = dir.path().join("truncated.cbz");
+        std::fs::write(&truncated, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(list_images(&truncated).is_err());
+        assert!(source_for(&entry_path(&truncated, "p.png")).is_err());
+
+        let junk = dir.path().join("junk.cbz");
+        std::fs::write(&junk, b"PK\x03\x04 not really a zip").unwrap();
+        assert!(list_images(&junk).is_err());
+        assert!(source_for(&entry_path(&junk, "p.png")).is_err());
+    }
+
+    #[test]
+    fn a_cancelled_zip_read_stops_and_says_so() {
+        let _turn = cache_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("book.cbz");
+        make_zip(&cbz, &[("p1.png", b"one"), ("p2.png", b"two")]);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let err = source_for_cancellable(&entry_path(&cbz, "p1.png"), &cancel).expect_err("cancelled");
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        let id = ArchiveId::of(&cbz).unwrap();
+        assert!(zip_index_cache().get(&id).is_none(), "a cancelled read parses nothing");
+
+        assert_eq!(&*source_for(&entry_path(&cbz, "p1.png")).unwrap().read_all().unwrap(), b"one");
+        let err = source_for_cancellable(&entry_path(&cbz, "p2.png"), &cancel).expect_err("cancelled");
+        assert!(matches!(err, Error::Cancelled), "{err}");
+    }
+
+    #[test]
+    fn a_cancelled_read_stops_between_chunks() {
+        struct CancelOnRead<'a> {
+            token: &'a CancelToken,
+            reads: usize,
+        }
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                self.token.cancel();
+                let n = buf.len().min(1024);
+                buf[..n].fill(7);
+                Ok(n)
+            }
+        }
+        let token = CancelToken::new();
+        let mut reader = CancelOnRead { token: &token, reads: 0 };
+        let mut checks = 0;
+        let err = read_entry_until(&mut reader, 100_000, 1 << 20, || {
+            checks += 1;
+            if token.is_cancelled() { Err(std::io::Error::other("operation cancelled")) } else { Ok(()) }
+        })
+        .expect_err("cancelled after the first chunk");
+        assert_eq!(err.to_string(), "operation cancelled");
+        assert_eq!(reader.reads, 1, "the loop stopped before reading another chunk");
+        assert_eq!(checks, 2, "the check ran before the first and before the second read");
+    }
+
+    #[test]
+    fn concurrent_zip_reads_share_the_cached_index() {
+        let _turn = cache_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.cbz");
+        let b = dir.path().join("b.cbz");
+        make_zip(&a, &[("p1.png", b"a1"), ("p2.png", b"a2"), ("p3.png", b"a3"), ("p4.png", b"a4")]);
+        make_zip(&b, &[("q1.png", b"b1"), ("q2.png", b"b2")]);
+        let mut pages = Vec::new();
+        for i in 1..=4 {
+            pages.push((entry_path(&a, &format!("p{i}.png")), format!("a{i}")));
+        }
+        for i in 1..=2 {
+            pages.push((entry_path(&b, &format!("q{i}.png")), format!("b{i}")));
+        }
+        // the cache starts empty: all four threads race to parse the same two archives
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let pages = &pages;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        for (path, want) in pages {
+                            let got = source_for(path).unwrap().read_all().unwrap();
+                            assert_eq!(&*got, want.as_bytes());
+                        }
+                    }
+                });
+            }
+        });
+        let cache = zip_index_cache();
+        assert!(cache.entries.len() <= ZIP_INDEX_MAX_ARCHIVES);
+        assert!(cache.total_entries <= ZIP_INDEX_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn the_zip_index_cache_is_bounded_and_evicts_the_least_recently_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = |name: &str, entries: usize| -> (ArchiveId, Arc<ZipIndex>) {
+            let path = dir.path().join(name);
+            let names: Vec<String> = (0..entries).map(|i| format!("p{i}.png")).collect();
+            let data: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x".as_slice())).collect();
+            make_zip(&path, &data);
+            (ArchiveId::of(&path).unwrap(), index_of(&path))
+        };
+        let mut cache = ZipIndexCache { max_archives: 2, max_entries: 7, ..Default::default() };
+        let (id_a, a) = archive("a.cbz", 3);
+        let (id_b, b) = archive("b.cbz", 3);
+        let (id_c, c) = archive("c.cbz", 4);
+        let (id_d, d) = archive("d.cbz", 3);
+        cache.insert(id_a.clone(), a);
+        cache.insert(id_b.clone(), b);
+        assert_eq!(cache.total_entries, 6);
+        assert!(cache.get(&id_a).is_some(), "a is now the most recently used");
+        cache.insert(id_c.clone(), c);
+        assert!(cache.get(&id_b).is_none(), "b was the least recently used archive");
+        assert!(cache.get(&id_a).is_some() && cache.get(&id_c).is_some());
+        assert_eq!(cache.total_entries, 7);
+        cache.insert(id_d.clone(), d);
+        assert!(cache.get(&id_a).is_none(), "a was the least recently used archive");
+        assert!(cache.get(&id_c).is_some() && cache.get(&id_d).is_some());
+        assert_eq!(cache.total_entries, 7);
+        assert_eq!(cache.total_entries, cache.entries.values().map(|entry| entry.index.metadata.len()).sum::<usize>());
+
+        // the entry cap evicts even when the archive count has room
+        let mut small = ZipIndexCache { max_archives: 8, max_entries: 5, ..Default::default() };
+        let (id_x, x) = archive("x.cbz", 3);
+        let (id_y, y) = archive("y.cbz", 3);
+        small.insert(id_x.clone(), x);
+        small.insert(id_y.clone(), y);
+        assert!(small.get(&id_x).is_none());
+        assert!(small.get(&id_y).is_some());
+        assert_eq!(small.total_entries, 3);
+
+        // an archive larger than the whole budget is not cached, and leaves the current entries alone
+        let (id_big, big) = archive("big.cbz", 6);
+        small.insert(id_big.clone(), big);
+        assert!(small.get(&id_big).is_none());
+        assert!(small.get(&id_y).is_some());
+        assert_eq!(small.total_entries, 3);
+    }
+
+    #[test]
+    fn inserting_a_new_version_of_the_same_path_drops_the_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.cbz");
+        make_zip(&path, &[("p.png", b"one")]);
+        let old_id = ArchiveId::of(&path).unwrap();
+        let mut cache = ZipIndexCache::default();
+        cache.insert(old_id.clone(), index_of(&path));
+        make_zip(&path, &[("p.png", b"two"), ("q.png", b"two")]);
+        let new_id = ArchiveId::of(&path).unwrap();
+        assert_ne!(old_id, new_id);
+        cache.insert(new_id.clone(), index_of(&path));
+        assert!(cache.get(&old_id).is_none());
+        assert!(cache.get(&new_id).is_some());
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.total_entries, 2);
+    }
+
+    #[test]
+    fn browsing_many_archives_keeps_the_cache_bounded() {
+        let _turn = cache_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let mut archives = Vec::new();
+        for n in 0..12 {
+            let cbz = dir.path().join(format!("book-{n}.cbz"));
+            let data = format!("page-{n}");
+            make_zip(&cbz, &[("p.png", data.as_bytes())]);
+            let pages = list_images(&cbz).unwrap();
+            assert_eq!(&*source_for(&pages[0]).unwrap().read_all().unwrap(), data.as_bytes());
+            archives.push(cbz);
+        }
+        {
+            let cache = zip_index_cache();
+            assert!(cache.entries.len() <= ZIP_INDEX_MAX_ARCHIVES, "{} entries", cache.entries.len());
+            assert!(cache.total_entries <= ZIP_INDEX_MAX_ENTRIES);
+            assert_eq!(
+                cache.total_entries,
+                cache.entries.values().map(|entry| entry.index.metadata.len()).sum::<usize>()
+            );
+        }
+        // an early archive was evicted; it still reads correctly by parsing afresh
+        let first = &archives[0];
+        assert_eq!(&*source_for(&entry_path(first, "p.png")).unwrap().read_all().unwrap(), b"page-0");
     }
 }
 
@@ -695,12 +1188,9 @@ mod seven_z_tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/archive").join(name)
     }
 
-    /// The 7z cache is one per process: these tests take turns with it.
+    /// The archive caches are one per process: these tests take turns with the ZIP tests.
     fn exclusive() -> MutexGuard<'static, ()> {
-        static TURN: Mutex<()> = Mutex::new(());
-        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        release_cache();
-        turn
+        super::tests::cache_turn()
     }
 
     fn cached_names() -> Vec<String> {
