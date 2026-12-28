@@ -3,6 +3,7 @@
 
 mod builtin {
     pub mod avif;
+    pub(crate) mod bmp;
     pub(crate) mod exif;
     pub(crate) mod heif;
     pub mod image_rs;

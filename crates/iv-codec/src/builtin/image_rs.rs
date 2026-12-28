@@ -368,6 +368,13 @@ impl Decoder for ImageRsDecoder {
             _ => PixelFormat::Rgba8,
         };
         ImageBuf::byte_len(info.width, info.height, out_format)?;
+        if format == FormatId::Bmp {
+            cancel.check()?;
+            if let Some(image) = crate::builtin::bmp::decode_fast(src, cancel, info.width, info.height)? {
+                cancel.check()?;
+                return Ok(Decoded::still(info, image));
+            }
+        }
         let mut image = decode_rgba(dec, info.width, info.height)?;
         cancel.check()?;
         if let Some(c) = hdr {
