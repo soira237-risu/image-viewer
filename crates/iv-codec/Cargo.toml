@@ -28,11 +28,12 @@ bytemuck.workspace = true
 gamut-jxl.workspace = true
 gamut-jxl-sys.workspace = true
 iv-libjxl.workspace = true
+png.workspace = true
+crc32fast.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 bytemuck.workspace = true
-png.workspace = true
 moxcms.workspace = true
 
 [target.'cfg(windows)'.dependencies]
