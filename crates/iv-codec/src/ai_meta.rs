@@ -697,8 +697,29 @@ fn comfyui(prompt: Option<&Json>, workflow: Option<&Json>, kind: MetaSource) -> 
         let mut cur = link;
         for _ in 0..8 {
             let Some(id) = cur.and_then(Json::as_array).and_then(|l| l.first()) else { break };
-            let id = id.as_str().map(str::to_string).or_else(|| id.as_u64().map(|v| v.to_string()));
-            let Some(n) = id.as_deref().and_then(node) else { break };
+            let found;
+            if let Some(id) = id.as_str() {
+                found = node(id);
+            } else if let Some(id) = id.as_u64() {
+                let mut buf = [0u8; 24];
+                let mut at = buf.len();
+                let mut v = id;
+                if v == 0 {
+                    at -= 1;
+                    buf[at] = b'0';
+                } else {
+                    while v > 0 {
+                        at -= 1;
+                        buf[at] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                    }
+                }
+                let key = std::str::from_utf8(&buf[at..]).unwrap_or_default();
+                found = node(key);
+            } else {
+                break;
+            }
+            let Some(n) = found else { break };
             let inputs = n.get("inputs");
             if let Some(t) = inputs.and_then(|i| i.get("text").or_else(|| i.get("text_g"))).and_then(Json::as_str) {
                 return t.to_string();
@@ -707,8 +728,13 @@ fn comfyui(prompt: Option<&Json>, workflow: Option<&Json>, kind: MetaSource) -> 
         }
         String::new()
     };
-    let class = |n: &Json| n.get("class_type").and_then(Json::as_str).unwrap_or_default().to_string();
-    let sampler = graph.iter().map(|(_, n)| n).find(|n| class(n).contains("KSampler") || class(n).contains("Sampler"));
+    fn class(n: &Json) -> &str {
+        n.get("class_type").and_then(Json::as_str).unwrap_or_default()
+    }
+    let sampler = graph.iter().map(|(_, n)| n).find(|n| {
+        let c = class(n);
+        c.contains("KSampler") || c.contains("Sampler")
+    });
     if let Some(s) = sampler
         && let Some(inputs) = s.get("inputs")
     {
@@ -771,45 +797,192 @@ pub struct StealthPayload {
 /// (x outer, y inner), one bit a pixel from alpha or three (red, green, blue).
 struct LsbBits<'a> {
     data: &'a [u8],
-    width: usize,
     height: usize,
     format: PixelFormat,
     rgb: bool,
     /// Next bit, counted from the start.
     at: usize,
+    total: usize,
+    /// Column-major cursor: current pixel (x, y), its byte offset and the next channel.
+    x: usize,
+    y: usize,
+    off: usize,
+    stride: usize,
+    bpp: usize,
+    ch: usize,
 }
 
-impl LsbBits<'_> {
-    fn total(&self) -> usize {
-        self.width * self.height * if self.rgb { 3 } else { 1 }
+impl<'a> LsbBits<'a> {
+    fn new(data: &'a [u8], width: usize, height: usize, format: PixelFormat, rgb: bool) -> Self {
+        let bpp = match format {
+            PixelFormat::Rgba8 => 4,
+            PixelFormat::Rgba16 => 8,
+            PixelFormat::RgbaF32 => 0,
+        };
+        Self {
+            data,
+            height,
+            format,
+            rgb,
+            at: 0,
+            total: width * height * if rgb { 3 } else { 1 },
+            x: 0,
+            y: 0,
+            off: 0,
+            stride: width * bpp,
+            bpp,
+            ch: if rgb { 0 } else { 3 },
+        }
     }
 
-    fn bit(&mut self) -> Option<u8> {
-        if self.at >= self.total() {
+    fn total(&self) -> usize {
+        self.total
+    }
+
+    #[inline]
+    fn advance_pixel(&mut self) {
+        self.y += 1;
+        if self.y == self.height {
+            self.y = 0;
+            self.x += 1;
+            self.off = self.x * self.bpp;
+        } else {
+            self.off += self.stride;
+        }
+    }
+
+    fn bit_slow(&mut self) -> Option<u8> {
+        if self.at >= self.total {
             return None;
         }
-        let (pixel, channel) = if self.rgb { (self.at / 3, self.at % 3) } else { (self.at, 3) };
         self.at += 1;
-        let (x, y) = (pixel / self.height, pixel % self.height);
-        let index = y * self.width + x;
-        let v = match self.format {
-            PixelFormat::Rgba8 => *self.data.get(index * 4 + channel)?,
+        let byte = match self.format {
+            PixelFormat::Rgba8 => *self.data.get(self.off + self.ch)?,
             // as an 8-bit reader of the 16-bit image sees it
             PixelFormat::Rgba16 => {
-                let at = index * 8 + channel * 2;
-                (u16::from_ne_bytes([*self.data.get(at)?, *self.data.get(at + 1)?]) >> 8) as u8
+                let at = self.off + self.ch * 2;
+                let v = u16::from_ne_bytes([*self.data.get(at)?, *self.data.get(at + 1)?]);
+                (v >> 8) as u8
             }
             PixelFormat::RgbaF32 => return None,
         };
-        Some(v & 1)
+        let out = byte & 1;
+        if self.rgb {
+            self.ch += 1;
+            if self.ch == 3 {
+                self.ch = 0;
+                self.advance_pixel();
+            }
+        } else {
+            self.advance_pixel();
+        }
+        Some(out)
+    }
+
+    fn byte_slow(&mut self) -> Option<u8> {
+        let mut acc = 0u8;
+        for _ in 0..8 {
+            acc = acc << 1 | self.bit_slow()?;
+        }
+        Some(acc)
+    }
+
+    /// Eight alpha bits of an RGBA8 image: eight pixels down one column.
+    fn byte_alpha8(&mut self) -> Option<u8> {
+        if self.at > self.total || self.total - self.at < 8 {
+            return None;
+        }
+        self.at += 8;
+        let data = self.data;
+        let s = self.stride;
+        if self.y + 8 < self.height {
+            let base = self.off + 3;
+            let last = base + 7 * s;
+            if last >= data.len() {
+                return None;
+            }
+            // SAFETY: `last < data.len()` and every address lies in `base..=last`.
+            let b = |k: usize| unsafe { *data.get_unchecked(base + k * s) } & 1;
+            let acc = b(0) << 7 | b(1) << 6 | b(2) << 5 | b(3) << 4 | b(4) << 3 | b(5) << 2 | b(6) << 1 | b(7);
+            self.off += 8 * s;
+            self.y += 8;
+            return Some(acc);
+        }
+        let mut acc = 0u8;
+        for _ in 0..8 {
+            let at = self.off + 3;
+            if at >= data.len() {
+                return None;
+            }
+            // SAFETY: bounds checked just above.
+            acc = acc << 1 | (unsafe { *data.get_unchecked(at) } & 1);
+            self.advance_pixel();
+        }
+        Some(acc)
+    }
+
+    /// Eight RGB bits of an RGBA8 image (three bits per pixel, column-major).
+    fn byte_rgb8(&mut self) -> Option<u8> {
+        if self.at > self.total || self.total - self.at < 8 {
+            return None;
+        }
+        self.at += 8;
+        let data = self.data;
+        let s = self.stride;
+        if self.y + 4 <= self.height {
+            let last = self.off + 3 * s + 2;
+            if last >= data.len() {
+                return None;
+            }
+            let mut off = self.off;
+            let mut ch = self.ch;
+            let mut acc = 0u8;
+            for _ in 0..8 {
+                // SAFETY: `off + ch` never passes `self.off + 3 * s + 2`, checked above.
+                acc = acc << 1 | (unsafe { *data.get_unchecked(off + ch) } & 1);
+                ch += 1;
+                if ch == 3 {
+                    ch = 0;
+                    off += s;
+                }
+            }
+            let advanced = (self.ch + 8) / 3;
+            self.y += advanced;
+            self.off = off;
+            self.ch = ch;
+            return Some(acc);
+        }
+        let mut acc = 0u8;
+        for _ in 0..8 {
+            let at = self.off + self.ch;
+            if at >= data.len() {
+                return None;
+            }
+            // SAFETY: bounds checked just above.
+            acc = acc << 1 | (unsafe { *data.get_unchecked(at) } & 1);
+            self.ch += 1;
+            if self.ch == 3 {
+                self.ch = 0;
+                self.advance_pixel();
+            }
+        }
+        Some(acc)
     }
 
     fn byte(&mut self) -> Option<u8> {
-        (0..8).try_fold(0u8, |acc, _| Some(acc << 1 | self.bit()?))
+        match (self.format, self.rgb) {
+            (PixelFormat::Rgba8, false) => self.byte_alpha8(),
+            (PixelFormat::Rgba8, true) => self.byte_rgb8(),
+            _ => self.byte_slow(),
+        }
     }
 
     fn bytes(&mut self, n: usize) -> Option<Vec<u8>> {
-        (0..n).map(|_| self.byte()).collect()
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.byte()?);
+        }
+        Some(out)
     }
 }
 
@@ -826,14 +999,7 @@ pub fn read_stealth(img: &ImageBuf) -> Option<StealthPayload> {
 }
 
 fn read_stealth_in(img: &ImageBuf, rgb: bool) -> Option<StealthPayload> {
-    let mut bits = LsbBits {
-        data: img.data(),
-        width: img.width() as usize,
-        height: img.height() as usize,
-        format: img.format(),
-        rgb,
-        at: 0,
-    };
+    let mut bits = LsbBits::new(img.data(), img.width() as usize, img.height() as usize, img.format(), rgb);
     let magics = if rgb { RGB_MAGICS } else { ALPHA_MAGICS };
     let head = bits.bytes(magics[0].0.len())?;
     let &(magic, compressed) = magics.iter().find(|(m, _)| m.as_bytes() == head)?;
@@ -957,6 +1123,199 @@ mod tests {
         assert!(m.params.contains(&("model".into(), "v1-5.safetensors".into())));
         assert!(m.params.contains(&("size".into(), "512x512".into())));
         assert!(m.workflow_json.is_some() && m.prompt_json.is_some());
+    }
+
+    fn reference_lsb_bytes(data: &[u8], w: usize, h: usize, format: PixelFormat, rgb: bool) -> Vec<u8> {
+        let total = w * h * if rgb { 3 } else { 1 };
+        let mut out = Vec::new();
+        let mut acc = 0u8;
+        let mut n = 0u32;
+        for at in 0..total {
+            let (pixel, channel) = if rgb { (at / 3, at % 3) } else { (at, 3) };
+            let (x, y) = (pixel / h, pixel % h);
+            let index = y * w + x;
+            let v = match format {
+                PixelFormat::Rgba8 => data[index * 4 + channel],
+                PixelFormat::Rgba16 => {
+                    let p = index * 8 + channel * 2;
+                    (u16::from_ne_bytes([data[p], data[p + 1]]) >> 8) as u8
+                }
+                PixelFormat::RgbaF32 => unreachable!(),
+            };
+            acc = acc << 1 | (v & 1);
+            n += 1;
+            if n == 8 {
+                out.push(acc);
+                acc = 0;
+                n = 0;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn lsb_cursor_matches_the_bit_by_bit_reference_on_odd_shapes() {
+        for (w, h) in [(1, 1), (1, 100), (100, 1), (13, 7), (37, 19), (17, 33), (32, 9), (9, 32), (64, 48)] {
+            let count = w * h;
+            let data8: Vec<u8> = (0..count * 4).map(|i| (i * 73 + i / 7 + 19) as u8).collect();
+            let data16: Vec<u8> = (0..count * 8).map(|i| (i * 29 + i / 11 + 3) as u8).collect();
+            for rgb in [false, true] {
+                for (format, data) in [(PixelFormat::Rgba8, &data8), (PixelFormat::Rgba16, &data16)] {
+                    let bytes = w * h * if rgb { 3 } else { 1 } / 8;
+                    let mut bits = LsbBits::new(data, w, h, format, rgb);
+                    let got = bits.bytes(bytes).unwrap();
+                    let want = reference_lsb_bytes(data, w, h, format, rgb)[..bytes].to_vec();
+                    assert_eq!(got, want, "{w}x{h} {format:?} rgb={rgb}");
+                    assert_eq!(bits.at, bytes * 8);
+                }
+            }
+        }
+    }
+
+    fn rgba8(w: u32, h: u32, seed: u8) -> ImageBuf {
+        let data: Vec<u8> = (0..(w * h * 4) as usize).map(|i| (i * 37 + usize::from(seed) * 11) as u8).collect();
+        ImageBuf::new(w, h, PixelFormat::Rgba8, data).unwrap()
+    }
+
+    fn to_rgba16(img: &ImageBuf) -> ImageBuf {
+        let data: Vec<u8> = img
+            .data()
+            .iter()
+            .flat_map(|&b| {
+                // keep the high byte the 8-bit reader sees, put noise in the low byte
+                let v = (u16::from(b) << 8) | u16::from(b & 0x55);
+                v.to_ne_bytes()
+            })
+            .collect();
+        ImageBuf::new(img.width(), img.height(), PixelFormat::Rgba16, data).unwrap()
+    }
+
+    #[test]
+    fn stealth_round_trips_on_odd_dimensions_and_partial_boundaries() {
+        let json = br#"{"prompt":"cat","seed":7}"#;
+        let gz = crate::inflate::gzip_stored(json);
+        for (w, h) in [(37, 19), (17, 33), (32, 9), (13, 8), (8, 13), (64, 48)] {
+            let base = rgba8(w, h, 5);
+            for rgb in [false, true] {
+                let per_pixel = if rgb { 3 } else { 1 };
+                let capacity_bits = w as usize * h as usize * per_pixel;
+                let payloads: [(&str, &[u8]); 2] = [("stealth_pnginfo", json), ("stealth_pngcomp", &gz)];
+                for (magic, payload) in payloads {
+                    let magic = if rgb { magic.replace("png", "rgb") } else { magic.to_string() };
+                    let Some(marked) = embed_stealth(&base, &magic, payload, rgb) else {
+                        // too small for this payload: reading it must still reject cleanly
+                        assert!(magic.len() * 8 > capacity_bits || payload.len() * 8 + 160 > capacity_bits);
+                        assert_eq!(read_stealth(&base), None);
+                        continue;
+                    };
+                    let got = read_stealth(&marked).unwrap_or_else(|| panic!("{w}x{h} {magic}"));
+                    assert_eq!(got.magic, magic);
+                    assert_eq!(got.rgb, rgb);
+                    assert_eq!(got.text, std::str::from_utf8(json).unwrap());
+                    // the 16-bit reader sees the same lowest bit of each channel
+                    let wide = to_rgba16(&marked);
+                    assert_eq!(read_stealth(&wide), Some(got), "{w}x{h} {magic} rgba16");
+                }
+            }
+        }
+        // tiny shapes that cannot hold even the signature
+        for (w, h) in [(1, 1), (1, 100), (100, 1)] {
+            let base = rgba8(w, h, 9);
+            assert_eq!(read_stealth(&base), None, "{w}x{h}");
+            assert!(embed_stealth(&base, "stealth_rgbinfo", json, true).is_none());
+        }
+        // RGB can fit a shorter payload on 100x1 (alpha cannot)
+        let base = rgba8(100, 1, 9);
+        let marked = embed_stealth(&base, "stealth_rgbinfo", b"{}", true).unwrap();
+        let got = read_stealth(&marked).unwrap();
+        assert_eq!((got.magic, got.rgb, got.text.as_str()), ("stealth_rgbinfo", true, "{}"));
+        // exact capacity: message bits == total bits, and height is not a multiple of 8
+        let base = rgba8(32, 9, 3);
+        let exact = b"0123456789abcdefg"; // 15 + 4 + 17 = 36 bytes == 32 * 9 bits / 8
+        assert_eq!(exact.len() + 19, 36);
+        let marked = embed_stealth(&base, "stealth_pnginfo", exact, false).unwrap();
+        assert_eq!(read_stealth(&marked).unwrap().text, "0123456789abcdefg");
+        // a payload one byte past capacity is refused by the embedder
+        assert!(embed_stealth(&base, "stealth_pnginfo", b"0123456789abcdefgh", false).is_none());
+    }
+
+    #[test]
+    fn noisy_images_and_truncated_stealth_payloads_are_rejected() {
+        let base = rgba8(256, 256, 1);
+        assert_eq!(read_stealth(&base), None);
+        let noisy: Vec<u8> = (0..256 * 256 * 4).map(|i| ((i * 181 + i / 13) & 0xff) as u8).collect();
+        let noisy = ImageBuf::new(256, 256, PixelFormat::Rgba8, noisy).unwrap();
+        assert_eq!(read_stealth(&noisy), None);
+        // a payload whose length claims more than the image holds
+        let base = rgba8(64, 48, 2);
+        let json = br#"{"prompt":"x"}"#;
+        let mut marked = embed_stealth(&base, "stealth_pnginfo", json, false).unwrap();
+        let mut data = marked.data().to_vec();
+        // the length's top bit (bit 16*8+... -> after magic 16 bytes, first length bit)
+        let bit_at = 16 * 8;
+        let pixel = bit_at;
+        let (x, y) = (pixel / 48, pixel % 48);
+        data[(y * 64 + x) * 4 + 3] ^= 1;
+        marked = ImageBuf::new(64, 48, PixelFormat::Rgba8, data).unwrap();
+        assert_eq!(read_stealth(&marked), None);
+        // compressed stream cut off after the header
+        let cut = embed_stealth(&base, "stealth_pngcomp", &crate::inflate::gzip_stored(json)[..20], false).unwrap();
+        assert_eq!(read_stealth(&cut), None);
+    }
+
+    #[test]
+    fn comfyui_handles_broken_cyclic_and_numeric_links() {
+        let prompt = r#"{"1":{"class_type":"KSampler","inputs":{"seed":1,"positive":["2",0],"negative":["3",0]}},
+            "2":{"class_type":"CLIPTextEncode","inputs":{"conditioning":["4",0]}},
+            "3":{"class_type":"CLIPTextEncode","inputs":{"conditioning":["1",0]}},
+            "4":{"class_type":"CLIPTextEncode","inputs":{"conditioning":["2",0]}}}"#;
+        let entries = vec![TextEntry::new("prompt", prompt, TextOrigin::PngText)];
+        let Some(AiMeta::ComfyUi(m)) = from_container(&entries, None) else { panic!("cyclic graph") };
+        assert_eq!(m.prompt, "");
+        assert_eq!(m.negative_prompt, "");
+        assert_eq!(m.seed(), Some(1));
+        // broken links and missing nodes: no panic, empty prompt
+        let broken = r#"{"1":{"class_type":"KSampler","inputs":{"seed":"abc","positive":["999",0],
+            "negative":[123,0],"steps":20}},"2":{"class_type":"CheckpointLoaderSimple","inputs":{"unet_name":"u.safetensors"}},
+            "3":{"class_type":"EmptyLatentImage","inputs":{"width":640,"height":480}}}"#;
+        let entries = vec![TextEntry::new("prompt", broken, TextOrigin::PngText)];
+        let Some(AiMeta::ComfyUi(m)) = from_container(&entries, None) else { panic!("broken graph") };
+        assert_eq!(m.prompt, "");
+        assert_eq!(m.negative_prompt, "");
+        assert_eq!(m.params.iter().filter(|(k, _)| k == "model").count(), 1);
+        assert!(m.params.contains(&("size".into(), "640x480".into())));
+        // numeric links resolve to string node ids, and conditioning pass-through follows
+        let numeric = r#"{"1":{"class_type":"KSampler","inputs":{"noise_seed":42,"positive":[6,0],
+            "negative":["7",0]}},"6":{"class_type":"CLIPTextEncode","inputs":{"text":"cat"}},
+            "7":{"class_type":"CLIPTextEncode","inputs":{"conditioning":["8",0]}},
+            "8":{"class_type":"CLIPTextEncode","inputs":{"text_g":"dog"}}}"#;
+        let entries = vec![TextEntry::new("prompt", numeric, TextOrigin::PngText)];
+        let Some(AiMeta::ComfyUi(m)) = from_container(&entries, None) else { panic!("numeric graph") };
+        assert_eq!(m.prompt, "cat");
+        assert_eq!(m.negative_prompt, "dog");
+        assert_eq!(m.seed(), Some(42));
+        // workflow-only and broken/empty graphs
+        for (prompt, workflow) in
+            [("not json", r#"{"nodes":[]}"#), ("{}", r#"{"nodes":[]}"#), (r#"{"1":{"inputs":{}}}"#, r#"{"nodes":[]}"#)]
+        {
+            let entries = vec![
+                TextEntry::new("prompt", prompt, TextOrigin::PngText),
+                TextEntry::new("workflow", workflow, TextOrigin::PngText),
+            ];
+            let Some(AiMeta::ComfyUi(m)) = from_container(&entries, None) else {
+                panic!("workflow-only {prompt}");
+            };
+            assert_eq!(m.prompt, "");
+            assert!(m.workflow_json.is_some());
+        }
+        // empty prompt with no workflow, or malformed workflow, is not ComfyUI
+        assert!(from_container(&[TextEntry::new("prompt", "{}", TextOrigin::PngText)], None).is_none());
+        let deep = format!("{}{}", "[".repeat(2000), "]".repeat(2000));
+        let entries = vec![
+            TextEntry::new("prompt", deep.clone(), TextOrigin::PngText),
+            TextEntry::new("workflow", deep, TextOrigin::PngText),
+        ];
+        assert!(from_container(&entries, None).is_none());
     }
 
     #[test]
