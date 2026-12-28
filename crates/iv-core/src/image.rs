@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::tone::{HdrGain, ToneCurve, hdr_peak};
-use crate::{Error, Result};
+use crate::{Error, PARALLEL_PIXELS, Result, split_across_threads};
 
 /// Largest single pixel buffer the pipeline will allocate (4 GiB).
 ///
@@ -173,9 +175,18 @@ impl ImageBuf {
             out.fill(0);
             return;
         }
-        let src: &[f32] = &bytemuck::cast_slice(&self.data)[first * 4..(first + out.len()) * 4];
-        for (o, p) in out.iter_mut().zip(src.as_chunks::<4>().0) {
-            *o = HdrGain::encode(curve.gain([p[0], p[1], p[2]]));
+        let src: &[f32] = bytemuck::cast_slice(&self.data);
+        let apply = |offset: usize, chunk: &mut [u16]| {
+            let start = (first + offset) * 4;
+            let pixels = &src[start..start + chunk.len() * 4];
+            for (o, p) in chunk.iter_mut().zip(pixels.as_chunks::<4>().0) {
+                *o = HdrGain::encode(curve.gain([p[0], p[1], p[2]]));
+            }
+        };
+        if split_across_threads(out.len()) {
+            out.par_chunks_mut(PARALLEL_PIXELS).enumerate().for_each(|(i, chunk)| apply(i * PARALLEL_PIXELS, chunk));
+        } else {
+            apply(0, out);
         }
     }
 
@@ -186,8 +197,16 @@ impl ImageBuf {
         match self.format {
             PixelFormat::Rgba8 => Cow::Borrowed(&self.data),
             _ => {
-                let mut out = vec![0u8; self.width as usize * self.height as usize * 4];
-                self.rgba8_into(0, &mut out, &self.tone_curve());
+                let pixels = self.width as usize * self.height as usize;
+                let mut out = vec![0u8; pixels * 4];
+                let curve = self.tone_curve();
+                if split_across_threads(pixels) {
+                    out.par_chunks_mut(PARALLEL_PIXELS * 4)
+                        .enumerate()
+                        .for_each(|(i, chunk)| self.rgba8_into(i * PARALLEL_PIXELS, chunk, &curve));
+                } else {
+                    self.rgba8_into(0, &mut out, &curve);
+                }
                 Cow::Owned(out)
             }
         }
@@ -195,14 +214,18 @@ impl ImageBuf {
 
     /// Whether every pixel is fully opaque.
     pub fn is_opaque(&self) -> bool {
+        fn all_opaque<T: Copy + Send + Sync>(data: &[T], opaque: impl Fn(T) -> bool + Sync) -> bool {
+            let pixels = data.as_chunks::<4>().0;
+            if split_across_threads(pixels.len()) {
+                pixels.par_chunks(PARALLEL_PIXELS).all(|chunk| chunk.iter().all(|p| opaque(p[3])))
+            } else {
+                pixels.iter().all(|p| opaque(p[3]))
+            }
+        }
         match self.format {
-            PixelFormat::Rgba8 => self.data.as_chunks::<4>().0.iter().all(|p| p[3] == u8::MAX),
-            PixelFormat::Rgba16 => {
-                bytemuck::cast_slice::<u8, u16>(&self.data).as_chunks::<4>().0.iter().all(|p| p[3] == u16::MAX)
-            }
-            PixelFormat::RgbaF32 => {
-                bytemuck::cast_slice::<u8, f32>(&self.data).as_chunks::<4>().0.iter().all(|p| p[3] >= 1.0)
-            }
+            PixelFormat::Rgba8 => all_opaque(&self.data, |a| a == u8::MAX),
+            PixelFormat::Rgba16 => all_opaque(bytemuck::cast_slice::<u8, u16>(&self.data), |a| a == u16::MAX),
+            PixelFormat::RgbaF32 => all_opaque(bytemuck::cast_slice::<u8, f32>(&self.data), |a| a >= 1.0),
         }
     }
 
@@ -300,5 +323,168 @@ mod tests {
     fn rejects_empty_and_oversized() {
         assert!(ImageBuf::new(0, 2, PixelFormat::Rgba8, Vec::<u8>::new()).is_err());
         assert!(matches!(ImageBuf::byte_len(70_000, 70_000, PixelFormat::RgbaF32), Err(Error::TooLarge { .. })));
+    }
+
+    fn two_thread_pool() -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()
+    }
+
+    fn f32_samples(pixels: usize) -> Vec<f32> {
+        let mut data = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            let p = match i % 31 {
+                0 => [f32::NAN, 1.0, 2.0, 1.0],
+                1 => [f32::INFINITY, 0.5, 0.0, 0.0],
+                2 => [f32::NEG_INFINITY, -1.0, 0.3, 1.0],
+                3 => [-2.5, 0.0, f32::NAN, f32::NAN],
+                4 => [100.0, 50.0, 25.0, 0.5],
+                5 => [1.0, 1.0, 1.0, 1.0],
+                6 => [0.0, 0.0, 0.0, -1.0],
+                _ => [
+                    ((i * 37) % 1000) as f32 / 111.0,
+                    ((i * 91) % 1000) as f32 / 313.0,
+                    ((i * 13) % 1000) as f32 / 977.0,
+                    if i % 7 == 0 { 0.0 } else { 1.0 },
+                ],
+            };
+            data.extend_from_slice(&p);
+        }
+        data
+    }
+
+    #[test]
+    fn parallel_to_rgba8_is_bit_identical_to_sequential() {
+        let pool = two_thread_pool();
+        let dims = [(1, 1), (33, 17), (1, 100_000), (100_000, 1), (333, 197), (1, 65_536)];
+        for (w, h) in dims {
+            let pixels = w as usize * h as usize;
+            assert_eq!(pool.install(|| crate::split_across_threads(pixels)), pixels >= crate::PARALLEL_PIXELS);
+
+            let mut d8 = Vec::with_capacity(pixels * 4);
+            for i in 0..pixels {
+                d8.extend_from_slice(&[i as u8, (i * 3) as u8, (i * 7) as u8, if i % 5 == 0 { 128 } else { 255 }]);
+            }
+            let img8 = ImageBuf::new(w, h, PixelFormat::Rgba8, d8).unwrap();
+            assert_eq!(&*pool.install(|| img8.to_rgba8()), img8.data(), "Rgba8 {w}x{h}");
+
+            let mut d16 = Vec::with_capacity(pixels * 4);
+            for i in 0..pixels {
+                d16.extend_from_slice(&[
+                    (i * 211) as u16,
+                    (i * 997) as u16,
+                    u16::MAX - (i * 17 % 4096) as u16,
+                    if i % 11 == 0 { 0 } else { u16::MAX },
+                ]);
+            }
+            let img16 =
+                ImageBuf::new(w, h, PixelFormat::Rgba16, bytemuck::cast_slice::<u16, u8>(&d16).to_vec()).unwrap();
+            let curve16 = img16.tone_curve();
+            let mut expect16 = vec![0u8; pixels * 4];
+            img16.rgba8_into(0, &mut expect16, &curve16);
+            assert_eq!(pool.install(|| img16.to_rgba8().into_owned()), expect16, "Rgba16 {w}x{h}");
+
+            let d32 = f32_samples(pixels);
+            let img32 =
+                ImageBuf::new(w, h, PixelFormat::RgbaF32, bytemuck::cast_slice::<f32, u8>(&d32).to_vec()).unwrap();
+            let curve32 = img32.tone_curve();
+            let mut expect32 = vec![0u8; pixels * 4];
+            img32.rgba8_into(0, &mut expect32, &curve32);
+            assert_eq!(pool.install(|| img32.to_rgba8().into_owned()), expect32, "RgbaF32 {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn parallel_gains_into_is_bit_identical_to_sequential() {
+        let pool = two_thread_pool();
+        let pixels = crate::PARALLEL_PIXELS + 37;
+        assert!(pool.install(|| crate::split_across_threads(pixels)));
+        let d = f32_samples(pixels);
+        let img = ImageBuf::new(1, pixels as u32, PixelFormat::RgbaF32, bytemuck::cast_slice::<f32, u8>(&d).to_vec())
+            .unwrap();
+        let curve = img.tone_curve();
+        let sequential = |first: usize, len: usize| -> Vec<u16> {
+            let mut out = vec![0u16; len];
+            let src = &d[first * 4..(first + len) * 4];
+            for (o, p) in out.iter_mut().zip(src.as_chunks::<4>().0) {
+                *o = HdrGain::encode(curve.gain([p[0], p[1], p[2]]));
+            }
+            out
+        };
+        let full = pool.install(|| {
+            let mut gains = vec![0u16; pixels];
+            img.gains_into(0, &mut gains, &curve);
+            gains
+        });
+        assert_eq!(full, sequential(0, pixels));
+
+        let (first, len) = (7, pixels - 10);
+        let offset = pool.install(|| {
+            let mut gains = vec![0u16; len];
+            img.gains_into(first, &mut gains, &curve);
+            gains
+        });
+        assert_eq!(offset, sequential(first, len));
+
+        let img16 = ImageBuf::new(1, pixels as u32, PixelFormat::Rgba16, vec![0u8; pixels * 8]).unwrap();
+        let mut zeros = vec![9u16; pixels];
+        pool.install(|| img16.gains_into(0, &mut zeros, &curve));
+        assert!(zeros.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn parallel_is_opaque_matches_sequential_across_formats_and_edges() {
+        let pool = two_thread_pool();
+        let dims = [(1, 1), (33, 17), (1, 100_000), (100_000, 1), (257, 257)];
+        for (w, h) in dims {
+            let pixels = w as usize * h as usize;
+            assert_eq!(pool.install(|| crate::split_across_threads(pixels)), pixels >= crate::PARALLEL_PIXELS);
+
+            let mut d8 = vec![255u8; pixels * 4];
+            for i in 0..pixels {
+                d8[i * 4] = i as u8;
+            }
+            let opaque8 = ImageBuf::new(w, h, PixelFormat::Rgba8, d8.clone()).unwrap();
+            assert!(pool.install(|| opaque8.is_opaque()), "Rgba8 {w}x{h}");
+            for idx in [0, pixels / 2, pixels - 1] {
+                let mut d = d8.clone();
+                d[idx * 4 + 3] = 254;
+                let img = ImageBuf::new(w, h, PixelFormat::Rgba8, d).unwrap();
+                assert!(!pool.install(|| img.is_opaque()), "Rgba8 {w}x{h} at {idx}");
+            }
+
+            let mut d16 = vec![u16::MAX; pixels * 4];
+            for i in 0..pixels {
+                d16[i * 4] = i as u16;
+            }
+            let opaque16 =
+                ImageBuf::new(w, h, PixelFormat::Rgba16, bytemuck::cast_slice::<u16, u8>(&d16).to_vec()).unwrap();
+            assert!(pool.install(|| opaque16.is_opaque()), "Rgba16 {w}x{h}");
+            for idx in [0, pixels / 2, pixels - 1] {
+                let mut d = d16.clone();
+                d[idx * 4 + 3] = 65_534;
+                let img =
+                    ImageBuf::new(w, h, PixelFormat::Rgba16, bytemuck::cast_slice::<u16, u8>(&d).to_vec()).unwrap();
+                assert!(!pool.install(|| img.is_opaque()), "Rgba16 {w}x{h} at {idx}");
+            }
+
+            let mut d32 = vec![0f32; pixels * 4];
+            for p in d32.as_chunks_mut::<4>().0 {
+                p[3] = 1.0;
+            }
+            let opaque32 =
+                ImageBuf::new(w, h, PixelFormat::RgbaF32, bytemuck::cast_slice::<f32, u8>(&d32).to_vec()).unwrap();
+            assert!(pool.install(|| opaque32.is_opaque()), "RgbaF32 {w}x{h}");
+            for (tag, alpha) in [("0.5", 0.5), ("nan", f32::NAN), ("neginf", f32::NEG_INFINITY)] {
+                let mut d = d32.clone();
+                d[(pixels / 2) * 4 + 3] = alpha;
+                let img =
+                    ImageBuf::new(w, h, PixelFormat::RgbaF32, bytemuck::cast_slice::<f32, u8>(&d).to_vec()).unwrap();
+                assert!(!pool.install(|| img.is_opaque()), "RgbaF32 {w}x{h} {tag}");
+            }
+            let mut d = d32.clone();
+            d[0] = 2.0;
+            let img = ImageBuf::new(w, h, PixelFormat::RgbaF32, bytemuck::cast_slice::<f32, u8>(&d).to_vec()).unwrap();
+            assert!(pool.install(|| img.is_opaque()), "RgbaF32 alpha above 1 is opaque");
+        }
     }
 }
