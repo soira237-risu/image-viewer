@@ -78,6 +78,53 @@ struct HdrLayer {
 /// Half-float 1.0.
 const F16_ONE: u16 = 0x3c00;
 
+/// Largest number of pixels a frame buffer keeps its allocation past (see [`resize_buffer`]).
+const MAX_KEPT_PIXELS: usize = 16 * 1024 * 1024;
+
+trait FramePixel: Copy + Send + Sync {
+    fn zeroed(len: usize) -> Vec<Self>;
+    fn fill(slice: &mut [Self], value: Self);
+}
+
+impl FramePixel for u32 {
+    fn zeroed(len: usize) -> Vec<Self> {
+        vec![0; len]
+    }
+
+    fn fill(slice: &mut [Self], value: Self) {
+        slice.fill(value);
+    }
+}
+
+impl FramePixel for [u16; 4] {
+    fn zeroed(len: usize) -> Vec<Self> {
+        vec![[0; 4]; len]
+    }
+
+    fn fill(slice: &mut [Self], value: Self) {
+        slice.fill(value);
+    }
+}
+
+/// Resizes `buf` to `len` while keeping its allocation for the next resize (live window drags
+/// change the size by a pixel at a time, so reallocating would page-fault the whole frame each
+/// step). A buffer far larger than it needs is released so idle memory does not stay bloated.
+fn resize_buffer<T: FramePixel + Default>(buf: &mut Vec<T>, len: usize) {
+    if len > buf.capacity() {
+        // contents are undefined until the next render, so the old pixels need not be copied
+        *buf = T::zeroed(len);
+        return;
+    }
+    if buf.len() < len {
+        buf.resize(len, T::default());
+    } else {
+        buf.truncate(len);
+    }
+    if buf.capacity() > len.saturating_mul(4) && buf.capacity() > MAX_KEPT_PIXELS {
+        buf.shrink_to_fit();
+    }
+}
+
 impl Frame {
     pub fn new(width: u32, height: u32) -> Self {
         let mut f = Self::default();
@@ -91,9 +138,10 @@ impl Frame {
         if (width, height) != (self.width, self.height) {
             self.width = width;
             self.height = height;
-            self.pixels = vec![0; width as usize * height as usize];
+            let len = width as usize * height as usize;
+            resize_buffer(&mut self.pixels, len);
             if let Some(l) = &mut self.hdr {
-                l.pixels = vec![[0; 4]; self.pixels.len()];
+                resize_buffer(&mut l.pixels, len);
             }
         }
     }
@@ -298,27 +346,90 @@ fn half(img: &ImageBuf, alpha: bool) -> ImageBuf {
     let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
     let src = img.data();
     let mut out = vec![0u8; hw * hh * 4];
-    out.par_chunks_mut(hw * 4).enumerate().for_each(|(y, row)| {
-        let rows = [2 * y, (2 * y + 1).min(h - 1)];
-        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let cols = [2 * x, (2 * x + 1).min(w - 1)];
-            let mut sum = [0u32; 4];
-            let mut weight = 0u32;
-            for sy in rows {
-                for sx in cols {
-                    let p = &src[(sy * w + sx) * 4..][..4];
-                    let a = if alpha { p[3] as u32 } else { 1 };
-                    for c in 0..3 {
-                        sum[c] += p[c] as u32 * a;
-                    }
-                    sum[3] += p[3] as u32;
-                    weight += a;
+    let pairs = w / 2;
+    let odd_col = w % 2 == 1;
+    if !alpha {
+        out.par_chunks_mut(hw * 4).enumerate().for_each(|(y, row)| {
+            let y0 = 2 * y;
+            let y1 = (y0 + 1).min(h - 1);
+            let row0 = &src[y0 * w * 4..(y0 + 1) * w * 4];
+            let row1 = &src[y1 * w * 4..(y1 + 1) * w * 4];
+            for x in 0..pairs {
+                let base = x * 8;
+                let (p00, p01) = (&row0[base..base + 4], &row0[base + 4..base + 8]);
+                let (p10, p11) = (&row1[base..base + 4], &row1[base + 4..base + 8]);
+                let dst = &mut row[x * 4..x * 4 + 4];
+                for c in 0..4 {
+                    let sum = p00[c] as u32 + p01[c] as u32 + p10[c] as u32 + p11[c] as u32;
+                    dst[c] = ((sum + 2) >> 2) as u8;
                 }
             }
-            let rgb = |c: usize| sum[c].checked_add(weight / 2).and_then(|s| s.checked_div(weight)).unwrap_or(0) as u8;
-            px.copy_from_slice(&[rgb(0), rgb(1), rgb(2), ((sum[3] + 2) / 4) as u8]);
-        }
-    });
+            if odd_col {
+                let last = w - 1;
+                let (p00, p10) = (&row0[last * 4..last * 4 + 4], &row1[last * 4..last * 4 + 4]);
+                let dst = &mut row[pairs * 4..pairs * 4 + 4];
+                for c in 0..4 {
+                    let sum = 2 * (p00[c] as u32 + p10[c] as u32);
+                    dst[c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        });
+    } else {
+        out.par_chunks_mut(hw * 4).enumerate().for_each(|(y, row)| {
+            let y0 = 2 * y;
+            let y1 = (y0 + 1).min(h - 1);
+            let row0 = &src[y0 * w * 4..(y0 + 1) * w * 4];
+            let row1 = &src[y1 * w * 4..(y1 + 1) * w * 4];
+            for x in 0..pairs {
+                let base = x * 8;
+                let (p00, p01) = (&row0[base..base + 4], &row0[base + 4..base + 8]);
+                let (p10, p11) = (&row1[base..base + 4], &row1[base + 4..base + 8]);
+                let dst = &mut row[x * 4..x * 4 + 4];
+                let (a00, a01, a10, a11) = (p00[3] as u32, p01[3] as u32, p10[3] as u32, p11[3] as u32);
+                let weight = a00 + a01 + a10 + a11;
+                if weight == 0 {
+                    dst.fill(0);
+                } else if weight == 1020 {
+                    // all four pixels opaque: the weighted mean is the plain mean
+                    for c in 0..3 {
+                        let sum = p00[c] as u32 + p01[c] as u32 + p10[c] as u32 + p11[c] as u32;
+                        dst[c] = ((sum + 2) >> 2) as u8;
+                    }
+                    dst[3] = 255;
+                } else {
+                    let half = weight / 2;
+                    for c in 0..3 {
+                        let sum = p00[c] as u32 * a00 + p01[c] as u32 * a01 + p10[c] as u32 * a10 + p11[c] as u32 * a11;
+                        dst[c] = ((sum + half) / weight) as u8;
+                    }
+                    dst[3] = ((weight + 2) >> 2) as u8;
+                }
+            }
+            if odd_col {
+                let last = w - 1;
+                let (p00, p10) = (&row0[last * 4..last * 4 + 4], &row1[last * 4..last * 4 + 4]);
+                let dst = &mut row[pairs * 4..pairs * 4 + 4];
+                let (a00, a10) = (p00[3] as u32, p10[3] as u32);
+                let weight = 2 * (a00 + a10);
+                if weight == 0 {
+                    dst.fill(0);
+                } else if weight == 1020 {
+                    for c in 0..3 {
+                        let sum = 2 * (p00[c] as u32 + p10[c] as u32);
+                        dst[c] = ((sum + 2) >> 2) as u8;
+                    }
+                    dst[3] = 255;
+                } else {
+                    let half = weight / 2;
+                    for c in 0..3 {
+                        let sum = 2 * (p00[c] as u32 * a00 + p10[c] as u32 * a10);
+                        dst[c] = ((sum + half) / weight) as u8;
+                    }
+                    dst[3] = ((weight + 2) >> 2) as u8;
+                }
+            }
+        });
+    }
     ImageBuf::new(hw as u32, hh as u32, PixelFormat::Rgba8, out).expect("size matches")
 }
 
@@ -426,17 +537,155 @@ fn dim_table() -> &'static [u8; 256] {
     })
 }
 
+/// Above this many pixels a background fill is split across rayon threads; tiny frames stay
+/// sequential so starting work costs nothing.
+const PARALLEL_FILL_THRESHOLD: usize = 1 << 16;
+
+/// Fills `buf` with `value`, in parallel for a large enough buffer.
+fn fill_all<T: FramePixel>(buf: &mut [T], value: T) {
+    if buf.len() >= PARALLEL_FILL_THRESHOLD && rayon::current_num_threads() > 1 {
+        let chunk = (buf.len() / (rayon::current_num_threads() * 4)).max(16 * 1024);
+        buf.par_chunks_mut(chunk).for_each(|chunk| T::fill(chunk, value));
+    } else {
+        T::fill(buf, value);
+    }
+}
+
+/// Fills `buf` with `value` except in the rectangles in `covered` (`(x0, y0, x1, y1)`), which
+/// the pages drawn afterwards overwrite completely (including translucent pixels, which get the
+/// checkerboard or the page colour). This is the same result as filling everything first, but a
+/// full-bleed page leaves no background pixels to write.
+fn fill_uncovered<T: FramePixel>(
+    buf: &mut [T],
+    width: usize,
+    height: usize,
+    value: T,
+    covered: &[(usize, usize, usize, usize)],
+) {
+    debug_assert_eq!(buf.len(), width * height);
+    if buf.is_empty() {
+        return;
+    }
+    if covered.is_empty() {
+        fill_all(buf, value);
+        return;
+    }
+    // a single page covering the whole frame leaves nothing to fill
+    if covered.iter().any(|&(x0, y0, x1, y1)| x0 == 0 && y0 == 0 && x1 >= width && y1 >= height) {
+        return;
+    }
+    let mut row_offsets = Vec::with_capacity(height + 1);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(covered.len());
+    for y in 0..height {
+        row_offsets.push(spans.len());
+        intervals.clear();
+        for &(cx0, cy0, cx1, cy1) in covered {
+            if y >= cy0 && y < cy1 && cx0 < cx1 {
+                intervals.push((cx0.min(width), cx1.min(width)));
+            }
+        }
+        intervals.sort_unstable();
+        let mut x = 0;
+        for &(a, b) in &intervals {
+            if a > x {
+                spans.push((x, a));
+            }
+            if b > x {
+                x = b;
+            }
+        }
+        if x < width {
+            spans.push((x, width));
+        }
+    }
+    row_offsets.push(spans.len());
+    if spans.is_empty() {
+        return;
+    }
+    if buf.len() >= PARALLEL_FILL_THRESHOLD && rayon::current_num_threads() > 1 {
+        buf.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+            for &(a, b) in &spans[row_offsets[y]..row_offsets[y + 1]] {
+                T::fill(&mut row[a..b], value);
+            }
+        });
+    } else {
+        for (y, row) in buf.chunks_mut(width).enumerate() {
+            for &(a, b) in &spans[row_offsets[y]..row_offsets[y + 1]] {
+                T::fill(&mut row[a..b], value);
+            }
+        }
+    }
+}
+
+/// The visible part of a page in the frame, and the stored-pixel rectangle it reads. `None` when
+/// the page is off screen or maps to no stored pixels.
+#[derive(Clone, Copy)]
+struct PageSpan {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    s0: f64,
+    s1: f64,
+    t0: f64,
+    t1: f64,
+}
+
+fn page_span(page: &Page<'_>, frame_w: u32, frame_h: u32) -> Option<PageSpan> {
+    let d = page.dest;
+    if !(d.width > 0.0 && d.height > 0.0) {
+        return None;
+    }
+    let (x0, x1) = pixel_span(d.x, d.width, frame_w);
+    let (y0, y1) = pixel_span(d.y, d.height, frame_h);
+    if x0 == x1 || y0 == y1 {
+        return None;
+    }
+
+    // the visible part of the page, in page UV, mapped to a stored-pixel rectangle
+    let u = ((x0 as f64 - d.x) / d.width, (x1 as f64 - d.x) / d.width);
+    let v = ((y0 as f64 - d.y) / d.height, (y1 as f64 - d.y) / d.height);
+    let m = page.uv;
+    let map = |u: f64, v: f64| (m[0][0] * u + m[0][1] * v + m[0][2], m[1][0] * u + m[1][1] * v + m[1][2]);
+    let (a, b) = (map(u.0, v.0), map(u.1, v.1));
+    let (sw, sh) = page.picture.size();
+    let (sw_f, sh_f) = (sw as f64, sh as f64);
+    let s0 = snap(a.0.min(b.0) * sw_f).clamp(0.0, sw_f);
+    let s1 = snap(a.0.max(b.0) * sw_f).clamp(s0, sw_f);
+    let t0 = snap(a.1.min(b.1) * sh_f).clamp(0.0, sh_f);
+    let t1 = snap(a.1.max(b.1) * sh_f).clamp(t0, sh_f);
+    if s1 - s0 <= 0.0 || t1 - t0 <= 0.0 {
+        return None;
+    }
+    Some(PageSpan { x0, y0, x1, y1, s0, s1, t0, t1 })
+}
+
 /// Fills `frame` with the background and draws `pages` over it. Outside `selection`, page
 /// pixels are dimmed.
 pub fn render(frame: &mut Frame, pages: &[Page<'_>], selection: Option<ScreenRect>, style: &Style) {
-    frame.pixels.fill(pack(style.background));
+    let mut spans = Vec::with_capacity(pages.len());
+    let mut covered = Vec::with_capacity(pages.len());
+    let mut hdr_covered = Vec::new();
+    for page in pages {
+        let span = page_span(page, frame.width, frame.height);
+        if let Some(s) = span {
+            let rect = (s.x0, s.y0, s.x1, s.y1);
+            covered.push(rect);
+            if frame.hdr.is_some() && page.picture.has_gain() {
+                hdr_covered.push(rect);
+            }
+        }
+        spans.push(span);
+    }
+    fill_uncovered(&mut frame.pixels, frame.width as usize, frame.height as usize, pack(style.background), &covered);
     if let Some(l) = &mut frame.hdr {
-        l.pixels.fill([0; 4]);
+        fill_uncovered(&mut l.pixels, frame.width as usize, frame.height as usize, [0; 4], &hdr_covered);
     }
     let mut previous = std::mem::take(&mut frame.resampled);
     for (i, page) in pages.iter().enumerate() {
         let last = i + 1 == pages.len();
-        if let Some(r) = draw_page(frame, &mut previous, page, last, selection, style) {
+        if let Some(r) = draw_page(frame, &mut previous, page, spans[i], last, selection, style) {
             frame.resampled.push(r);
         }
     }
@@ -725,36 +974,15 @@ fn draw_page(
     frame: &mut Frame,
     previous: &mut Vec<Resampled>,
     page: &Page<'_>,
+    span: Option<PageSpan>,
     last: bool,
     selection: Option<ScreenRect>,
     style: &Style,
 ) -> Option<Resampled> {
-    let d = page.dest;
-    if !(d.width > 0.0 && d.height > 0.0) {
-        return None;
-    }
-    let (x0, x1) = pixel_span(d.x, d.width, frame.width);
-    let (y0, y1) = pixel_span(d.y, d.height, frame.height);
-    let (dw, dh) = (x1 - x0, y1 - y0);
-    if dw == 0 || dh == 0 {
-        return None;
-    }
-
-    // the visible part of the page, in page UV, mapped to a stored-pixel rectangle
-    let u = ((x0 as f64 - d.x) / d.width, (x1 as f64 - d.x) / d.width);
-    let v = ((y0 as f64 - d.y) / d.height, (y1 as f64 - d.y) / d.height);
-    let m = page.uv;
-    let map = |u: f64, v: f64| (m[0][0] * u + m[0][1] * v + m[0][2], m[1][0] * u + m[1][1] * v + m[1][2]);
-    let (a, b) = (map(u.0, v.0), map(u.1, v.1));
+    let PageSpan { x0, y0, x1, y1, s0, s1, t0, t1 } = span?;
     let (sw, sh) = page.picture.size();
-    let (sw_f, sh_f) = (sw as f64, sh as f64);
-    let s0 = snap(a.0.min(b.0) * sw_f).clamp(0.0, sw_f);
-    let s1 = snap(a.0.max(b.0) * sw_f).clamp(s0, sw_f);
-    let t0 = snap(a.1.min(b.1) * sh_f).clamp(0.0, sh_f);
-    let t1 = snap(a.1.max(b.1) * sh_f).clamp(t0, sh_f);
-    if s1 - s0 <= 0.0 || t1 - t0 <= 0.0 {
-        return None;
-    }
+    let (dw, dh) = (x1 - x0, y1 - y0);
+    let m = page.uv;
 
     // with a 90° turn, screen columns run along stored rows
     let swapped = m[0][0].abs() < m[0][1].abs();
@@ -1321,6 +1549,86 @@ mod tests {
         assert_eq!(h.data(), &[255, 255, 255, 128]);
     }
 
+    /// The original scalar division formula of `half`, kept as the reference for the fast paths.
+    fn half_reference(img: &ImageBuf, alpha: bool) -> ImageBuf {
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+        let src = img.data();
+        let mut out = vec![0u8; hw * hh * 4];
+        for y in 0..hh {
+            let rows = [2 * y, (2 * y + 1).min(h - 1)];
+            for x in 0..hw {
+                let cols = [2 * x, (2 * x + 1).min(w - 1)];
+                let mut sum = [0u32; 4];
+                let mut weight = 0u32;
+                for sy in rows {
+                    for sx in cols {
+                        let p = &src[(sy * w + sx) * 4..][..4];
+                        let a = if alpha { p[3] as u32 } else { 1 };
+                        for c in 0..3 {
+                            sum[c] += p[c] as u32 * a;
+                        }
+                        sum[3] += p[3] as u32;
+                        weight += a;
+                    }
+                }
+                let rgb =
+                    |c: usize| sum[c].checked_add(weight / 2).and_then(|s| s.checked_div(weight)).unwrap_or(0) as u8;
+                let o = (y * hw + x) * 4;
+                out[o..o + 4].copy_from_slice(&[rgb(0), rgb(1), rgb(2), ((sum[3] + 2) / 4) as u8]);
+            }
+        }
+        ImageBuf::new(hw as u32, hh as u32, PixelFormat::Rgba8, out).expect("size matches")
+    }
+
+    #[test]
+    fn half_fast_paths_are_byte_identical_to_the_reference() {
+        for (w, h) in [(1u32, 1u32), (1, 2), (2, 1), (2, 2), (3, 5), (5, 3), (257, 193), (1001, 777)] {
+            let noisy = noisy_alpha(w, h);
+            let opaque = {
+                let mut data = noisy.data().to_vec();
+                for px in data.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+                ImageBuf::new(w, h, PixelFormat::Rgba8, data).unwrap()
+            };
+            let transparent = {
+                let mut data = noisy.data().to_vec();
+                for px in data.as_chunks_mut::<4>().0 {
+                    px[3] = 0;
+                }
+                ImageBuf::new(w, h, PixelFormat::Rgba8, data).unwrap()
+            };
+            let mixed = ImageBuf::new(
+                w,
+                h,
+                PixelFormat::Rgba8,
+                noisy
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, px)| {
+                        let a = [0u8, 255, 128, 1, 254][i % 5];
+                        [px[0], px[1], px[2], a]
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            for (kind, img) in
+                [("noisy", &noisy), ("opaque", &opaque), ("transparent", &transparent), ("mixed", &mixed)]
+            {
+                for alpha in [false, true] {
+                    let got = half(img, alpha);
+                    let want = half_reference(img, alpha);
+                    assert_eq!((got.width(), got.height()), (want.width(), want.height()), "{kind} {w}x{h}");
+                    assert_eq!(got.data(), want.data(), "{kind} {w}x{h} alpha={alpha}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_large_image_shrunk_from_a_level_looks_like_shrinking_it_directly() {
         let img = coords(24, 16); // smooth gradients
@@ -1585,5 +1893,191 @@ mod tests {
         let mut fresh = Frame::new(60, 30);
         render(&mut fresh, &[page(&c, 0.0), page(&b, 30.0)], None, &Style::default());
         assert_eq!(f.pixels(), fresh.pixels());
+    }
+    /// The renderer's original behaviour: fill the whole background, then draw each page.
+    fn render_full_fill_reference(frame: &mut Frame, pages: &[Page<'_>], selection: Option<ScreenRect>, style: &Style) {
+        frame.pixels.fill(pack(style.background));
+        if let Some(l) = &mut frame.hdr {
+            l.pixels.fill([0; 4]);
+        }
+        let mut previous = std::mem::take(&mut frame.resampled);
+        for (i, page) in pages.iter().enumerate() {
+            let last = i + 1 == pages.len();
+            let span = page_span(page, frame.width, frame.height);
+            if let Some(r) = draw_page(frame, &mut previous, page, span, last, selection, style) {
+                frame.resampled.push(r);
+            }
+        }
+        if !frame.keep {
+            frame.release();
+        }
+    }
+
+    fn assert_render_matches_full_fill(
+        case: &str,
+        w: u32,
+        h: u32,
+        pages: &[Page<'_>],
+        selection: Option<ScreenRect>,
+        style: &Style,
+    ) {
+        let mut got = Frame::new(w, h);
+        let mut want = Frame::new(w, h);
+        render(&mut got, pages, selection, style);
+        render_full_fill_reference(&mut want, pages, selection, style);
+        assert_eq!(got.pixels(), want.pixels(), "{case} ({w}x{h})");
+    }
+
+    #[test]
+    fn render_matches_full_fill_across_layouts_and_overlays() {
+        let style = Style { background: [17, 29, 43], ..Style::default() };
+        let img_a = noisy_alpha(50, 40);
+        let img_b = noisy_alpha(30, 50);
+        let opaque = Picture::new(&img_a, false);
+        let alpha = Picture::new(&img_a, true);
+        let second = Picture::new(&img_b, true);
+        let id_uv = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+
+        // opaque full-bleed
+        let full = ScreenRect { x: 0.0, y: 0.0, width: 64.0, height: 48.0 };
+        let page = Page { picture: &opaque, uv: id_uv, adjusts: &[], dest: full };
+        assert_render_matches_full_fill("opaque full-bleed", 64, 48, &[page], None, &style);
+
+        // letterboxed
+        let letter = ScreenRect { x: 6.0, y: 5.0, width: 40.0, height: 30.0 };
+        let page = Page { picture: &opaque, uv: id_uv, adjusts: &[], dest: letter };
+        assert_render_matches_full_fill("opaque letterboxed", 64, 48, &[page], None, &style);
+
+        // alpha, full-bleed and letterboxed
+        let page = Page { picture: &alpha, uv: id_uv, adjusts: &[], dest: full };
+        assert_render_matches_full_fill("alpha full-bleed", 64, 48, &[page], None, &style);
+        let page = Page { picture: &alpha, uv: id_uv, adjusts: &[], dest: letter };
+        assert_render_matches_full_fill("alpha letterboxed", 64, 48, &[page], None, &style);
+
+        // all 8 EXIF orientations, with an odd-sized destination away from the edges
+        let dest = ScreenRect { x: 3.0, y: 2.0, width: 55.0, height: 43.0 };
+        for o in Orientation::ALL {
+            let g = Geometry::new((50, 40), o, &[]);
+            let page = Page { picture: &alpha, uv: g.display_to_stored_uv(), adjusts: &[], dest };
+            assert_render_matches_full_fill(&format!("rotated {o:?}"), 61, 47, &[page], None, &style);
+        }
+
+        // selection dimming, opaque and alpha, full-bleed and letterboxed
+        let sel = ScreenRect { x: 10.0, y: 8.0, width: 20.0, height: 17.0 };
+        let page = Page { picture: &opaque, uv: id_uv, adjusts: &[], dest: full };
+        assert_render_matches_full_fill("opaque dimmed", 64, 48, &[page], Some(sel), &style);
+        let page = Page { picture: &alpha, uv: id_uv, adjusts: &[], dest: letter };
+        assert_render_matches_full_fill("alpha dimmed", 64, 48, &[page], Some(sel), &style);
+
+        // two-page spread: full coverage and with a gap between the pages
+        let left = ScreenRect { x: 0.0, y: 0.0, width: 32.0, height: 48.0 };
+        let right = ScreenRect { x: 32.0, y: 0.0, width: 32.0, height: 48.0 };
+        let pages = [
+            Page { picture: &opaque, uv: id_uv, adjusts: &[], dest: left },
+            Page { picture: &second, uv: id_uv, adjusts: &[], dest: right },
+        ];
+        assert_render_matches_full_fill("two-page spread", 64, 48, &pages, None, &style);
+        let left_gap = ScreenRect { x: 0.0, y: 0.0, width: 30.0, height: 48.0 };
+        let right_gap = ScreenRect { x: 34.0, y: 0.0, width: 30.0, height: 48.0 };
+        let pages = [
+            Page { picture: &opaque, uv: id_uv, adjusts: &[], dest: left_gap },
+            Page { picture: &alpha, uv: id_uv, adjusts: &[], dest: right_gap },
+        ];
+        assert_render_matches_full_fill("two-page spread with gap", 64, 48, &pages, Some(sel), &style);
+
+        // off-screen, zero-sized and degenerate pages leave the background untouched
+        let off = ScreenRect { x: -100.0, y: -100.0, width: 20.0, height: 20.0 };
+        let zero = ScreenRect { x: 10.0, y: 10.0, width: 0.0, height: 20.0 };
+        let pages = [
+            Page { picture: &opaque, uv: id_uv, adjusts: &[], dest: off },
+            Page { picture: &alpha, uv: id_uv, adjusts: &[], dest: zero },
+        ];
+        assert_render_matches_full_fill("offscreen pages", 64, 48, &pages, None, &style);
+
+        // tiny and odd frames
+        for (w, h) in [(1u32, 1u32), (3, 5), (5, 3)] {
+            let dest = ScreenRect { x: 0.0, y: 0.0, width: w as f64, height: h as f64 };
+            let page = Page { picture: &alpha, uv: id_uv, adjusts: &[], dest };
+            assert_render_matches_full_fill("tiny", w, h, &[page], None, &style);
+        }
+    }
+
+    #[test]
+    fn resized_frames_reuse_capacity_and_match_full_fill() {
+        let img = noisy_alpha(50, 40);
+        let pic = Picture::new(&img, true);
+        let id_uv = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let style = Style { background: [3, 7, 11], ..Style::default() };
+        let mut got = Frame::new(10, 10);
+        for (w, h) in [(64u32, 48u32), (63, 47), (1, 1), (3, 5), (64, 48), (64, 50), (65, 48), (32, 24)] {
+            got.resize(w, h);
+            let mut want = Frame::new(w, h);
+            let dest = ScreenRect { x: 0.0, y: 0.0, width: w as f64, height: h as f64 };
+            let page = Page { picture: &pic, uv: id_uv, adjusts: &[], dest };
+            render(&mut got, std::slice::from_ref(&page), None, &style);
+            render_full_fill_reference(&mut want, std::slice::from_ref(&page), None, &style);
+            assert_eq!(got.pixels(), want.pixels(), "resized to {w}x{h}");
+        }
+
+        // oscillating the size by one pixel keeps the allocation (no new page faults)
+        let mut f = Frame::new(64, 48);
+        f.resize(65, 48);
+        let ptr = f.pixels.as_ptr();
+        for (w, h) in [(64, 48), (65, 48), (64, 48), (65, 48)] {
+            f.resize(w, h);
+            assert_eq!(f.pixels.as_ptr(), ptr, "allocation reused at {w}x{h}");
+        }
+        // growing far past the frame releases the oversized allocation on the next shrink
+        f.resize(5000, 5000);
+        assert_eq!(f.pixels().len(), 25_000_000);
+        f.resize(32, 24);
+        assert!(f.pixels.capacity() <= 32 * 24 * 4, "oversized capacity released: {}", f.pixels.capacity());
+    }
+
+    #[test]
+    fn hdr_fill_skips_only_pages_with_gains() {
+        let pic = bright_right_half(8, 4, 200, 4.0, 4.0);
+        let plain =
+            Picture::new(&ImageBuf::new(8, 4, PixelFormat::Rgba8, [100, 110, 120, 255].repeat(32)).unwrap(), false);
+        let g = Geometry::new((8, 4), Orientation::Normal, &[]);
+        let target = HdrTarget { headroom: 8.0, sdr_white: 1.0 };
+        let style = Style { background: [255, 0, 0], ..Style::default() };
+        for (name, pages) in [
+            (
+                "gain page covering part",
+                vec![Page {
+                    picture: &pic,
+                    uv: g.display_to_stored_uv(),
+                    adjusts: &[],
+                    dest: ScreenRect { x: 2.0, y: 1.0, width: 4.0, height: 2.0 },
+                }],
+            ),
+            (
+                "gain and plain page",
+                vec![
+                    Page {
+                        picture: &plain,
+                        uv: g.display_to_stored_uv(),
+                        adjusts: &[],
+                        dest: ScreenRect { x: 0.0, y: 0.0, width: 4.0, height: 4.0 },
+                    },
+                    Page {
+                        picture: &pic,
+                        uv: g.display_to_stored_uv(),
+                        adjusts: &[],
+                        dest: ScreenRect { x: 4.0, y: 0.0, width: 4.0, height: 4.0 },
+                    },
+                ],
+            ),
+        ] {
+            let mut got = Frame::new(8, 4);
+            let mut want = Frame::new(8, 4);
+            got.set_hdr(Some(target));
+            want.set_hdr(Some(target));
+            render(&mut got, &pages, None, &style);
+            render_full_fill_reference(&mut want, &pages, None, &style);
+            assert_eq!(got.pixels(), want.pixels(), "{name}: 8-bit frame");
+            assert_eq!(got.hdr.as_ref().unwrap().pixels, want.hdr.as_ref().unwrap().pixels, "{name}: HDR layer");
+        }
     }
 }

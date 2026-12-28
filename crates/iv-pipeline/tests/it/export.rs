@@ -2,6 +2,7 @@
 
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use image::{DynamicImage, ImageEncoder, ImageFormat, Rgba, RgbaImage};
 use iv_codec::encode::{EncodeOptions, Encoders};
@@ -859,4 +860,230 @@ fn pixel_ops_cutout_trim_and_brush_export_with_alpha() {
     assert_eq!(saved.image.data()[3], 0);
     let mid = (8 * 16 + 8) * 4;
     assert_eq!(&saved.image.data()[mid..mid + 4], &[210, 30, 120, 255]);
+}
+
+fn solid_frame(w: u32, h: u32, i: u8) -> RgbaImage {
+    RgbaImage::from_pixel(w, h, Rgba([i.wrapping_mul(37), i.wrapping_mul(71), i.wrapping_mul(19), 255]))
+}
+
+fn gif_animation(frames: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+        enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+        for i in 0..frames {
+            enc.encode_frame(image::Frame::new(solid_frame(4, 4, i as u8))).unwrap();
+        }
+    }
+    out
+}
+
+fn le24(v: u32) -> [u8; 3] {
+    let b = v.to_le_bytes();
+    [b[0], b[1], b[2]]
+}
+
+fn riff_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut c = tag.to_vec();
+    c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    c.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        c.push(0);
+    }
+    c
+}
+
+fn webp_animation(frames: usize) -> Vec<u8> {
+    let (w, h) = (4u32, 4u32);
+    let mut body = b"WEBP".to_vec();
+    let mut vp8x = vec![0x02 | 0x10, 0, 0, 0];
+    vp8x.extend_from_slice(&le24(w - 1));
+    vp8x.extend_from_slice(&le24(h - 1));
+    body.extend(riff_chunk(b"VP8X", &vp8x));
+    body.extend(riff_chunk(b"ANIM", &[0; 6]));
+    for i in 0..frames {
+        let mut still = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(solid_frame(w, h, i as u8)).write_to(&mut still, ImageFormat::WebP).unwrap();
+        let still = still.into_inner();
+        let mut anmf = Vec::new();
+        anmf.extend_from_slice(&le24(0));
+        anmf.extend_from_slice(&le24(0));
+        anmf.extend_from_slice(&le24(w - 1));
+        anmf.extend_from_slice(&le24(h - 1));
+        anmf.extend_from_slice(&le24(50));
+        anmf.push(0b10);
+        anmf.extend_from_slice(&still[12..]);
+        body.extend(riff_chunk(b"ANMF", &anmf));
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+fn apng_animation(frames: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, 4, 4);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_animated(frames as u32, 0).unwrap();
+        let mut writer = enc.write_header().unwrap();
+        for i in 0..frames {
+            writer.set_frame_delay(50, 1000).unwrap();
+            writer.write_image_data(solid_frame(4, 4, i as u8).as_raw()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    out
+}
+
+#[test]
+fn animated_containers_report_exact_dropped_frames_and_first_frame_pixels() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&str, Vec<u8>, usize); 6] = [
+        ("three.gif", gif_animation(3), 3),
+        ("three.webp", webp_animation(3), 3),
+        ("three.png", apng_animation(3), 3),
+        ("one.gif", gif_animation(1), 1),
+        ("one.webp", webp_animation(1), 1),
+        ("one.png", apng_animation(1), 1),
+    ];
+    let reg = default_registry();
+    for (name, bytes, frames) in cases {
+        let src = write(dir.path(), name, &bytes);
+        let dest = dir.path().join(format!("{name}.out.png"));
+        let outcome = run(&request(&src, &dest, FormatId::Png, vec![]));
+        let ExportOutcome::Encoded { dropped_frames, .. } = outcome else { panic!("{name}: {outcome:?}") };
+        assert_eq!(dropped_frames, frames.saturating_sub(1), "{name}: dropped frames");
+        let full = reg.decode_unmanaged(&Source::from_path(&src), &CancelToken::never()).unwrap();
+        let out = reg.decode_unmanaged(&Source::from_path(&dest), &CancelToken::never()).unwrap();
+        assert_eq!(out.image.data(), full.image.data(), "{name}: exported pixels are frame 0");
+    }
+}
+
+struct CancelAfterDecode {
+    token: CancelToken,
+    info: iv_codec::DecoderInfo,
+}
+
+impl CancelAfterDecode {
+    fn new(token: CancelToken) -> Self {
+        Self {
+            token,
+            info: iv_codec::DecoderInfo {
+                id: "test-cancel-after-decode",
+                name: "test cancel after decode",
+                formats: &[FormatId::Png],
+                priority: 1000,
+            },
+        }
+    }
+}
+
+impl iv_codec::Decoder for CancelAfterDecode {
+    fn info(&self) -> &iv_codec::DecoderInfo {
+        &self.info
+    }
+
+    fn probe(&self, _src: &Source, _format: FormatId) -> iv_core::Result<iv_core::ImageInfo> {
+        Ok(iv_core::ImageInfo {
+            format: FormatId::Png,
+            codec: self.info.id,
+            width: 4,
+            height: 4,
+            frame_count: Some(1),
+            has_alpha: false,
+            bits_per_channel: 8,
+            orientation: Orientation::Normal,
+            icc_profile: None,
+            exif: None,
+        })
+    }
+
+    fn decode(&self, src: &Source, format: FormatId, _cancel: &CancelToken) -> iv_core::Result<iv_codec::Decoded> {
+        self.token.cancel();
+        let image = iv_core::ImageBuf::new(4, 4, iv_core::PixelFormat::Rgba8, vec![255; 4 * 4 * 4]).unwrap();
+        Ok(iv_codec::Decoded::still(self.probe(src, format)?, image))
+    }
+}
+
+struct CancelInEncode {
+    token: CancelToken,
+    info: iv_codec::encode::EncoderInfo,
+}
+
+impl CancelInEncode {
+    fn new(token: CancelToken) -> Self {
+        Self {
+            token,
+            info: iv_codec::encode::EncoderInfo {
+                id: "test-cancel-in-encode",
+                format: FormatId::Png,
+                supports_alpha: true,
+                supports_16bit: false,
+                lossy: false,
+                embeds_icc: true,
+            },
+        }
+    }
+}
+
+impl iv_codec::encode::Encoder for CancelInEncode {
+    fn info(&self) -> &iv_codec::encode::EncoderInfo {
+        &self.info
+    }
+
+    fn options(&self) -> &'static [iv_codec::encode::OptionSpec] {
+        &[]
+    }
+
+    fn encode(
+        &self,
+        _img: &image::DynamicImage,
+        _opts: &EncodeOptions,
+        _meta: &iv_codec::encode::Metadata,
+    ) -> iv_core::Result<Vec<u8>> {
+        self.token.cancel();
+        Ok(vec![1, 2, 3])
+    }
+}
+
+#[test]
+fn cancelled_encode_stops_before_decode_after_decode_and_during_encode() {
+    use iv_pipeline::export::encode_cancellable;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = write(dir.path(), "p.png", &encode(&pattern(), ImageFormat::Png));
+
+    // cancelled before anything is read: no source is opened at all
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let missing = dir.path().join("missing.png");
+    let req = request(&missing, &dir.path().join("out.png"), FormatId::Png, vec![]);
+    let err = encode_cancellable(&default_registry(), &Encoders::default(), &req, &cancelled).unwrap_err();
+    assert!(matches!(err, iv_core::Error::Cancelled), "{err:?}");
+
+    // cancelled at the end of the decode: stopped before edits and encoding
+    let token = CancelToken::new();
+    let mut reg = default_registry();
+    reg.register(Arc::new(CancelAfterDecode::new(token.clone())));
+    let req = request(&src, &dir.path().join("out.png"), FormatId::Png, vec![Op::rotate_cw()]);
+    let err = encode_cancellable(&reg, &Encoders::default(), &req, &token).unwrap_err();
+    assert!(matches!(err, iv_core::Error::Cancelled), "{err:?}");
+    assert!(!dir.path().join("out.png").exists());
+
+    // cancelled during the encoder call: the finished bytes are discarded as cancelled
+    let token = CancelToken::new();
+    let enc = Encoders::default().with_encoder(Arc::new(CancelInEncode::new(token.clone())));
+    let req = request(&src, &dir.path().join("out.png"), FormatId::Png, vec![]);
+    let err = encode_cancellable(&default_registry(), &enc, &req, &token).unwrap_err();
+    assert!(matches!(err, iv_core::Error::Cancelled), "{err:?}");
+
+    // the plain encode path still succeeds when nobody cancels
+    let req = request(&src, &dir.path().join("out.png"), FormatId::Png, vec![]);
+    let (bytes, outcome) =
+        encode_cancellable(&default_registry(), &Encoders::default(), &req, &CancelToken::new()).unwrap();
+    assert!(!bytes.is_empty());
+    assert!(matches!(outcome, ExportOutcome::Encoded { .. }));
 }

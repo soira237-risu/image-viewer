@@ -125,20 +125,29 @@ fn adjust_owned(img: ImageBuf, adjusts: &[Adjust]) -> Result<ImageBuf> {
             match img.try_into_vec() {
                 Ok(mut data) => {
                     data.par_chunks_mut(ROWS_OF * 4).for_each(|chunk| {
-                        for p in chunk.as_chunks_mut::<4>().0 {
-                            let [r, g, b] = table.map8([p[0], p[1], p[2]]);
-                            p[..3].copy_from_slice(&[r, g, b]);
-                        }
+                        table.apply_rgba8_slice(chunk.as_chunks_mut::<4>().0);
                     });
                     ImageBuf::new(w, h, f, data)
                 }
-                Err(img) => ImageBuf::with_samples::<u8>(w, h, f, |out| map_pixels(img.data(), out, |c| table.map8(c))),
+                Err(img) => ImageBuf::with_samples::<u8>(w, h, f, |out| {
+                    let src = img.data();
+                    out.par_chunks_mut(ROWS_OF * 4).zip(src.par_chunks(ROWS_OF * 4)).for_each(|(o, s)| {
+                        let op = o.as_chunks_mut::<4>().0;
+                        for (o, s) in op.iter_mut().zip(s.as_chunks::<4>().0) {
+                            *o = *s;
+                        }
+                        table.apply_rgba8_slice(op);
+                    });
+                }),
             }
         }
         PixelFormat::Rgba16 => {
             let table = ToneTable::new(adjusts, 65536).expect("not empty");
             ImageBuf::with_samples::<u16>(w, h, f, |out| {
-                map_pixels(bytemuck::cast_slice(img.data()), out, |c| table.map(c))
+                let src: &[u16] = bytemuck::cast_slice(img.data());
+                out.par_chunks_mut(ROWS_OF * 4).zip(src.par_chunks(ROWS_OF * 4)).for_each(|(o, s)| {
+                    table.apply_rgba16_slice(s.as_chunks::<4>().0, o.as_chunks_mut::<4>().0);
+                });
             })
         }
         PixelFormat::RgbaF32 => {
@@ -187,6 +196,20 @@ pub fn resumable(ops: &[Op], done: usize) -> bool {
     done <= ops.len() && (done == ops.len() || ops[done].needs_pixels() || (done > 0 && ops[done - 1].needs_pixels()))
 }
 
+/// Options for one replay pass.
+#[derive(Clone, Copy)]
+struct ReplayMode {
+    /// Keep the states before and after the last pixel-level edit so a later replay can resume.
+    checkpoints: bool,
+    /// Drop `restore_base` and stop transforming it unless a later stroke actually restores.
+    restore_only_when_needed: bool,
+}
+
+/// Whether `ops` contains a brush stroke that paints pixels back from the restore base.
+fn has_restore_brush(ops: &[Op]) -> bool {
+    ops.iter().any(|op| matches!(op, Op::Brush(stroke) if stroke.kind == BrushKind::Restore))
+}
+
 /// Applies `ops` in order to the state `from`, which is shown with `exif` (the stored image
 /// and its EXIF orientation, or a [`Stage`] of an earlier replay with
 /// [`Orientation::Normal`]).
@@ -195,8 +218,22 @@ pub fn resumable(ops: &[Op], done: usize) -> bool {
 /// samples; pixel-level edits (filters, free rotation, alpha trim, background removal, brush
 /// strokes) work on 8-bit pixels.
 pub fn replay(from: &Stage, exif: Orientation, ops: &[Op]) -> Result<Replayed> {
-    let mut cur = from.image.clone();
-    let mut restore_base = from.restore_base.clone();
+    replay_from(
+        from.image.clone(),
+        from.restore_base.clone(),
+        exif,
+        ops,
+        ReplayMode { checkpoints: true, restore_only_when_needed: false },
+    )
+}
+
+fn replay_from(
+    mut cur: ImageBuf,
+    mut restore_base: Option<ImageBuf>,
+    exif: Orientation,
+    ops: &[Op],
+    mode: ReplayMode,
+) -> Result<Replayed> {
     let mut pending_exif = exif;
     let mut checkpoints: Vec<(usize, Stage)> = Vec::new();
     let mut i = 0;
@@ -212,18 +249,28 @@ pub fn replay(from: &Stage, exif: Orientation, ops: &[Op]) -> Result<Replayed> {
             let g = Geometry::new((cur.width(), cur.height()), pending_exif, chunk);
             cur = render(&cur, &g)?;
             if let Some(base) = &restore_base {
-                // what was erased comes back as the image looks now: moved and toned with it
-                let bg = Geometry::new((base.width(), base.height()), pending_exif, chunk);
-                restore_base = Some(render(base, &bg)?);
+                if mode.restore_only_when_needed && !has_restore_brush(&ops[i..]) {
+                    restore_base = None;
+                } else {
+                    // what was erased comes back as the image looks now: moved and toned with it
+                    let bg = Geometry::new((base.width(), base.height()), pending_exif, chunk);
+                    restore_base = Some(render(base, &bg)?);
+                }
             }
             pending_exif = Orientation::Normal;
         }
         if i >= ops.len() {
             break;
         }
+        // Once the last restore brush has passed, the snapshot is not needed any more.
+        if mode.restore_only_when_needed && restore_base.is_some() && !has_restore_brush(&ops[i..]) {
+            restore_base = None;
+        }
         // only the last pixel-level edit's surroundings are kept: earlier ones are let go here
-        checkpoints.clear();
-        checkpoints.push((i, Stage { image: cur.clone(), restore_base: restore_base.clone() }));
+        if mode.checkpoints {
+            checkpoints.clear();
+            checkpoints.push((i, Stage { image: cur.clone(), restore_base: restore_base.clone() }));
+        }
         match &ops[i] {
             Op::RotateFree { degrees, auto_crop } => {
                 cur = filters::rotate_free(&cur, *degrees, *auto_crop)?;
@@ -232,8 +279,9 @@ pub fn replay(from: &Stage, exif: Orientation, ops: &[Op]) -> Result<Replayed> {
                 }
             }
             Op::TrimAlpha { threshold } => {
-                if let Some(rect) = filters::trim_alpha_rect(&cur, *threshold)? {
-                    cur = crop(&filters::to_rgba8(&cur)?, rect)?;
+                let rgba = filters::to_rgba8(&cur)?;
+                if let Some(rect) = filters::trim_alpha_rect_rgba(&rgba, *threshold)? {
+                    cur = crop(&rgba, rect)?;
                     // the restore base is cut to the same rectangle, so it still lines up
                     if let Some(base) = &restore_base {
                         restore_base = Some(crop(base, rect)?);
@@ -247,33 +295,42 @@ pub fn replay(from: &Stage, exif: Orientation, ops: &[Op]) -> Result<Replayed> {
                 cur = filters::gaussian_blur(&cur, *radius)?;
             }
             Op::RemoveBgBorder { tolerance, feather, decontaminate } => {
-                if restore_base.is_none() {
+                if restore_base.is_none() && (!mode.restore_only_when_needed || has_restore_brush(&ops[i + 1..])) {
                     restore_base = Some(filters::to_rgba8(&cur)?);
                 }
                 cur = cutout::remove_bg_border(&cur, *tolerance, *feather, *decontaminate)?;
             }
             Op::MagicWandErase { x, y, tolerance, contiguous, feather, decontaminate } => {
-                if restore_base.is_none() {
+                if restore_base.is_none() && (!mode.restore_only_when_needed || has_restore_brush(&ops[i + 1..])) {
                     restore_base = Some(filters::to_rgba8(&cur)?);
                 }
                 cur = cutout::magic_wand_erase(&cur, *x, *y, *tolerance, *contiguous, *feather, *decontaminate)?;
             }
             Op::Brush(stroke) => {
-                if stroke.kind == BrushKind::Erase && restore_base.is_none() {
+                if stroke.kind == BrushKind::Erase
+                    && restore_base.is_none()
+                    && (!mode.restore_only_when_needed || has_restore_brush(&ops[i + 1..]))
+                {
                     restore_base = Some(filters::to_rgba8(&cur)?);
                 }
-                cur = brush::apply_stroke(&cur, stroke, restore_base.as_ref())?;
+                cur = brush::apply_stroke_owned(cur, stroke, restore_base.as_ref())?;
             }
             Op::Orient(_) | Op::Crop(_) | Op::Resize { .. } | Op::Adjust(_) => unreachable!(),
         }
         i += 1;
-        checkpoints.push((i, Stage { image: cur.clone(), restore_base: restore_base.clone() }));
+        if mode.checkpoints {
+            checkpoints.push((i, Stage { image: cur.clone(), restore_base: restore_base.clone() }));
+        }
     }
     if pending_exif != Orientation::Normal {
         // no edits at all: the orientation is still to be baked in
         cur = orient(&cur, pending_exif)?;
         if let Some(base) = &restore_base {
-            restore_base = Some(orient(base, pending_exif)?);
+            if mode.restore_only_when_needed && !has_restore_brush(ops) {
+                restore_base = None;
+            } else {
+                restore_base = Some(orient(base, pending_exif)?);
+            }
         }
     }
     Ok(Replayed { end: Stage { image: cur, restore_base }, checkpoints })
@@ -286,13 +343,24 @@ pub fn replay(from: &Stage, exif: Orientation, ops: &[Op]) -> Result<Replayed> {
 /// Returns `(edited, restore_base)` where `restore_base` is the pre-erase snapshot aligned with
 /// the current image size (for [`BrushKind::Restore`] live painting).
 pub fn apply_ops_with_restore(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> Result<(ImageBuf, Option<ImageBuf>)> {
-    let done = replay(&Stage { image: img.clone(), restore_base: None }, exif, ops)?;
+    let done =
+        replay_from(img.clone(), None, exif, ops, ReplayMode { checkpoints: false, restore_only_when_needed: false })?;
     Ok((done.end.image, done.end.restore_base))
 }
 
 /// Applies `ops` to `img` in order (both geometry/tone and pixel operations).
 pub fn apply_ops(img: &ImageBuf, exif: Orientation, ops: &[Op]) -> Result<ImageBuf> {
-    apply_ops_with_restore(img, exif, ops).map(|(img, _)| img)
+    let done =
+        replay_from(img.clone(), None, exif, ops, ReplayMode { checkpoints: false, restore_only_when_needed: true })?;
+    Ok(done.end.image)
+}
+
+/// [`apply_ops`] consuming an owned image: when its buffer is not shared (as in an export
+/// pipeline) pixel edits such as brush strokes mutate it in place without copying the whole
+/// image first.
+pub fn apply_ops_owned(img: ImageBuf, exif: Orientation, ops: &[Op]) -> Result<ImageBuf> {
+    let done = replay_from(img, None, exif, ops, ReplayMode { checkpoints: false, restore_only_when_needed: true })?;
+    Ok(done.end.image)
 }
 
 #[cfg(test)]
@@ -428,6 +496,75 @@ mod tests {
         {
             let want = fold([s[0], s[1], s[2]]);
             assert_eq!(*o, [want[0], want[1], want[2], s[3]]);
+        }
+    }
+
+    /// In-place and shared-buffer adjustment paths agree bit-for-bit for direct tables,
+    /// mixed-channel chains, extreme values and 16-bit tables, and keep alpha untouched.
+    #[test]
+    fn adjust_slice_paths_match_the_per_pixel_fold() {
+        let chains = [
+            vec![Adjust::default()],
+            vec![Adjust { brightness: 0.2, ..Default::default() }],
+            vec![Adjust { brightness: -0.35, contrast: 0.75, gamma: 0.1, saturation: 0.6, temperature: -0.8 }],
+            vec![
+                Adjust { brightness: 0.05, contrast: -0.2, gamma: 5.0, ..Default::default() },
+                Adjust { saturation: 0.7, temperature: 0.4, ..Default::default() },
+                Adjust { brightness: -0.1, contrast: 0.3, gamma: 0.6, saturation: -0.5, ..Default::default() },
+            ],
+            vec![
+                Adjust { brightness: 0.1, contrast: 0.2, gamma: 1.3, saturation: 0.2, temperature: 0.15 },
+                Adjust { brightness: -0.2, contrast: 0.1, gamma: 1.7, ..Default::default() },
+            ],
+        ];
+        let n = 70_000u32;
+        let data: Vec<u8> = (0..n)
+            .flat_map(|i| {
+                let edge = i < 256;
+                let r = if edge { i as u8 } else { (i % 251) as u8 };
+                let g = if edge { 255 - i as u8 } else { (i % 256) as u8 };
+                let b = if edge { (i / 2) as u8 } else { (i / 300) as u8 };
+                [r, g, b, (i % 253) as u8]
+            })
+            .collect();
+        let fold = |rgb: [f32; 3], chain: &[Adjust]| chain.iter().fold(rgb, |c, a| a.apply(c));
+        for chain in &chains {
+            let img = ImageBuf::new(n, 1, PixelFormat::Rgba8, data.clone()).unwrap();
+            let shared = adjust(&img, chain).unwrap();
+            let owned = adjust_owned(ImageBuf::new(n, 1, PixelFormat::Rgba8, data.clone()).unwrap(), chain).unwrap();
+            assert_eq!(shared.data(), owned.data(), "{chain:?}");
+            for (i, (o, s)) in shared.data().as_chunks::<4>().0.iter().zip(data.as_chunks::<4>().0.iter()).enumerate() {
+                if i % 97 != 0 && i >= 256 {
+                    continue;
+                }
+                let want = fold([s[0], s[1], s[2]].map(|c| c as f32 / 255.0), chain).map(|c| (c * 255.0).round() as u8);
+                assert_eq!(*o, [want[0], want[1], want[2], s[3]], "{chain:?} at {i}");
+            }
+        }
+        let deep: Vec<u16> = (0..n * 4).map(|i| (i * 7919 % 65536) as u16).collect();
+        for chain in &chains[1..4] {
+            let img16 = ImageBuf::new(n, 1, PixelFormat::Rgba16, bytemuck::cast_slice(&deep).to_vec()).unwrap();
+            let shared = adjust(&img16, chain).unwrap();
+            let owned = adjust_owned(
+                ImageBuf::new(n, 1, PixelFormat::Rgba16, bytemuck::cast_slice(&deep).to_vec()).unwrap(),
+                chain,
+            )
+            .unwrap();
+            assert_eq!(shared.data(), owned.data(), "{chain:?}");
+            for (i, (o, s)) in bytemuck::cast_slice::<u8, u16>(shared.data())
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(deep.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                if i % 997 != 0 {
+                    continue;
+                }
+                let want =
+                    fold([s[0], s[1], s[2]].map(|c| c as f32 / 65535.0), chain).map(|c| (c * 65535.0).round() as u16);
+                assert_eq!(*o, [want[0], want[1], want[2], s[3]], "{chain:?} at {i}");
+            }
         }
     }
 
@@ -585,5 +722,201 @@ mod tests {
         // Restoring (1,1) keeps top-left corner opaque while right/bottom margins are trimmed!
         assert!(out.width() < 32 && out.height() < 32, "trimmed margins: {}x{}", out.width(), out.height());
         assert_eq!(out.data()[3], 255, "restored pixel survived trim");
+    }
+
+    /// `apply_ops` (no checkpoints, restore base only when a later restore needs it),
+    /// `apply_ops_with_restore`, and `replay` must agree bit for bit, including a restore brush
+    /// after cutout/free-rotation/tone edits and restores that precede any eraser.
+    #[test]
+    fn apply_ops_variants_and_replay_agree_bit_for_bit() {
+        use std::sync::Arc;
+        let img = subject(96, 80);
+        let stroke = |kind, points: &[(f32, f32)]| {
+            Op::Brush(Arc::new(crate::BrushStroke { kind, radius: 6.0, hardness: 0.4, points: points.to_vec() }))
+        };
+        let stacks: Vec<Vec<Op>> = vec![
+            // cutout + geometry/tone + brushes with no Restore brush anywhere
+            vec![
+                Op::RemoveBgBorder { tolerance: 12, feather: 1, decontaminate: true },
+                Op::RotateFree { degrees: 2.5, auto_crop: false },
+                Op::Orient(Orientation::Rotate90),
+                Op::Resize { width: 70, height: 55 },
+                Op::Adjust(Adjust { brightness: 0.1, contrast: 0.2, saturation: 0.2, ..Default::default() }),
+                stroke(BrushKind::Erase, &[(8.0, 8.0), (30.0, 20.0)]),
+                stroke(BrushKind::Mosaic { block: 8 }, &[(15.0, 10.0), (20.0, 25.0)]),
+                stroke(BrushKind::Blur { radius: 2.5 }, &[(40.0, 30.0), (50.0, 35.0)]),
+            ],
+            // Restore after cutout + RotateFree + tone geometry; then more geometry after it
+            vec![
+                Op::RemoveBgBorder { tolerance: 12, feather: 1, decontaminate: true },
+                Op::RotateFree { degrees: 2.0, auto_crop: false },
+                Op::Adjust(Adjust { saturation: 0.2, brightness: 0.05, ..Default::default() }),
+                stroke(BrushKind::Erase, &[(20.0, 20.0), (40.0, 30.0)]),
+                stroke(BrushKind::Restore, &[(25.0, 22.0), (30.0, 28.0)]),
+                Op::Orient(Orientation::FlipH),
+                Op::Adjust(Adjust { gamma: 1.4, ..Default::default() }),
+            ],
+            // Restore before any eraser/cutout, then an eraser after the last restore
+            vec![
+                stroke(BrushKind::Restore, &[(10.0, 10.0), (20.0, 15.0)]),
+                stroke(BrushKind::Erase, &[(12.0, 12.0), (18.0, 14.0)]),
+                Op::RemoveBgBorder { tolerance: 12, feather: 0, decontaminate: false },
+                stroke(BrushKind::Mosaic { block: 5 }, &[(20.0, 20.0)]),
+            ],
+            // multiple erases and restores in a row, interleaved with tile-boundary coordinates
+            vec![
+                stroke(BrushKind::Erase, &[(5.0, 5.0), (70.0, 60.0)]),
+                stroke(BrushKind::Restore, &[(10.0, 10.0), (40.0, 30.0)]),
+                Op::Blur { radius: 1.2 },
+                stroke(BrushKind::Erase, &[(64.0, 64.0)]),
+                stroke(BrushKind::Restore, &[(64.0, 64.0), (60.0, 50.0)]),
+                Op::Sharpen { amount: 0.5 },
+                stroke(BrushKind::Blur { radius: 2.0 }, &[(30.0, 30.0), (35.0, 35.0)]),
+            ],
+        ];
+        let start = |img: &ImageBuf| Stage { image: img.clone(), restore_base: None };
+        for exif in [Orientation::Normal, Orientation::Rotate90] {
+            for (n, ops) in stacks.iter().enumerate() {
+                let plain = apply_ops(&img, exif, ops).unwrap();
+                let (with_image, with_base) = apply_ops_with_restore(&img, exif, ops).unwrap();
+                let replayed = replay(&start(&img), exif, ops).unwrap();
+                assert!(plain.data() == with_image.data(), "stack {n} exif {exif:?}: apply_ops differs");
+                assert!(plain.data() == replayed.end.image.data(), "stack {n} exif {exif:?}: replay differs");
+                let pixels = |b: &Option<ImageBuf>| b.as_ref().map(|i| (i.width(), i.height(), i.data().to_vec()));
+                assert_eq!(
+                    pixels(&with_base),
+                    pixels(&replayed.end.restore_base),
+                    "stack {n} exif {exif:?}: restore base differs"
+                );
+            }
+        }
+    }
+
+    /// Restoring pixels after a cutout, free rotation and tone edit must still use the transformed
+    /// pre-erase image, while skipping the unused restore base must not change any output pixel.
+    #[test]
+    fn restore_after_cutout_rotate_and_adjust_matches_the_reference() {
+        use std::sync::Arc;
+        let img = subject(128, 96);
+        let ops = vec![
+            Op::RemoveBgBorder { tolerance: 12, feather: 1, decontaminate: true },
+            Op::RotateFree { degrees: 3.0, auto_crop: false },
+            Op::Adjust(Adjust { saturation: 0.25, brightness: 0.05, gamma: 1.1, ..Default::default() }),
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Erase,
+                radius: 12.0,
+                hardness: 0.8,
+                points: vec![(30.0, 30.0), (70.0, 50.0)],
+            })),
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Restore,
+                radius: 14.0,
+                hardness: 0.7,
+                points: vec![(35.0, 32.0), (65.0, 48.0)],
+            })),
+        ];
+        let plain = apply_ops(&img, Orientation::Normal, &ops).unwrap();
+        let (with_image, with_base) = apply_ops_with_restore(&img, Orientation::Normal, &ops).unwrap();
+        let reference = replay(&Stage { image: img.clone(), restore_base: None }, Orientation::Normal, &ops).unwrap();
+        assert!(plain.data() == with_image.data());
+        assert!(plain.data() == reference.end.image.data());
+        assert!(with_base.is_some(), "a restore brush needs the restore base");
+        assert_eq!(
+            with_base.as_ref().map(|b| b.data().to_vec()),
+            reference.end.restore_base.as_ref().map(|b| b.data().to_vec())
+        );
+    }
+
+    /// Checkpoints keep the pixels from before an in-place stroke: a later stroke never mutates
+    /// a state saved for undo/resume, and continuing from every checkpoint matches a full replay.
+    #[test]
+    fn replay_checkpoints_are_unchanged_by_in_place_strokes() {
+        use std::sync::Arc;
+        let img = subject(80, 64);
+        let ops = vec![
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Erase,
+                radius: 8.0,
+                hardness: 0.7,
+                points: vec![(20.0, 20.0), (50.0, 30.0)],
+            })),
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Erase,
+                radius: 8.0,
+                hardness: 0.7,
+                points: vec![(40.0, 40.0), (60.0, 50.0)],
+            })),
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Restore,
+                radius: 8.0,
+                hardness: 0.7,
+                points: vec![(20.0, 20.0)],
+            })),
+        ];
+        let start = Stage { image: img.clone(), restore_base: None };
+        let done = replay(&start, Orientation::Normal, &ops).unwrap();
+        // only the last pixel-level edit's surroundings are kept: before and after the restore
+        assert_eq!(done.checkpoints.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![2, 3]);
+        let before_last = replay(&start, Orientation::Normal, &ops[..2]).unwrap().end.image;
+        assert!(done.checkpoints[0].1.image.data() == before_last.data());
+        assert!(done.checkpoints[1].1.image.data() == done.end.image.data());
+        // the saved state before the last stroke still has its pixels after the stroke is replayed
+        assert!(done.checkpoints[0].1.image.data() != done.end.image.data());
+        let pixels = |i: &ImageBuf| (i.width(), i.height(), i.data().to_vec());
+        assert_eq!(pixels(&done.checkpoints[0].1.image), pixels(&before_last));
+        for (done_n, stage) in done.checkpoints.iter().cloned().chain([(ops.len(), done.end)]) {
+            for target in done_n..=ops.len() {
+                if !resumable(&ops[..target], done_n) {
+                    continue;
+                }
+                let resumed = replay(&stage, Orientation::Normal, &ops[done_n..target]).unwrap();
+                let direct = replay(&start, Orientation::Normal, &ops[..target]).unwrap();
+                let pixels = |i: &ImageBuf| (i.width(), i.height(), i.data().to_vec());
+                assert!(pixels(&resumed.end.image) == pixels(&direct.end.image));
+                assert_eq!(resumed.end.restore_base.as_ref().map(pixels), direct.end.restore_base.as_ref().map(pixels));
+            }
+        }
+    }
+
+    /// The owned replay path used by export mutates a unique image in place for a brush stack
+    /// with no copy, while producing the same pixels as `apply_ops`.
+    #[test]
+    fn apply_ops_owned_reuses_a_unique_buffer_and_matches_apply_ops() {
+        use std::sync::Arc;
+        let ops = vec![
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Erase,
+                radius: 8.0,
+                hardness: 0.5,
+                points: vec![(10.0, 10.0), (40.0, 25.0)],
+            })),
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Mosaic { block: 6 },
+                radius: 9.0,
+                hardness: 0.5,
+                points: vec![(20.0, 20.0)],
+            })),
+            Op::Brush(Arc::new(crate::BrushStroke {
+                kind: BrushKind::Blur { radius: 2.0 },
+                radius: 9.0,
+                hardness: 0.5,
+                points: vec![(30.0, 30.0), (50.0, 40.0)],
+            })),
+        ];
+        let img = subject(80, 64);
+        let expected = apply_ops(&img, Orientation::Normal, &ops).unwrap();
+        let ptr = img.data().as_ptr();
+        let out = apply_ops_owned(img, Orientation::Normal, &ops).unwrap();
+        assert_eq!(out.data().as_ptr(), ptr, "unique image must be edited in place");
+        assert!(out.data() == expected.data(), "owned path pixels differ from apply_ops");
+
+        // a shared image is copied once and never mutated behind the other owner
+        let shared_img = subject(80, 64);
+        let before = shared_img.data().to_vec();
+        let other = shared_img.clone();
+        let out = apply_ops_owned(shared_img, Orientation::Normal, &ops).unwrap();
+        assert!(out.data() != before.as_slice());
+        assert!(other.data() == before.as_slice());
+        assert!(out.data() == expected.data());
     }
 }

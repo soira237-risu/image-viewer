@@ -3,6 +3,8 @@
 
 mod builtin {
     pub mod avif;
+    pub(crate) mod avif_meta;
+    pub(crate) mod bmp;
     pub(crate) mod exif;
     pub(crate) mod heif;
     pub mod image_rs;
@@ -25,6 +27,7 @@ mod jxl_encode;
 pub mod metadata;
 mod registry;
 pub mod sniff;
+mod stream;
 pub(crate) mod ultrahdr;
 mod webp_container;
 
@@ -38,7 +41,7 @@ pub use builtin::svg::SvgDecoder;
 #[cfg(windows)]
 pub use builtin::wic::WicDecoder;
 pub use color::DisplayProfile;
-pub use decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo};
+pub use decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo, FirstFrame};
 pub use metadata::Metadata;
 pub use registry::{Identified, Registry};
 

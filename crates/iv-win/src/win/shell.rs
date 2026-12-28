@@ -29,27 +29,209 @@ use crate::assoc::{self, Check, Removal, Value};
 use crate::clipboard;
 use crate::i18n::Strings;
 use crate::thumbs;
+use iv_core::{CancelToken, ImageBuf};
 
 /// One clipboard format and its bytes.
 pub enum Clip {
     Standard(u32, Vec<u8>),
     /// A format registered by name (`"PNG"`).
     Named(&'static str, Vec<u8>),
+    /// A format already in movable global memory, built on a worker thread: the UI thread
+    /// hands the block to the clipboard without copying it again.
+    Prepared(PreparedClip),
+}
+
+impl std::fmt::Debug for Clip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Clip::Standard(format, bytes) => write!(f, "Clip::Standard({format}, {} bytes)", bytes.len()),
+            Clip::Named(name, bytes) => write!(f, "Clip::Named({name}, {} bytes)", bytes.len()),
+            Clip::Prepared(p) => write!(f, "Clip::Prepared({:?}, {} bytes)", p.format, p.mem.len()),
+        }
+    }
+}
+
+/// A clipboard format whose bytes are already in [`GlobalMem`].
+pub struct PreparedClip {
+    format: ClipFormat,
+    mem: GlobalMem,
+}
+
+enum ClipFormat {
+    Standard(u32),
+    Named(&'static str),
+}
+
+impl std::fmt::Debug for ClipFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClipFormat::Standard(format) => write!(f, "Standard({format})"),
+            ClipFormat::Named(name) => write!(f, "Named({name})"),
+        }
+    }
+}
+
+impl Clip {
+    /// A standard format filled straight into clipboard memory (no intermediate `Vec`).
+    pub fn standard_with(format: u32, len: usize, write: impl FnOnce(&mut [u8])) -> Result<Self, String> {
+        Ok(Clip::Prepared(PreparedClip { format: ClipFormat::Standard(format), mem: GlobalMem::fill(len, write)? }))
+    }
+
+    /// A named format filled straight into clipboard memory (no intermediate `Vec`).
+    pub fn named_with(name: &'static str, len: usize, write: impl FnOnce(&mut [u8])) -> Result<Self, String> {
+        Ok(Clip::Prepared(PreparedClip { format: ClipFormat::Named(name), mem: GlobalMem::fill(len, write)? }))
+    }
+}
+
+/// A block of movable global memory the clipboard can take ownership of. It is freed on drop
+/// unless `SetClipboardData` took it, so a copy that is superseded, fails, or arrives after the
+/// window has closed leaks nothing.
+pub struct GlobalMem {
+    handle: Option<HGLOBAL>,
+    len: usize,
+}
+
+// SAFETY: an HGLOBAL is a process-wide handle to a block owned by exactly one GlobalMem at a
+// time; the worker that fills it and the UI thread that hands it on or frees it never touch it
+// at the same time.
+unsafe impl Send for GlobalMem {}
+
+#[cfg(test)]
+static LIVE_MEM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many blocks of [`GlobalMem`] the process currently owns (test only).
+#[cfg(test)]
+pub fn live_global_mem() -> usize {
+    LIVE_MEM.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Serializes tests that inspect [`live_global_mem`]: blocks are counted process-wide.
+#[cfg(test)]
+pub fn global_mem_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl std::fmt::Debug for GlobalMem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlobalMem").field("len", &self.len).field("owned", &self.handle.is_some()).finish()
+    }
+}
+
+impl GlobalMem {
+    /// Allocates `len` bytes (Windows requires a non-zero size) of moveable global memory and
+    /// fills it while locked. On any failure or panic the block is freed before returning.
+    pub fn fill(len: usize, write: impl FnOnce(&mut [u8])) -> Result<Self, String> {
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, len.max(1)).map_err(|e| e.message())?;
+            let mem = Self { handle: Some(handle), len };
+            #[cfg(test)]
+            LIVE_MEM.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let p = GlobalLock(handle);
+            if p.is_null() {
+                return Err("GlobalLock failed".into());
+            }
+            // unlock on drop (also when `write` panics), before `mem` frees the block
+            struct Unlock(HGLOBAL);
+            impl Drop for Unlock {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = GlobalUnlock(self.0);
+                    }
+                }
+            }
+            let _unlock = Unlock(handle);
+            let bytes = std::slice::from_raw_parts_mut(p.cast::<u8>(), len);
+            write(bytes);
+            Ok(mem)
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The handle to hand to `SetClipboardData` while this wrapper keeps ownership until then.
+    fn raw(&self) -> HGLOBAL {
+        self.handle.expect("GlobalMem is live until disowned")
+    }
+
+    /// The clipboard took the block: it is Windows' to free now, not ours.
+    fn disown(&mut self) {
+        self.handle = None;
+    }
+
+    #[cfg(test)]
+    fn with_bytes(&self, read: impl FnOnce(&[u8])) {
+        unsafe {
+            let p = GlobalLock(self.raw());
+            assert!(!p.is_null(), "GlobalLock failed");
+            read(std::slice::from_raw_parts(p.cast::<u8>(), self.len));
+            let _ = GlobalUnlock(self.raw());
+        }
+    }
+}
+
+impl Drop for GlobalMem {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            unsafe {
+                let _ = GlobalFree(Some(handle));
+            }
+            #[cfg(test)]
+            LIVE_MEM.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// The image on the clipboard as formats ready to hand over: `CF_DIB` (24-bit BGR blended over
+/// white), and when the image has transparency also `CF_DIBV5` and PNG. Each format is built
+/// straight into clipboard memory so this can run on a worker thread and the UI thread only
+/// puts the handles on the clipboard. `cancel` is checked between formats.
+pub fn image_clips(image: &ImageBuf, cancel: &CancelToken) -> iv_core::Result<(u32, u32, Vec<Clip>)> {
+    let (w, h) = (image.width(), image.height());
+    let rgba = image.to_rgba8();
+    let opaque = image.is_opaque();
+    cancel.check()?;
+    let too_large = || iv_core::Error::decode("clipboard", "the bitmap is too large for the clipboard");
+    // PNG first, its temporary Vec dropped into clipboard memory before the DIBs exist: the peak
+    // is one PNG plus the two bitmaps rather than two PNGs plus both bitmaps.
+    let png_clip = if opaque {
+        None
+    } else {
+        cancel.check()?;
+        let bytes = iv_codec::encode::png_for_clipboard(image, cancel)?;
+        cancel.check()?;
+        let len = bytes.len();
+        let clip = Clip::named_with(clipboard::PNG_FORMAT, len, |dst| dst.copy_from_slice(&bytes))
+            .map_err(|e| iv_core::Error::decode("clipboard", e))?;
+        drop(bytes);
+        Some(clip)
+    };
+    cancel.check()?;
+    let dib_len = clipboard::dib_byte_len(w, h).ok_or_else(too_large)?;
+    let dib_clip =
+        Clip::standard_with(clipboard::CF_DIB, dib_len, |dst| clipboard::dib_into(&rgba, w, h, [255; 3], dst))
+            .map_err(|e| iv_core::Error::decode("clipboard", e))?;
+    let mut items = vec![dib_clip];
+    if let Some(png_clip) = png_clip {
+        cancel.check()?;
+        let v5_len = clipboard::dibv5_byte_len(w, h).ok_or_else(too_large)?;
+        let v5_clip = Clip::standard_with(clipboard::CF_DIBV5, v5_len, |dst| clipboard::dibv5_into(&rgba, w, h, dst))
+            .map_err(|e| iv_core::Error::decode("clipboard", e))?;
+        items.push(v5_clip);
+        items.push(png_clip);
+    }
+    Ok((w, h, items))
 }
 
 /// Copies `bytes` into memory the clipboard can own.
-fn global_copy(bytes: &[u8]) -> Result<HGLOBAL, String> {
-    unsafe {
-        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).map_err(|e| e.message())?;
-        let p = GlobalLock(mem);
-        if p.is_null() {
-            let _ = GlobalFree(Some(mem));
-            return Err("GlobalLock failed".into());
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
-        let _ = GlobalUnlock(mem);
-        Ok(mem)
-    }
+fn global_copy(bytes: &[u8]) -> Result<GlobalMem, String> {
+    GlobalMem::fill(bytes.len(), |dst| dst.copy_from_slice(bytes))
 }
 
 /// Replaces the clipboard's contents with `items`, all offered at once (a program pasting picks
@@ -69,23 +251,34 @@ pub fn set_clipboard(owner: HWND, items: Vec<Clip>) -> Result<(), String> {
         let result = (|| {
             EmptyClipboard().map_err(|e| e.message())?;
             for item in items {
-                let (format, bytes) = match item {
-                    Clip::Standard(f, b) => (f, b),
-                    Clip::Named(name, b) => {
+                let (format, mut mem) = match item {
+                    Clip::Standard(f, bytes) => (f, global_copy(&bytes)?),
+                    Clip::Named(name, bytes) => {
                         let n = wide(name);
                         match RegisterClipboardFormatW(PCWSTR(n.as_ptr())) {
                             0 => return Err(format!("cannot register the {name} clipboard format")),
-                            f => (f, b),
+                            f => (f, global_copy(&bytes)?),
                         }
                     }
+                    Clip::Prepared(prepared) => {
+                        let f = match prepared.format {
+                            ClipFormat::Standard(f) => f,
+                            ClipFormat::Named(name) => {
+                                let n = wide(name);
+                                match RegisterClipboardFormatW(PCWSTR(n.as_ptr())) {
+                                    0 => return Err(format!("cannot register the {name} clipboard format")),
+                                    f => f,
+                                }
+                            }
+                        };
+                        (f, prepared.mem)
+                    }
                 };
-                let mem = global_copy(&bytes)?;
-                drop(bytes);
-                // on success the clipboard owns the memory; on failure it is still ours
-                if let Err(e) = SetClipboardData(format, Some(HANDLE(mem.0))) {
-                    let _ = GlobalFree(Some(mem));
+                // on success the clipboard owns the memory; on failure `mem` frees it on drop
+                if let Err(e) = SetClipboardData(format, Some(HANDLE(mem.raw().0))) {
                     return Err(e.message());
                 }
+                mem.disown();
             }
             Ok(())
         })();
@@ -500,6 +693,7 @@ fn notify_associations_changed() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iv_core::PixelFormat;
 
     /// A scratch key under `HKEY_CURRENT_USER\Software`, deleted when dropped.
     struct Scratch(String);
@@ -827,5 +1021,123 @@ mod tests {
         let chosen = thumbs::chosen(thumbnail_handler_taken);
         println!("would draw thumbnails of: {chosen:?}");
         assert!(!chosen.iter().any(|e| e == "jpg" || e == "png"));
+    }
+
+    #[test]
+    fn global_mem_fills_reads_and_frees_its_block() {
+        let _guard = global_mem_test_lock();
+        let before = live_global_mem();
+        let mem = GlobalMem::fill(16, |bytes| bytes.copy_from_slice(&[7u8; 16])).unwrap();
+        assert_eq!(mem.len(), 16);
+        assert!(!mem.is_empty());
+        assert_eq!(live_global_mem(), before + 1);
+        mem.with_bytes(|bytes| assert!(bytes.iter().all(|&b| b == 7)));
+        drop(mem);
+        assert_eq!(live_global_mem(), before, "dropping frees the block");
+
+        // Windows requires a non-zero block even for empty data
+        let empty = GlobalMem::fill(0, |bytes| assert!(bytes.is_empty())).unwrap();
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+        drop(empty);
+        assert_eq!(live_global_mem(), before);
+
+        // a panic while filling still unlocks and frees the block
+        let panicked = std::panic::catch_unwind(|| GlobalMem::fill(8, |_| panic!("boom")));
+        assert!(panicked.is_err());
+        assert_eq!(live_global_mem(), before, "a panic during fill leaks nothing");
+    }
+
+    fn png_header(bytes: &[u8]) -> (u32, u32, u8, u8) {
+        assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        (w, h, bytes[24], bytes[25])
+    }
+
+    fn check_image_clips(img: &ImageBuf, expect_png_depth: u8) {
+        let before = live_global_mem();
+        let (w, h, items) = image_clips(img, &CancelToken::never()).unwrap();
+        assert_eq!((w, h), (img.width(), img.height()));
+        assert_eq!(items.len(), 3, "CF_DIB, CF_DIBV5 and PNG");
+        assert_eq!(live_global_mem(), before + 3);
+        let rgba8 = img.to_rgba8();
+        let mut png_seen = false;
+        for item in &items {
+            let Clip::Prepared(prepared) = item else { panic!("expected a prepared clip") };
+            match &prepared.format {
+                ClipFormat::Standard(f) if *f == clipboard::CF_DIB => {
+                    prepared.mem.with_bytes(|b| assert_eq!(b, clipboard::dib(&rgba8, w, h, [255; 3]).as_slice()))
+                }
+                ClipFormat::Standard(f) if *f == clipboard::CF_DIBV5 => {
+                    prepared.mem.with_bytes(|b| assert_eq!(b, clipboard::dibv5(&rgba8, w, h).as_slice()))
+                }
+                ClipFormat::Named(name) if *name == clipboard::PNG_FORMAT => {
+                    png_seen = true;
+                    prepared.mem.with_bytes(|b| {
+                        let (pw, ph, depth, colour) = png_header(b);
+                        assert_eq!((pw, ph), (w, h));
+                        assert_eq!(depth, expect_png_depth);
+                        assert_eq!(colour, 6, "RGBA PNG");
+                    });
+                }
+                other => panic!("unexpected clipboard format {other:?}"),
+            }
+        }
+        assert!(png_seen);
+        drop(items);
+        assert_eq!(live_global_mem(), before, "dropping the clips frees their memory");
+    }
+
+    #[test]
+    fn image_clips_build_every_format_straight_into_global_memory() {
+        let _guard = global_mem_test_lock();
+        // opaque: only the plain bitmap
+        let before = live_global_mem();
+        let opaque = ImageBuf::new(3, 2, PixelFormat::Rgba8, vec![255; 24]).unwrap();
+        let (w, h, items) = image_clips(&opaque, &CancelToken::never()).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(items.len(), 1);
+        assert_eq!(live_global_mem(), before + 1);
+        let Clip::Prepared(prepared) = &items[0] else { panic!("expected a prepared clip") };
+        assert!(matches!(prepared.format, ClipFormat::Standard(f) if f == clipboard::CF_DIB));
+        assert_eq!(prepared.mem.len(), clipboard::dib_byte_len(3, 2).unwrap());
+        prepared.mem.with_bytes(|b| assert_eq!(b, clipboard::dib(&[255; 24], 3, 2, [255; 3]).as_slice()));
+        drop(items);
+        assert_eq!(live_global_mem(), before);
+
+        // transparent 3x2: CF_DIB, CF_DIBV5 and an 8-bit RGBA PNG
+        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 9, 9, 9, 0];
+        let img = ImageBuf::new(3, 2, PixelFormat::Rgba8, rgba).unwrap();
+        check_image_clips(&img, 8);
+
+        // a cancelled copy stops before making the formats and leaks nothing
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let before = live_global_mem();
+        assert!(matches!(image_clips(&img, &cancel), Err(iv_core::Error::Cancelled)));
+        assert_eq!(live_global_mem(), before);
+    }
+
+    #[test]
+    fn sixteen_bit_and_float_images_build_clipboard_formats() {
+        let _guard = global_mem_test_lock();
+        // 16-bit RGBA with transparent pixels: PNG keeps 16 bits, the DIBs are 8-bit
+        let px16: Vec<u16> = vec![
+            65535, 0, 0, 65535, 0, 65535, 0, 32768, 12345, 23456, 34567, 0, 65535, 65535, 65535, 65535, 0, 0, 0, 65535,
+            100, 200, 300, 0,
+        ];
+        let bytes: Vec<u8> = px16.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let img16 = ImageBuf::new(3, 2, PixelFormat::Rgba16, bytes).unwrap();
+        check_image_clips(&img16, 16);
+
+        // linear float (HDR) with transparency: tone-mapped to 8-bit RGBA for all formats
+        let px_f: Vec<f32> = vec![
+            4.0, 2.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.5, 2.0, 2.0, 2.0, 1.0, 0.25, 0.5, 1.0, 0.25, 0.0,
+            0.0, 0.0, 0.0,
+        ];
+        let bytes: Vec<u8> = px_f.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let img_f = ImageBuf::new(3, 2, PixelFormat::RgbaF32, bytes).unwrap();
+        check_image_clips(&img_f, 8);
     }
 }

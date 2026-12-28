@@ -30,8 +30,15 @@ pub(crate) struct ItemProperties {
 impl ItemProperties {
     /// The properties of the item `pitm` names, in the AVIF/HEIF file `file`.
     pub fn of_primary_item(file: &[u8]) -> Self {
+        boxes(file)
+            .find(|(kind, _)| kind == b"meta")
+            .map_or_else(Self::default, |(_, payload)| Self::of_meta_payload(payload))
+    }
+
+    /// The properties of the primary item, given the payload of the top-level `meta` box.
+    pub fn of_meta_payload(meta_payload: &[u8]) -> Self {
         let mut props = ItemProperties::default();
-        let Some((_, _, meta)) = boxes(file).find(|(kind, _)| kind == b"meta").and_then(|(_, p)| full_box(p)) else {
+        let Some((_, _, meta)) = full_box(meta_payload) else {
             return props;
         };
         let (mut primary, mut ipco, mut ipma) = (None, Vec::new(), Vec::new());
@@ -187,7 +194,7 @@ fn next_box(data: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
 
 /// The ISOBMFF boxes laid end to end in `data`, as (type, payload), up to the first that does
 /// not fit.
-fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut rest = Some(data);
     std::iter::from_fn(move || {
         let (kind, payload, after) = next_box(rest?).or_else(|| {
@@ -200,7 +207,7 @@ fn boxes(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
 }
 
 /// A full box's version, flags and body.
-fn full_box(payload: &[u8]) -> Option<(u8, u32, &[u8])> {
+pub(crate) fn full_box(payload: &[u8]) -> Option<(u8, u32, &[u8])> {
     let (&[version, f0, f1, f2], body) = payload.split_first_chunk::<4>()?;
     Some((version, u32::from_be_bytes([0, f0, f1, f2]), body))
 }

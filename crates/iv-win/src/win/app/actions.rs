@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Builds the clipboard formats for the image after `ops` (the edits still to replay from
+/// `from`): the worker thread of [`App::copy_image`] runs this. Returns the image size and the
+/// formats, already in clipboard memory.
+fn build_copy(
+    from: &Stage,
+    orientation: Orientation,
+    ops: &[Op],
+    cancel: &CancelToken,
+) -> iv_core::Result<(u32, u32, Vec<Clip>)> {
+    let replayed = iv_ops::apply::replay(from, orientation, ops)?;
+    cancel.check()?;
+    shell::image_clips(&replayed.end.image, cancel)
+}
+
 /// The file in the shell: Recycle Bin, clipboard, Explorer, About.
 impl App {
     /// The current file as a full path: the shell resolves relative paths against whatever its
@@ -112,34 +126,68 @@ impl App {
 
     /// The image as it is shown, with its edits (and the frame on screen, for an animation), on
     /// the clipboard: as a plain bitmap for every program and, when it has transparency, as a
-    /// bitmap with alpha and as PNG for the programs that keep it.
+    /// bitmap with alpha and as PNG for the programs that keep it. The formats are built on a
+    /// worker thread and put on the clipboard when they arrive; a newer copy supersedes an
+    /// older one, whose buffers are freed as it is dropped.
     pub(super) fn copy_image(&mut self) {
-        let Some(hwnd) = self.hwnd else { return };
+        if self.hwnd.is_none() {
+            return;
+        }
         // the edited image, from the preview's pixels when it has them
-        let Some(edited) = self.replay_edits(self.edits.active()) else {
+        let active = self.edits.active();
+        let Some((done, from, orientation)) = self.replay_start(active) else {
             return self.set_notice(self.t().copy_not_loaded.into());
         };
-        let result = edited.map(|edited| edited.image).map_err(|e| e.to_string()).and_then(|edited| {
-            let (w, h) = (edited.width(), edited.height());
-            let rgba = edited.to_rgba8();
-            let mut items = vec![Clip::Standard(clipboard::CF_DIB, clipboard::dib(&rgba, w, h, [255; 3]))];
-            if !edited.is_opaque() {
-                items.push(Clip::Standard(clipboard::CF_DIBV5, clipboard::dibv5(&rgba, w, h)));
-                if let Some(png) = self.encoders.for_format(FormatId::Png) {
-                    let prepared = iv_codec::encode::prepare(&edited, png.info(), [255; 3]);
-                    match png.encode(&prepared, &Default::default(), &Default::default()) {
-                        Ok(bytes) => items.push(Clip::Named(clipboard::PNG_FORMAT, bytes)),
-                        Err(e) => diag::log(&format!("clipboard PNG not made: {e}")),
-                    }
-                }
+        let ops = active[done..].to_vec();
+        self.supersede_copy();
+        let generation = self.copy_gen;
+        let cancel = CancelToken::new();
+        self.copy_cancel = cancel.clone();
+        let tx = self.tx.clone();
+        self.trace.mark(&format!("copying the image {generation} on its thread ({} edits to replay)", ops.len()));
+        let spawned = std::thread::Builder::new().name("clipboard-copy".into()).spawn(move || {
+            let started = Instant::now();
+            let result = iv_core::panic::catch("clipboard", || build_copy(&from, orientation, &ops, &cancel))
+                .map_err(|e| e.to_string());
+            // a copy told to stop is dropped here, freeing its buffers: nobody looks at it
+            if !cancel.is_cancelled() {
+                send(&tx, AppEvent::ClipboardReady { generation, result, elapsed: started.elapsed() });
             }
-            drop(rgba);
-            drop(edited);
+        });
+        if let Err(e) = spawned {
+            self.trace.mark(&format!("copy not started: {e}"));
+            self.set_notice(fill(self.t().clipboard_failed, &[("error", &e.to_string())]));
+        }
+    }
+
+    /// Something newer goes on the clipboard: an image copy still being built must not replace it
+    /// when it finishes.
+    pub(super) fn supersede_copy(&mut self) {
+        self.copy_cancel.cancel();
+        self.copy_gen += 1;
+    }
+
+    /// The image copy numbered `generation` is built ([`App::copy_image`]): the formats go on the
+    /// clipboard while it is still the latest copy, and are dropped (freeing their memory)
+    /// when a newer one has taken its place.
+    pub(super) fn handle_clipboard_ready(
+        &mut self,
+        generation: u64,
+        result: Result<(u32, u32, Vec<Clip>), String>,
+        elapsed: Duration,
+    ) {
+        if generation != self.copy_gen {
+            self.trace.mark(&format!("copy {generation} dropped: superseded by copy {}", self.copy_gen));
+            return;
+        }
+        let t = self.t();
+        let result = result.and_then(|(w, h, items)| {
+            let Some(hwnd) = self.hwnd else { return Err("window closed".into()) };
             shell::set_clipboard(hwnd, items).map(|()| (w, h))
         });
-        let t = self.t();
         match result {
             Ok((w, h)) => {
+                self.trace.mark(&format!("copy {generation} ready in {:.1} ms", elapsed.as_secs_f64() * 1000.0));
                 self.trace.mark(&format!("copied the image {w}x{h}"));
                 self.set_notice(fill(t.copied_image, &[("width", &w.to_string()), ("height", &h.to_string())]));
             }
@@ -158,7 +206,10 @@ impl App {
             return;
         }
         match shell::copy_file(hwnd, &path) {
-            Ok(()) => self.set_notice(t.copied_file.into()),
+            Ok(()) => {
+                self.supersede_copy();
+                self.set_notice(t.copied_file.into());
+            }
             Err(e) => self.set_notice(fill(t.clipboard_failed, &[("error", &e)])),
         }
     }
@@ -172,7 +223,10 @@ impl App {
         }
         let t = self.t();
         match shell::copy_text(hwnd, &path.to_string_lossy()) {
-            Ok(()) => self.set_notice(t.copied_path.into()),
+            Ok(()) => {
+                self.supersede_copy();
+                self.set_notice(t.copied_path.into());
+            }
             Err(e) => self.set_notice(fill(t.clipboard_failed, &[("error", &e)])),
         }
     }

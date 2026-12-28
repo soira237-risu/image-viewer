@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-use iv_codec::{Decoded, Decoder, DecoderInfo, Registry, default_registry};
+use iv_codec::{Decoded, Decoder, DecoderInfo, ImageRsDecoder, Registry, default_registry};
 use iv_core::{CancelToken, Error, FormatId, ImageBuf, ImageInfo, Orientation, PixelFormat, Result, Source};
 
 /// A small image with a distinct value in every pixel and channel, so any channel swap,
@@ -410,7 +410,7 @@ fn gif_decodes_exactly_when_the_palette_fits() {
     let expected = RgbaImage::from_fn(12, 7, |x, y| Rgba(colours[((x / 3 + y) % 4) as usize]));
     let bytes = encode(&DynamicImage::ImageRgba8(expected.clone()), ImageFormat::Gif);
     let probed = default_registry().probe(&Source::from_bytes("a.gif", bytes.clone())).unwrap();
-    assert_eq!(probed.frame_count, None, "a header probe cannot count GIF frames");
+    assert_eq!(probed.frame_count, Some(1), "a header probe counts GIF frames without decoding");
     let d = decode("a.gif", bytes);
     assert_exact(&d, &expected);
     assert_eq!(d.info.format, FormatId::Gif);
@@ -458,4 +458,416 @@ fn a_float_jpeg_xl_decodes_as_float() {
     let px: &[f32] = bytemuck::cast_slice(d.image.data());
     // the second pixel was (1.0, 2.5, 4.0) in linear light: above 1.0 survives decoding
     assert!(px[4..7].iter().any(|v| *v > 1.0), "{:?}", &px[4..8]);
+}
+
+// --- Bit-exact fast BMP decode tests ---
+
+fn bmp_direct_rgba(bytes: &[u8]) -> std::result::Result<Vec<u8>, image::ImageError> {
+    use image::ImageDecoder as _;
+    let dec = image::codecs::bmp::BmpDecoder::new(Cursor::new(bytes))?;
+    let color = dec.color_type();
+    let mut buf = vec![0u8; dec.total_bytes() as usize];
+    dec.read_image(&mut buf)?;
+    match color {
+        image::ColorType::Rgb8 => {
+            let mut out = Vec::with_capacity(buf.len() / 3 * 4);
+            for p in buf.as_chunks::<3>().0 {
+                out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+            Ok(out)
+        }
+        image::ColorType::Rgba8 => Ok(buf),
+        _ => panic!("unexpected BMP colour type {color:?}"),
+    }
+}
+
+fn bmp_decode_ours(bytes: &[u8]) -> Result<Vec<u8>> {
+    let d = ImageRsDecoder::default().decode(
+        &Source::from_bytes("a.bmp", bytes.to_vec()),
+        FormatId::Bmp,
+        &CancelToken::never(),
+    )?;
+    Ok(d.image.data().to_vec())
+}
+
+fn assert_bmp_exact(bytes: &[u8], what: &str) {
+    let expected = bmp_direct_rgba(bytes).unwrap_or_else(|e| panic!("{what}: image failed: {e}"));
+    let got = bmp_decode_ours(bytes).unwrap_or_else(|e| panic!("{what}: ours failed: {e}"));
+    assert_eq!(got, expected, "{what}: pixels differ from image-rs");
+}
+
+/// Builds an uncompressed 24/32-bit BMP with a per-pixel pattern and non-zero row padding.
+/// `alpha` selects the BGRA alpha mask for BITFIELDS (ignored by `image` for Info/V2 headers).
+fn bmp_full(w: u32, h: u32, bpp: u16, top_down: bool, header_size: u32, compression: u32, alpha: bool) -> Vec<u8> {
+    let mask_extra = if compression == 3 && header_size == 40 { 12 } else { 0 };
+    let data_offset = 14 + header_size as usize + mask_extra;
+    let row_data = w as usize * bpp as usize / 8;
+    let row_stride = (row_data + 3) & !3;
+    let pixel_bytes = row_stride * h as usize;
+    let mut out = vec![0u8; data_offset + pixel_bytes];
+    out[0..2].copy_from_slice(b"BM");
+    let file_len = out.len() as u32;
+    out[2..6].copy_from_slice(&file_len.to_le_bytes());
+    out[10..14].copy_from_slice(&(data_offset as u32).to_le_bytes());
+    out[14..18].copy_from_slice(&header_size.to_le_bytes());
+    out[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    let hf = if top_down { -(h as i32) } else { h as i32 };
+    out[22..26].copy_from_slice(&hf.to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&bpp.to_le_bytes());
+    out[30..34].copy_from_slice(&compression.to_le_bytes());
+    out[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    if compression == 3 {
+        let a_mask = if alpha { 0xFF00_0000u32 } else { 0 };
+        out[54..58].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        out[58..62].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        out[62..66].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        if header_size >= 56 {
+            out[66..70].copy_from_slice(&a_mask.to_le_bytes());
+        }
+    }
+    for y in 0..h as usize {
+        let row = data_offset + y * row_stride;
+        for x in 0..w as usize {
+            let p = row + x * (bpp as usize / 8);
+            out[p] = (x * 37 + y * 11 + 1) as u8;
+            out[p + 1] = (x * 7 + y * 53 + 2) as u8;
+            out[p + 2] = (x * 13 + y * 29 + 3) as u8;
+            if bpp == 32 {
+                out[p + 3] = (x * 5 + y * 17 + 4) as u8;
+            }
+        }
+        for b in &mut out[row + row_data..row + row_stride] {
+            *b = 0xA5;
+        }
+    }
+    out
+}
+
+fn bmp_paletted(w: u32, h: u32, top_down: bool, rle8: bool) -> Vec<u8> {
+    let header_size = 40u32;
+    let palette_off = 54usize;
+    let data_offset = palette_off + 256 * 4;
+    let mut out = vec![0u8; data_offset + 4096];
+    out[0..2].copy_from_slice(b"BM");
+    out[10..14].copy_from_slice(&(data_offset as u32).to_le_bytes());
+    out[14..18].copy_from_slice(&header_size.to_le_bytes());
+    out[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    let hf = if top_down { -(h as i32) } else { h as i32 };
+    out[22..26].copy_from_slice(&hf.to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&8u16.to_le_bytes());
+    out[30..34].copy_from_slice(&(if rle8 { 1u32 } else { 0u32 }).to_le_bytes());
+    for i in 0..256usize {
+        let p = palette_off + i * 4;
+        out[p] = i as u8;
+        out[p + 1] = i.wrapping_mul(3) as u8;
+        out[p + 2] = i.wrapping_mul(7) as u8;
+        out[p + 3] = 0;
+    }
+    let mut pos = data_offset;
+    if rle8 {
+        let vals = [0u8, 1, 2, 3, 7, 9, 11];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let v = vals[(x + y * 3) % vals.len()];
+                out[pos] = 1;
+                out[pos + 1] = v;
+                pos += 2;
+            }
+            out[pos] = 0;
+            out[pos + 1] = 0;
+            pos += 2;
+        }
+        out[pos] = 0;
+        out[pos + 1] = 1;
+        pos += 2;
+    } else {
+        let stride = (w as usize + 3) & !3;
+        for y in 0..h as usize {
+            for x in 0..stride {
+                let v = if x < w as usize { ((x * 31 + y * 17 + 5) % 256) as u8 } else { 0xB3 };
+                out[pos] = v;
+                pos += 1;
+            }
+        }
+    }
+    out.truncate(pos);
+    let file_len = out.len() as u32;
+    out[2..6].copy_from_slice(&file_len.to_le_bytes());
+    out
+}
+
+fn bmp_16bit(w: u32, h: u32, top_down: bool) -> Vec<u8> {
+    let data_offset = 54usize;
+    let stride = (w as usize * 2 + 3) & !3;
+    let mut out = vec![0u8; data_offset + stride * h as usize];
+    out[0..2].copy_from_slice(b"BM");
+    let file_len = out.len() as u32;
+    out[2..6].copy_from_slice(&file_len.to_le_bytes());
+    out[10..14].copy_from_slice(&(data_offset as u32).to_le_bytes());
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    let hf = if top_down { -(h as i32) } else { h as i32 };
+    out[22..26].copy_from_slice(&hf.to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&16u16.to_le_bytes());
+    for y in 0..h as usize {
+        let row = data_offset + y * stride;
+        for x in 0..w as usize {
+            let v = ((x * 1234 + y * 4321 + 77) & 0x7FFF) as u16;
+            out[row + x * 2..row + x * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        for b in &mut out[row + w as usize * 2..row + stride] {
+            *b = 0xC7;
+        }
+    }
+    out
+}
+
+#[test]
+fn bmp_uncompressed_matches_image_bit_exact() {
+    for &w in &[1u32, 2, 3, 4, 5, 7, 13] {
+        for &h in &[1u32, 3, 5] {
+            for &bpp in &[24u16, 32] {
+                for &top_down in &[false, true] {
+                    for &header_size in &[40u32, 52, 56, 108, 124] {
+                        if bpp == 32 && header_size >= 56 {
+                            // V3+ supports alpha, but BI_RGB ignores the fourth byte: still opaque.
+                        }
+                        let bytes = bmp_full(w, h, bpp, top_down, header_size, 0, false);
+                        let what = format!("{w}x{h} {bpp}bpp td={top_down} hdr={header_size}");
+                        assert_bmp_exact(&bytes, &what);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bmp_32bit_alpha_semantics_match_image() {
+    // BI_RGB 32-bit discards the fourth byte and decodes opaque (image-rs quirk).
+    for &top_down in &[false, true] {
+        let bytes = bmp_full(7, 3, 32, top_down, 40, 0, false);
+        assert_bmp_exact(&bytes, "BI_RGB 32 alpha ignored");
+        let d = ImageRsDecoder::default()
+            .decode(&Source::from_bytes("a.bmp", bytes), FormatId::Bmp, &CancelToken::never())
+            .unwrap();
+        assert!(!d.info.has_alpha);
+        assert!(d.image.data().as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    }
+    // BITFIELDS: Info/V2 headers never read an alpha mask -> opaque even with alpha byte data.
+    for &header_size in &[40u32, 52] {
+        let bytes = bmp_full(5, 3, 32, false, header_size, 3, true);
+        assert_bmp_exact(&bytes, &format!("bitfields opaque hdr={header_size}"));
+        let d = ImageRsDecoder::default()
+            .decode(&Source::from_bytes("a.bmp", bytes), FormatId::Bmp, &CancelToken::never())
+            .unwrap();
+        assert!(!d.info.has_alpha);
+        assert!(d.image.data().as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    }
+    // V3/V4/V5 BITFIELDS: alpha mask zero -> opaque; non-zero -> actual alpha kept.
+    for &header_size in &[56u32, 108, 124] {
+        let opaque = bmp_full(5, 3, 32, false, header_size, 3, false);
+        assert_bmp_exact(&opaque, &format!("bitfields bgrx hdr={header_size}"));
+        let d = ImageRsDecoder::default()
+            .decode(&Source::from_bytes("a.bmp", opaque), FormatId::Bmp, &CancelToken::never())
+            .unwrap();
+        assert!(!d.info.has_alpha);
+        assert!(d.image.data().as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+
+        let alpha = bmp_full(5, 3, 32, true, header_size, 3, true);
+        assert_bmp_exact(&alpha, &format!("bitfields bgra hdr={header_size}"));
+        let d = ImageRsDecoder::default()
+            .decode(&Source::from_bytes("a.bmp", alpha), FormatId::Bmp, &CancelToken::never())
+            .unwrap();
+        assert!(d.info.has_alpha);
+        assert!(d.image.data().as_chunks::<4>().0.iter().any(|p| p[3] != 255));
+        assert_eq!(d.image.data()[3], 4);
+    }
+}
+
+#[test]
+fn bmp_fallback_formats_match_image() {
+    for &top_down in &[false, true] {
+        for &(w, h) in &[(1u32, 2u32), (3, 5), (5, 4), (7, 3)] {
+            let pal = bmp_paletted(w, h, top_down, false);
+            assert_bmp_exact(&pal, &format!("8-bit {w}x{h} td={top_down}"));
+            let rle = bmp_paletted(w, h, top_down, true);
+            if top_down {
+                assert!(bmp_direct_rgba(&rle).is_err());
+                assert!(bmp_decode_ours(&rle).is_err(), "top-down RLE8 must fail both");
+            } else {
+                assert_bmp_exact(&rle, &format!("RLE8 {w}x{h}"));
+            }
+            let b16 = bmp_16bit(w, h, top_down);
+            assert_bmp_exact(&b16, &format!("16-bit {w}x{h} td={top_down}"));
+        }
+    }
+    // OS/2 BITMAPCOREHEADER (12 bytes) 24-bit: fallback path.
+    let (w, h) = (5u32, 3u32);
+    let stride = (w as usize * 3 + 3) & !3;
+    let off = 26usize;
+    let mut core = vec![0u8; off + stride * h as usize];
+    core[0..2].copy_from_slice(b"BM");
+    core[10..14].copy_from_slice(&(off as u32).to_le_bytes());
+    core[14..18].copy_from_slice(&12u32.to_le_bytes());
+    core[18..20].copy_from_slice(&(w as u16).to_le_bytes());
+    core[20..22].copy_from_slice(&(h as u16).to_le_bytes());
+    core[22..24].copy_from_slice(&1u16.to_le_bytes());
+    core[24..26].copy_from_slice(&24u16.to_le_bytes());
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let p = off + y * stride + x * 3;
+            core[p] = (x * 9 + y) as u8;
+            core[p + 1] = (x + y * 21) as u8;
+            core[p + 2] = (x * 3 + y * 7 + 8) as u8;
+        }
+    }
+    assert_bmp_exact(&core, "OS/2 core 24-bit");
+}
+
+#[test]
+fn bmp_data_offset_quirks_match_image() {
+    let base = bmp_full(5, 4, 24, false, 40, 0, false);
+    for &off in &[0u32, 10, 20, 53, 54, 55, 100] {
+        let mut bytes = base.clone();
+        bytes[10..14].copy_from_slice(&off.to_le_bytes());
+        // Keep enough trailing bytes to satisfy the required payload from this offset.
+        let need = off as usize + ((5 * 3 + 3) & !3) * 4;
+        if bytes.len() < need {
+            bytes.resize(need, 0x5A);
+            let file_len = bytes.len() as u32;
+            bytes[2..6].copy_from_slice(&file_len.to_le_bytes());
+        }
+        assert_bmp_exact(&bytes, &format!("bfOffBits={off}"));
+    }
+    let mut past = base.clone();
+    let past_off = past.len() as u32 + 100;
+    past[10..14].copy_from_slice(&past_off.to_le_bytes());
+    let expected = bmp_direct_rgba(&past);
+    let got = bmp_decode_ours(&past);
+    assert!(expected.is_err() && got.is_err(), "bfOffBits past EOF must fail both");
+}
+
+#[test]
+fn bmp_truncations_and_corrupt_headers_match_image() {
+    let samples = [
+        ("24-bit", bmp_full(5, 4, 24, false, 40, 0, false)),
+        ("24-bit top-down", bmp_full(3, 3, 24, true, 40, 0, false)),
+        ("32-bit", bmp_full(4, 3, 32, false, 40, 0, false)),
+        ("BGRA V5", bmp_full(3, 2, 32, false, 124, 3, true)),
+        ("8-bit", bmp_paletted(5, 3, false, false)),
+    ];
+    for (name, bytes) in &samples {
+        for len in 0..=bytes.len() {
+            let prefix = &bytes[..len];
+            let expected = bmp_direct_rgba(prefix);
+            let got = bmp_decode_ours(prefix);
+            match (&got, &expected) {
+                (Ok(g), Ok(e)) => assert_eq!(g, e, "{name} prefix len {len}"),
+                (Err(_), Err(_)) => {}
+                _ => panic!(
+                    "{name} prefix len {len}: parity mismatch ours_ok={} image_ok={}",
+                    got.is_ok(),
+                    expected.is_ok()
+                ),
+            }
+        }
+        let mut missing_last = bytes[..bytes.len() - 1].to_vec();
+        let missing_len = missing_last.len() as u32;
+        missing_last[2..6].copy_from_slice(&missing_len.to_le_bytes());
+        assert!(bmp_direct_rgba(&missing_last).is_err());
+        assert!(bmp_decode_ours(&missing_last).is_err(), "{name} missing last byte");
+    }
+
+    // Header mutations: every one must fail the same way (or decode identically if still valid).
+    let base = bmp_full(5, 3, 24, false, 40, 0, false);
+    let patch_i32 = |off: usize, v: i32| {
+        let mut b = base.clone();
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    let patch_u16 = |off: usize, v: u16| {
+        let mut b = base.clone();
+        b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    let patch_u32 = |off: usize, v: u32| {
+        let mut b = base.clone();
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    let cases: Vec<(String, Vec<u8>)> = vec![
+        ("width 0".into(), patch_i32(18, 0)),
+        ("width negative".into(), patch_i32(18, -5)),
+        ("height 0".into(), patch_i32(22, 0)),
+        ("height i32::MIN".into(), patch_i32(22, i32::MIN)),
+        ("height top-down -70000".into(), patch_i32(22, -70000)),
+        ("width 65536".into(), patch_i32(18, 65536)),
+        ("height 65536".into(), patch_i32(22, 65536)),
+        ("width 70000".into(), patch_i32(18, 70000)),
+        ("planes 2".into(), patch_u16(26, 2)),
+        ("header size 13".into(), patch_u32(14, 13)),
+        ("header size 41".into(), patch_u32(14, 41)),
+        ("header size u32::MAX".into(), patch_u32(14, u32::MAX)),
+        ("compression 1 on 24-bit".into(), patch_u32(30, 1)),
+        ("compression 4 jpeg".into(), patch_u32(30, 4)),
+        ("compression 5 png".into(), patch_u32(30, 5)),
+        ("compression 99".into(), patch_u32(30, 99)),
+        ("bitcount 7".into(), patch_u16(28, 7)),
+    ];
+    for (name, bytes) in &cases {
+        let expected = bmp_direct_rgba(bytes);
+        let got = bmp_decode_ours(bytes);
+        match (&got, &expected) {
+            (Ok(g), Ok(e)) => assert_eq!(g, e, "{name}"),
+            (Err(_), Err(_)) => {}
+            _ => panic!("{name}: parity mismatch ours_ok={} image_ok={}", got.is_ok(), expected.is_ok()),
+        }
+    }
+    // Dimensions over the 4 GiB single-buffer cap are refused before allocating.
+    let mut huge = base.clone();
+    huge[18..22].copy_from_slice(&40000i32.to_le_bytes());
+    huge[22..26].copy_from_slice(&40000i32.to_le_bytes());
+    assert!(matches!(bmp_decode_ours(&huge), Err(Error::TooLarge { .. })));
+    let mut huge24 = base.clone();
+    huge24[18..22].copy_from_slice(&70000i32.to_le_bytes());
+    huge24[22..26].copy_from_slice(&70000i32.to_le_bytes());
+    assert!(bmp_decode_ours(&huge24).is_err());
+}
+
+#[test]
+fn bmp_file_backed_matches_memory_bit_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("bu24.bmp", bmp_full(7, 5, 24, false, 40, 0, false)),
+        ("td32.bmp", bmp_full(5, 4, 32, true, 40, 0, false)),
+        ("bgra_v5.bmp", bmp_full(3, 3, 32, true, 124, 3, true)),
+        ("rle8.bmp", bmp_paletted(5, 3, false, true)),
+    ];
+    for (name, bytes) in &cases {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let expected = bmp_direct_rgba(bytes).unwrap();
+        let got =
+            ImageRsDecoder::default().decode(&Source::from_path(&path), FormatId::Bmp, &CancelToken::never()).unwrap();
+        assert_eq!(got.image.data(), expected.as_slice(), "{name}");
+    }
+}
+
+#[test]
+fn bmp_cancelled_token_returns_cancelled() {
+    let bytes = bmp_full(13, 7, 24, false, 40, 0, false);
+    let token = CancelToken::new();
+    token.cancel();
+    let r = ImageRsDecoder::default().decode(&Source::from_bytes("a.bmp", bytes), FormatId::Bmp, &CancelToken::new());
+    assert!(r.is_ok());
+    let r = ImageRsDecoder::default().decode(
+        &Source::from_bytes("a.bmp", bmp_full(13, 7, 24, false, 40, 0, false)),
+        FormatId::Bmp,
+        &token,
+    );
+    assert!(matches!(r, Err(Error::Cancelled)));
 }

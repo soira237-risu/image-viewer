@@ -99,15 +99,38 @@ impl Json {
     /// The value as JSON text, two spaces a level, one member a line; empty objects and arrays
     /// stay on one line.
     pub fn pretty(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.len_hint());
         self.write(&mut out, 0);
         out
     }
 
+    fn len_hint(&self) -> usize {
+        match self {
+            Json::Null => 4,
+            Json::Bool(b) => {
+                if *b {
+                    4
+                } else {
+                    5
+                }
+            }
+            Json::Number(n) => n.len(),
+            Json::String(s) => s.len() + 2,
+            Json::Array(a) => 2 + a.iter().map(|v| v.len_hint() + 4).sum::<usize>(),
+            Json::Object(m) => 2 + m.iter().map(|(k, v)| k.len() + 6 + v.len_hint()).sum::<usize>(),
+        }
+    }
+
     fn write(&self, out: &mut String, depth: usize) {
+        const INDENT: &str = "                                                                ";
         let newline = |out: &mut String, depth: usize| {
             out.push('\n');
-            out.extend(std::iter::repeat_n("  ", depth));
+            let n = depth * 2;
+            if n <= INDENT.len() {
+                out.push_str(&INDENT[..n]);
+            } else {
+                out.extend(std::iter::repeat_n(' ', n));
+            }
         };
         match self {
             Json::Null => out.push_str("null"),
@@ -148,17 +171,34 @@ impl Json {
 
 /// `s` as a JSON string literal; non-ASCII text is kept as is (readable prompts).
 fn quote(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escaped = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0..=0x1f => "",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
         }
+        if b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t') {
+            out.push_str("\\u00");
+            out.push(HEX[usize::from(b >> 4)] as char);
+            out.push(HEX[usize::from(b & 0x0f)] as char);
+        } else {
+            out.push_str(escaped);
+        }
+        start = i + 1;
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
@@ -299,7 +339,20 @@ impl Parser<'_> {
         if !self.eat(b'"') {
             return None;
         }
-        let mut out = Vec::new();
+        let start = self.pos;
+        // fast path: no escapes, just find the closing quote and copy the slice once
+        if let Some(rel) = self.s[start..].iter().position(|&b| b == b'"' || b == b'\\') {
+            self.pos = start + rel;
+            if self.s[self.pos] == b'"' {
+                let end = self.pos;
+                self.pos += 1;
+                return std::str::from_utf8(&self.s[start..end]).ok().map(str::to_string);
+            }
+        } else {
+            self.pos = self.s.len();
+        }
+        let mut out = Vec::with_capacity(self.pos - start + 16);
+        out.extend_from_slice(&self.s[start..self.pos]);
         loop {
             let b = *self.s.get(self.pos)?;
             self.pos += 1;
@@ -380,6 +433,75 @@ mod tests {
         assert_eq!(pretty_json(&pretty).unwrap(), pretty);
         assert_eq!(pretty_json(" {} ").unwrap(), "{}");
         assert_eq!(pretty_json("[1,2]").unwrap(), "[\n  1,\n  2\n]");
+    }
+
+    #[test]
+    fn quote_and_parse_round_trip_escapes_controls_and_unicode() {
+        let all_controls: String = (0u32..=0x1f).map(|c| char::from_u32(c).unwrap()).collect();
+        for s in [
+            String::new(),
+            "plain ASCII string without escapes".to_string(),
+            "\"starts with a quote".to_string(),
+            "ends with a backslash \\".to_string(),
+            "tab\t newline\n return\r quote\" slash\\ 한글 😀".to_string(),
+            all_controls,
+            "line one\nline two\t\\\"\"".to_string(),
+        ] {
+            let v = Json::String(s);
+            let pretty = v.pretty();
+            assert_eq!(Json::parse(&pretty).unwrap(), v);
+        }
+        // exact escaping spelling for controls (as the metadata view has always shown them)
+        let v = Json::String("\u{0}\u{8}\t\n\u{b}\u{c}\r\u{1f}\"/\\é".to_string());
+        assert_eq!(v.pretty(), r#""\u0000\u0008\t\n\u000b\u000c\r\u001f\"/\\é""#);
+        // escaped surrogate pairs and lone halves
+        assert_eq!(Json::parse(r#""\uD83D\uDE00""#).unwrap(), Json::String("😀".to_string()));
+        assert_eq!(Json::parse(r#""\uD83D""#).unwrap(), Json::String("\u{FFFD}".to_string()));
+        assert_eq!(Json::parse(r#""\uDE00""#).unwrap(), Json::String("\u{FFFD}".to_string()));
+        assert_eq!(Json::parse(r#""\uD83Dx""#).unwrap(), Json::String("\u{FFFD}x".to_string()));
+        assert_eq!(Json::parse(r#""\u12G4""#), None);
+        // raw control characters written by sloppy generators are kept, then escaped back
+        let raw = Json::parse("\"line one\nline two\t\\\"\"").unwrap();
+        assert_eq!(raw, Json::String("line one\nline two\t\"".to_string()));
+        assert_eq!(Json::parse(&raw.pretty()).unwrap(), raw);
+        // fast path (no escapes) and slow path (escape anywhere)
+        assert_eq!(Json::parse(r#""""#).unwrap(), Json::String(String::new()));
+        assert_eq!(Json::parse("\"\\\"\"").unwrap(), Json::String("\"".to_string()));
+        assert_eq!(Json::parse(r#""\n""#).unwrap(), Json::String("\n".to_string()));
+        assert_eq!(Json::parse(r#""a\"b""#).unwrap(), Json::String("a\"b".to_string()));
+        assert_eq!(Json::parse(r#""ab\n""#).unwrap(), Json::String("ab\n".to_string()));
+        assert_eq!(Json::parse(r#""a\\b""#).unwrap(), Json::String("a\\b".to_string()));
+        assert_eq!(Json::parse("\""), None);
+        assert_eq!(Json::parse("\"unterminated"), None);
+        assert_eq!(Json::parse("\"bad\\"), None);
+    }
+
+    #[test]
+    fn pretty_keeps_order_and_round_trips_deep_and_empty_values() {
+        let doc = Json::Object(vec![
+            ("z".into(), Json::Array(vec![])),
+            ("a".into(), Json::Object(vec![])),
+            (
+                "esc\"key".into(),
+                Json::Array(vec![Json::Null, Json::Bool(true), Json::Bool(false), Json::Number("-1.5e2".into())]),
+            ),
+            ("한글".into(), Json::String("v".into())),
+        ]);
+        let pretty = doc.pretty();
+        assert_eq!(pretty.lines().next(), Some("{"));
+        assert!(pretty.contains("  \"z\": [],"));
+        assert!(pretty.contains("  \"a\": {},"));
+        assert!(pretty.contains("  \"esc\\\"key\": ["));
+        assert_eq!(Json::parse(&pretty).unwrap(), doc);
+        assert_eq!(pretty_json(&pretty).unwrap(), pretty);
+        // nesting deep enough to exceed the fixed indent buffer still round-trips
+        let mut deep = Json::Number("1".into());
+        for _ in 0..80 {
+            deep = Json::Array(vec![deep]);
+        }
+        let pretty = deep.pretty();
+        assert!(pretty.lines().any(|l| l.trim() == "1"));
+        assert_eq!(Json::parse(&pretty).unwrap(), deep);
     }
 
     #[test]

@@ -6,10 +6,11 @@
 //! at once, and stops handing out files once its [`CancelToken`] is cancelled (files already
 //! being converted finish: an output is always a whole file or absent).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use iv_codec::Registry;
 use iv_codec::encode::{EncodeOptions, Encoders};
@@ -18,6 +19,7 @@ use iv_ops::{Geometry, Op};
 
 use crate::archive;
 use crate::export::{ExportOutcome, ExportRequest, export, with_extension};
+use crate::natord::NaturalKey;
 
 /// What to convert and how.
 #[derive(Clone, Debug)]
@@ -206,7 +208,7 @@ pub fn list(inputs: &[PathBuf], recursive: bool, exclude: Option<&Path>) -> List
             out.found.push(Found { path: input.clone(), rel: file_name(input), len });
         }
     }
-    out.found.sort_by(|a, b| crate::natord::natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy()));
+    out.found.sort_by_cached_key(|a| NaturalKey::new(&a.path.to_string_lossy()));
     out.found.dedup_by(|a, b| a.path == b.path);
     out
 }
@@ -273,12 +275,11 @@ fn settled(items: &[Item]) -> Vec<Option<ItemOutcome>> {
     out
 }
 
-/// Edits for one file: the plan's rotations and flips, then a downscale to fit `max_side`.
-fn ops_for(registry: &Registry, source: &Path, plan: &BatchPlan) -> iv_core::Result<Vec<Op>> {
+/// The plan's rotations and flips, then a downscale to fit `max_side`, given the source's
+/// probe result.
+fn ops_for_info(info: &iv_core::ImageInfo, plan: &BatchPlan) -> Vec<Op> {
     let mut ops = plan.ops.clone();
     if let Some(max) = plan.max_side {
-        let src = archive::source_for(source)?;
-        let info = registry.probe(&src)?;
         let shown = Geometry::new((info.width, info.height), info.orientation, &ops).size;
         let long = shown.0.max(shown.1);
         if long > max {
@@ -288,7 +289,17 @@ fn ops_for(registry: &Registry, source: &Path, plan: &BatchPlan) -> iv_core::Res
             ops.push(Op::Resize { width: w, height: h });
         }
     }
-    Ok(ops)
+    ops
+}
+
+/// Edits for one file: the plan's rotations and flips, then a downscale to fit `max_side`.
+fn ops_for(registry: &Registry, source: &Path, plan: &BatchPlan) -> iv_core::Result<Vec<Op>> {
+    if plan.max_side.is_none() {
+        return Ok(plan.ops.clone());
+    }
+    let src = archive::source_for(source)?;
+    let info = registry.probe(&src)?;
+    Ok(ops_for_info(&info, plan))
 }
 
 /// The request that converts `source` to `dest` under `plan`.
@@ -324,9 +335,166 @@ pub struct Preview {
     pub result: Option<Shape>,
 }
 
+/// How many previews the default cache keeps at once, and the most pixel bytes it holds. A
+/// preview fits the preview pane (at most a few hundred pixels a side in practice), so eight
+/// entries cost little and make toggling "show result" or revisiting a row instant.
+const PREVIEW_CACHE_ENTRIES: usize = 8;
+const PREVIEW_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// What identifies a preview exactly: the file it came from and that file's size and
+/// modification time, the preview side, and the conversion options that affect its result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PlanKey {
+    format: FormatId,
+    options: EncodeOptions,
+    ops: Vec<Op>,
+    max_side: Option<u32>,
+    keep_metadata: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PreviewKey {
+    path: String,
+    stamp: FileStamp,
+    side: u32,
+    plan: Option<PlanKey>,
+}
+
+fn file_stamp(source: &Path) -> Option<FileStamp> {
+    // an archive page is keyed by the archive file's own stamp: a replaced or edited archive
+    // invalidates its pages' previews too
+    let on_disk = match archive::split(source) {
+        Some((archive, _)) => archive,
+        None => source.to_path_buf(),
+    };
+    let meta = std::fs::metadata(on_disk).ok()?;
+    Some(FileStamp { len: meta.len(), modified: meta.modified().ok() })
+}
+
+impl PreviewKey {
+    fn new(source: &Path, plan: Option<&BatchPlan>, side: u32) -> Option<Self> {
+        let stamp = file_stamp(source)?;
+        let plan = plan.map(|p| PlanKey {
+            format: p.format,
+            options: p.options.clone(),
+            ops: p.ops.clone(),
+            max_side: p.max_side,
+            keep_metadata: p.keep_metadata,
+        });
+        Some(Self { path: key(source), stamp, side, plan })
+    }
+}
+
+struct CacheEntry {
+    key: PreviewKey,
+    preview: Preview,
+    weight: usize,
+}
+
+struct CacheInner {
+    entries: VecDeque<CacheEntry>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+}
+
+/// A snapshot of a [`PreviewCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewCacheStats {
+    pub entries: usize,
+    pub bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+/// A bounded, thread-safe cache of [`Preview`]s. Least recently used entries are dropped when a
+/// new one would take it over [`PREVIEW_CACHE_ENTRIES`] entries or [`PREVIEW_CACHE_BYTES`] bytes.
+pub struct PreviewCache {
+    inner: Mutex<CacheInner>,
+}
+
+impl Default for PreviewCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreviewCache {
+    pub fn new() -> Self {
+        Self { inner: Mutex::new(CacheInner { entries: VecDeque::new(), bytes: 0, hits: 0, misses: 0 }) }
+    }
+
+    /// Drops every cached preview (the statistics stay).
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.clear();
+        inner.bytes = 0;
+    }
+
+    pub fn stats(&self) -> PreviewCacheStats {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        PreviewCacheStats { entries: inner.entries.len(), bytes: inner.bytes, hits: inner.hits, misses: inner.misses }
+    }
+
+    fn get(&self, key: &PreviewKey) -> Option<Preview> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = inner.entries.iter().position(|e| &e.key == key) else {
+            inner.misses += 1;
+            return None;
+        };
+        let entry = inner.entries.remove(pos).expect("position came from this deque");
+        let preview = entry.preview.clone();
+        inner.entries.push_back(entry);
+        inner.hits += 1;
+        Some(preview)
+    }
+
+    fn insert(&self, key: PreviewKey, preview: Preview) {
+        let weight = preview.image.memory_size().saturating_add(64);
+        self.insert_weighted(key, preview, weight);
+    }
+
+    fn insert_weighted(&self, key: PreviewKey, preview: Preview, weight: usize) {
+        // one entry bigger than the whole budget is simply not cached: the bound stays strict
+        if weight > PREVIEW_CACHE_BYTES {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = inner.entries.iter().position(|e| e.key == key) {
+            let old = inner.entries.remove(pos).expect("position came from this deque");
+            inner.bytes -= old.weight;
+        }
+        while !inner.entries.is_empty()
+            && (inner.entries.len() >= PREVIEW_CACHE_ENTRIES || inner.bytes + weight > PREVIEW_CACHE_BYTES)
+        {
+            let old = inner.entries.pop_front().expect("while says it is not empty");
+            inner.bytes -= old.weight;
+        }
+        inner.bytes += weight;
+        inner.entries.push_back(CacheEntry { key, preview, weight });
+    }
+}
+
+static DEFAULT_PREVIEW_CACHE: OnceLock<PreviewCache> = OnceLock::new();
+
+fn default_cache() -> &'static PreviewCache {
+    DEFAULT_PREVIEW_CACHE.get_or_init(PreviewCache::new)
+}
+
 /// A picture of `source` no longer than `side` pixels. With `plan`, the file is converted in
 /// memory exactly as [`run`] would write it (nothing is written) and the picture shows the
 /// result, with the size the file would have.
+///
+/// Previews are kept in a small bounded cache keyed by the file (path, size, modification
+/// time), the side and the conversion options, so toggling "show result" or going back to a row
+/// is instant; a changed file or option is a new key. Cancellation stops at every stage and a
+/// cancelled preview is never cached.
 pub fn preview(
     registry: &Registry,
     encoders: &Encoders,
@@ -335,25 +503,106 @@ pub fn preview(
     side: u32,
     cancel: &CancelToken,
 ) -> iv_core::Result<Preview> {
-    let src = archive::source_for_cancellable(source, cancel)?;
-    let info = registry.probe(&src)?;
-    let (width, height) = info.display_size();
-    let shape = Shape { width, height, format: info.format, bytes: src.len().ok() };
+    preview_with_cache(default_cache(), registry, encoders, source, plan, side, cancel)
+}
+
+/// [`preview`] using `cache` instead of the shared default one (for tests and benchmarks).
+pub fn preview_with_cache(
+    cache: &PreviewCache,
+    registry: &Registry,
+    encoders: &Encoders,
+    source: &Path,
+    plan: Option<&BatchPlan>,
+    side: u32,
+    cancel: &CancelToken,
+) -> iv_core::Result<Preview> {
+    cancel.check()?;
+    let key = PreviewKey::new(source, plan, side);
+    if let Some(key) = &key
+        && let Some(hit) = cache.get(key)
+    {
+        return Ok(hit);
+    }
+    let made = preview_uncached(registry, encoders, source, plan, side, cancel)?;
+    if let Some(key) = key {
+        cache.insert(key, made.clone());
+    }
+    Ok(made)
+}
+
+fn preview_uncached(
+    registry: &Registry,
+    encoders: &Encoders,
+    source: &Path,
+    plan: Option<&BatchPlan>,
+    side: u32,
+    cancel: &CancelToken,
+) -> iv_core::Result<Preview> {
+    cancel.check()?;
     let Some(plan) = plan else {
+        let src = archive::source_for_cancellable(source, cancel)?;
+        cancel.check()?;
+        let info = registry.probe(&src)?;
+        cancel.check()?;
+        let (width, height) = info.display_size();
+        let shape = Shape { width, height, format: info.format, bytes: src.len().ok() };
         let image = crate::thumbnail::thumbnail(registry, &src, side, cancel)?;
         return Ok(Preview { image, source: shape, result: None });
     };
-    drop(src);
+    // with a max_side the resize depends on the source's size: probe it here; without one the
+    // encode below probes it once and returns the source's shape itself
+    let ops = if plan.max_side.is_some() {
+        let src = archive::source_for_cancellable(source, cancel)?;
+        cancel.check()?;
+        let info = registry.probe(&src)?;
+        cancel.check()?;
+        ops_for_info(&info, plan)
+    } else {
+        plan.ops.clone()
+    };
     cancel.check()?;
-    let req = request(registry, plan, source, PathBuf::new())?;
-    let (bytes, _) = crate::export::encode(registry, encoders, &req)?;
+    let req = ExportRequest {
+        source: source.to_path_buf(),
+        ops,
+        format: plan.format,
+        options: plan.options.clone(),
+        dest: PathBuf::new(),
+        background: [255, 255, 255],
+        keep_metadata: plan.keep_metadata,
+    };
+    let encoded = crate::export::encode_for_preview(registry, encoders, &req, cancel)?;
     cancel.check()?;
-    let len = bytes.len() as u64;
+    let len = encoded.bytes.len() as u64;
+    let shape = Shape {
+        width: encoded.source.width,
+        height: encoded.source.height,
+        format: encoded.source.format,
+        bytes: encoded.source.bytes,
+    };
     let name = format!("preview.{}", plan.format.canonical_extension());
-    let made = iv_core::Source::from_bytes(name, bytes);
-    let info = registry.probe(&made)?;
-    let (width, height) = info.display_size();
-    let image = crate::thumbnail::thumbnail(registry, &made, side, cancel)?;
+    let made = iv_core::Source::from_bytes(name, encoded.bytes);
+    let (image, (width, height)) = if let Some(pixels) = encoded.pixels {
+        // the encoded bytes are probe-sized cheaply; the pixels handed to the encoder are the
+        // decoded result of a lossless output, so only the colour management pass is needed
+        let info = registry.probe(&made)?;
+        cancel.check()?;
+        let size = info.display_size();
+        let mut decoded = iv_codec::Decoded::still(info, pixels);
+        let _ = iv_codec::color::to_srgb(&mut decoded);
+        cancel.check()?;
+        (crate::thumbnail::from_pixels(decoded.image, side, cancel)?, size)
+    } else {
+        let size = match encoded.encoded_size {
+            Some(size) => size,
+            None => {
+                cancel.check()?;
+                let info = registry.probe(&made)?;
+                info.display_size()
+            }
+        };
+        cancel.check()?;
+        (crate::thumbnail::thumbnail(registry, &made, side, cancel)?, size)
+    };
     Ok(Preview { image, source: shape, result: Some(Shape { width, height, format: plan.format, bytes: Some(len) }) })
 }
 
@@ -476,6 +725,61 @@ mod tests {
 
     fn found(path: &str, rel: &str) -> Found {
         Found { path: PathBuf::from(path), rel: PathBuf::from(rel), len: None }
+    }
+
+    fn preview_of_side(side: u32) -> Preview {
+        let pixels = vec![0u8; (side * side * 4) as usize];
+        let image = iv_core::ImageBuf::new(side, side, iv_core::PixelFormat::Rgba8, pixels).unwrap();
+        Preview {
+            image,
+            source: Shape { width: side, height: side, format: FormatId::Png, bytes: Some(1) },
+            result: None,
+        }
+    }
+
+    fn cache_key(name: &str) -> PreviewKey {
+        PreviewKey { path: name.to_string(), stamp: FileStamp { len: 1, modified: None }, side: 64, plan: None }
+    }
+
+    #[test]
+    fn preview_cache_is_lru_and_never_over_its_entry_limit() {
+        let cache = PreviewCache::new();
+        for i in 0..PREVIEW_CACHE_ENTRIES {
+            cache.insert(cache_key(&format!("k{i}")), preview_of_side(8));
+        }
+        assert_eq!(cache.stats().entries, PREVIEW_CACHE_ENTRIES);
+        assert!(cache.get(&cache_key("k0")).is_some(), "a hit keeps k0");
+        cache.insert(cache_key("new"), preview_of_side(8));
+        assert_eq!(cache.stats().entries, PREVIEW_CACHE_ENTRIES);
+        assert!(cache.get(&cache_key("k1")).is_none(), "least recently used went");
+        assert!(cache.get(&cache_key("k0")).is_some(), "recently used stayed");
+        assert!(cache.get(&cache_key("new")).is_some());
+        // replacing the same key updates it in place instead of adding a second entry
+        let before = cache.stats().entries;
+        cache.insert(cache_key("new"), preview_of_side(8));
+        assert_eq!(cache.stats().entries, before);
+        cache.clear();
+        let s = cache.stats();
+        assert_eq!((s.entries, s.bytes), (0, 0));
+    }
+
+    #[test]
+    fn preview_cache_stays_under_its_byte_budget_and_skips_oversized_entries() {
+        let cache = PreviewCache::new();
+        let half = PREVIEW_CACHE_BYTES / 2;
+        cache.insert_weighted(cache_key("a"), preview_of_side(4), half);
+        cache.insert_weighted(cache_key("b"), preview_of_side(4), half);
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().bytes, PREVIEW_CACHE_BYTES);
+        cache.insert_weighted(cache_key("c"), preview_of_side(4), half + 1);
+        let s = cache.stats();
+        assert_eq!(s.entries, 1);
+        assert!(s.bytes <= PREVIEW_CACHE_BYTES);
+        assert!(cache.get(&cache_key("c")).is_some());
+        // an entry over the whole budget is not kept at all
+        cache.insert_weighted(cache_key("big"), preview_of_side(4), PREVIEW_CACHE_BYTES + 1);
+        assert_eq!(cache.stats().entries, 1);
+        assert!(cache.get(&cache_key("big")).is_none());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use iv_codec::Decoded;
 use iv_codec::encode::Encoders;
-use iv_core::{CancelToken, FormatId, ImageBuf, ImageInfo, Orientation};
+use iv_core::{CancelToken, ImageBuf, ImageInfo, Orientation};
 use iv_ops::apply::{Replayed, Stage};
 use iv_ops::{EditStack, Geometry, Op, Rect};
 use iv_pipeline::batch::{BatchEvent, Listing, Preview, Summary};
@@ -41,7 +41,6 @@ use super::shell::{self, Clip};
 use super::{UiEvent, batch_window, help, keys, menu, meta_window, panel, session, settings_window, theme, wake, wide};
 use crate::assoc::Check;
 use crate::batch::{self, Progress};
-use crate::clipboard;
 use crate::commands::Command;
 use crate::diag;
 use crate::edit::{
@@ -126,6 +125,12 @@ pub enum AppEvent {
         seq: u64,
         path: PathBuf,
         result: Result<Box<iv_codec::Metadata>, String>,
+        elapsed: Duration,
+    },
+    /// The image copy numbered `generation` ([`App::copy_image`]) is built, or why it failed.
+    ClipboardReady {
+        generation: u64,
+        result: Result<(u32, u32, Vec<Clip>), String>,
         elapsed: Duration,
     },
 }
@@ -401,8 +406,8 @@ pub struct App {
     crop_drag: Option<(CropHandle, Rect, (f64, f64))>,
     /// Hovered crop handle (for dynamic resize cursors in `WM_SETCURSOR`).
     crop_hover: Option<CropHandle>,
-    /// Cached smooth pixel-dimension badge drawn beside the crop box.
-    crop_label: Option<(String, u32, raster::Label)>,
+    /// Cached smooth pixel-dimension badges drawn beside the crop box (bounded LRU).
+    crop_label: super::label::LabelLruCache,
     /// Materialized preview pixels when the edit stack contains pixel ops.
     edited_cache: Option<EditedCache>,
     /// Active freehand brush drag painted incrementally onto a working copy.
@@ -420,6 +425,10 @@ pub struct App {
     saving: Option<SaveJob>,
     /// Waiting for the running save to succeed.
     after_save: Option<AfterSave>,
+    /// The image copy asked for last: a copy numbered anything else is dropped when it
+    /// arrives, and a running older copy is told to stop.
+    copy_gen: u64,
+    copy_cancel: CancelToken,
     encoders: Encoders,
     /// Two-page view: `Some(right_to_left)` when on.
     spread: Option<bool>,
@@ -470,8 +479,9 @@ pub struct App {
     hud_hover: Option<HudAction>,
     hud_pressed: Option<HudAction>,
     hud_layout: HudLayout,
-    /// The HUD's status text as last rasterised (whole, supersampled), its DPI, and the result.
-    hud_label: Option<(String, u32, raster::Label)>,
+    /// The HUD's status text as last rasterised (whole, supersampled), keyed by text and DPI in
+    /// a bounded LRU cache.
+    hud_label: super::label::LabelLruCache,
     mouse_tracked: bool,
     /// The monitor the window is on and its colour profile.
     monitor_colour: super::monitor_icc::Tracker,
@@ -551,7 +561,7 @@ impl App {
             selection: None,
             crop_drag: None,
             crop_hover: None,
-            crop_label: None,
+            crop_label: Default::default(),
             edited_cache: None,
             brush_live: None,
             edit_job: None,
@@ -563,6 +573,8 @@ impl App {
             edits: EditStack::new(),
             saving: None,
             after_save: None,
+            copy_gen: 0,
+            copy_cancel: CancelToken::new(),
             encoders: Encoders::default(),
             spread: None,
             panel: PanelState { quality: settings.save_quality, ..PanelState::default() },
@@ -593,7 +605,7 @@ impl App {
             hud_hover: None,
             hud_pressed: None,
             hud_layout: HudLayout::default(),
-            hud_label: None,
+            hud_label: Default::default(),
             mouse_tracked: false,
             monitor_colour: Default::default(),
         }
@@ -652,6 +664,9 @@ impl App {
                         if seq == self.batch_preview_seq {
                             batch_window::set_preview(result.as_deref().map_err(String::as_str));
                         }
+                    }
+                    AppEvent::ClipboardReady { generation, result, elapsed } => {
+                        self.handle_clipboard_ready(generation, result, elapsed)
                     }
                 }
             } else if let Some(e) = super::take_ui() {
@@ -1501,7 +1516,7 @@ impl App {
 mod tests {
     use super::*;
     use iv_codec::{Animation, AnimationFrame};
-    use iv_core::PixelFormat;
+    use iv_core::{FormatId, PixelFormat};
 
     fn animated(delays_ms: &[u64]) -> Arc<Decoded> {
         let frame = || ImageBuf::new(1, 1, PixelFormat::Rgba8, vec![0, 0, 0, 255]).unwrap();
@@ -1648,5 +1663,38 @@ mod tests {
         });
         assert_eq!(frame.hdr(), Some(target));
         assert_eq!(lookups, 2);
+    }
+
+    #[test]
+    fn a_newer_copy_supersedes_an_older_one_and_frees_its_memory() {
+        let _guard = shell::global_mem_test_lock();
+        let mut app = App::new(Keymap::defaults(), Trace::new(Instant::now(), false), Settings::default(), None, true);
+        let before = shell::live_global_mem();
+        // a result numbered 1 arrives when copy 2 is the latest: it is dropped and freed
+        app.copy_gen = 2;
+        let items = vec![Clip::standard_with(crate::clipboard::CF_DIB, 16, |b| b.fill(3)).unwrap()];
+        assert_eq!(shell::live_global_mem(), before + 1);
+        app.handle_clipboard_ready(1, Ok((64, 64, items)), Duration::from_millis(1));
+        assert_eq!(shell::live_global_mem(), before, "stale copy formats freed");
+        assert!(app.notice.is_none(), "stale copy shows no notice");
+        assert_eq!(app.copy_gen, 2);
+
+        // the latest copy with no window to put it on: fails cleanly and frees its formats
+        let items = vec![Clip::standard_with(crate::clipboard::CF_DIB, 16, |b| b.fill(3)).unwrap()];
+        app.handle_clipboard_ready(2, Ok((64, 64, items)), Duration::from_millis(1));
+        assert_eq!(shell::live_global_mem(), before, "failed copy formats freed");
+        assert!(app.notice.is_some(), "the failure is shown");
+
+        // a file or path copied while an image copy is being built: the image is told to stop,
+        // and is dropped even when it was already finished
+        let pending = CancelToken::new();
+        app.copy_cancel = pending.clone();
+        app.supersede_copy();
+        assert!(pending.is_cancelled());
+        app.notice = None;
+        let items = vec![Clip::standard_with(crate::clipboard::CF_DIB, 16, |b| b.fill(3)).unwrap()];
+        app.handle_clipboard_ready(2, Ok((64, 64, items)), Duration::from_millis(1));
+        assert_eq!(shell::live_global_mem(), before, "superseded copy formats freed");
+        assert!(app.notice.is_none(), "the newer copy's notice stays");
     }
 }

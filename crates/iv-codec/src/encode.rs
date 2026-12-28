@@ -1,6 +1,7 @@
 //! Encoders: each declares its options as data, so the CLI and the save dialog can validate and
 //! present them without per-format code.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -13,7 +14,8 @@ use image::codecs::qoi::QoiEncoder;
 use image::codecs::tiff::TiffEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ImageEncoder, RgbImage, RgbaImage};
-use iv_core::{Error, FormatId, ImageBuf, PixelFormat, Result};
+use iv_core::{CancelToken, Error, FormatId, ImageBuf, PixelFormat, Result};
+use rayon::prelude::*;
 // links the libjxl that `jxl_encode` and gamut-jxl call
 use iv_libjxl as _;
 
@@ -76,7 +78,8 @@ impl EncodeOptions {
         Ok(Self { values })
     }
 
-    fn get(&self, specs: &[OptionSpec], key: &str) -> i64 {
+    /// The value of `key` in these option specs: the stored value, or its default.
+    pub fn get(&self, specs: &[OptionSpec], key: &str) -> i64 {
         let spec = specs.iter().find(|s| s.key == key).expect("encoder reads only its own options");
         self.values.get(key).copied().unwrap_or(match spec.kind {
             OptionKind::Int { default, .. } => default,
@@ -127,6 +130,76 @@ fn err(id: &'static str, e: impl std::fmt::Display) -> Error {
     Error::Decode { codec: id, message: format!("encode: {e}") }
 }
 
+/// Pixels at which preparing an image is split across rayon threads.
+const PARALLEL_PIXELS: usize = 64 * 1024;
+
+/// Whether preparing `pixels` pixels should be split across threads.
+fn split_across_threads(pixels: usize) -> bool {
+    pixels >= PARALLEL_PIXELS && rayon::current_num_threads() > 1
+}
+
+/// Strips alpha from `pixels` 16-bit RGBA pixels into RGB.
+fn rgb16_from_rgba16(px: &[u16], pixels: usize) -> Vec<u16> {
+    if split_across_threads(pixels) {
+        let mut out = vec![0u16; pixels * 3];
+        out.par_chunks_mut(PARALLEL_PIXELS * 3).enumerate().for_each(|(i, chunk)| {
+            let first = i * PARALLEL_PIXELS;
+            let src = &px[first * 4..(first + chunk.len() / 3) * 4];
+            for (o, p) in chunk.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                *o = [p[0], p[1], p[2]];
+            }
+        });
+        out
+    } else {
+        px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
+    }
+}
+
+/// Strips alpha from `pixels` 8-bit RGBA pixels into RGB.
+fn rgb8_from_rgba8(rgba: &[u8], pixels: usize) -> Vec<u8> {
+    if split_across_threads(pixels) {
+        let mut out = vec![0u8; pixels * 3];
+        out.par_chunks_mut(PARALLEL_PIXELS * 3).enumerate().for_each(|(i, chunk)| {
+            let first = i * PARALLEL_PIXELS;
+            let src = &rgba[first * 4..(first + chunk.len() / 3) * 4];
+            for (o, p) in chunk.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                *o = [p[0], p[1], p[2]];
+            }
+        });
+        out
+    } else {
+        rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
+    }
+}
+
+/// Composites `pixels` 8-bit RGBA pixels over `background` into RGB.
+fn composite_over_background(rgba: &[u8], pixels: usize, background: [u8; 3]) -> Vec<u8> {
+    let blend = |p: &[u8; 4]| {
+        let a = p[3] as u32;
+        [0, 1, 2].map(|c| ((p[c] as u32 * a + background[c] as u32 * (255 - a) + 127) / 255) as u8)
+    };
+    if split_across_threads(pixels) {
+        let mut out = vec![0u8; pixels * 3];
+        out.par_chunks_mut(PARALLEL_PIXELS * 3).enumerate().for_each(|(i, chunk)| {
+            let first = i * PARALLEL_PIXELS;
+            let src = &rgba[first * 4..(first + chunk.len() / 3) * 4];
+            for (o, p) in chunk.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                *o = blend(p);
+            }
+        });
+        out
+    } else {
+        rgba.as_chunks::<4>().0.iter().flat_map(blend).collect()
+    }
+}
+
+/// The pixels [`prepare`] made, widened to RGBA the way a decoder gives them back: RGB becomes
+/// opaque RGBA, RGB/RGBA 8/16-bit keep their samples. For previews of lossless encodes, which
+/// need no second full-resolution decode to show what was written.
+pub fn prepared_pixels(prepared: DynamicImage) -> Result<ImageBuf> {
+    crate::builtin::image_rs::to_image_buf(prepared)
+}
+
 /// Converts pixels to what the encoder accepts: 16-bit only where supported, alpha dropped when
 /// the image is opaque (smaller files) and composited over `background` when the format has no
 /// alpha.
@@ -134,11 +207,12 @@ fn err(id: &'static str, e: impl std::fmt::Display) -> Error {
 /// Each result is made in one pass straight from `img`'s pixels: no intermediate full copy.
 pub fn prepare(img: &ImageBuf, info: &EncoderInfo, background: [u8; 3]) -> DynamicImage {
     let (w, h) = (img.width(), img.height());
+    let pixels = w as usize * h as usize;
     let opaque = img.is_opaque();
     if img.format() == PixelFormat::Rgba16 && info.supports_16bit {
         let px: &[u16] = bytemuck::cast_slice(img.data());
         if opaque || !info.supports_alpha {
-            let rgb: Vec<u16> = px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            let rgb = rgb16_from_rgba16(px, pixels);
             return DynamicImage::ImageRgb16(image::ImageBuffer::from_raw(w, h, rgb).expect("buffer matches size"));
         }
         return DynamicImage::ImageRgba16(
@@ -148,21 +222,13 @@ pub fn prepare(img: &ImageBuf, info: &EncoderInfo, background: [u8; 3]) -> Dynam
     // 8-bit (16-bit and float rounded down to it), read without a converted copy when it already is
     let rgba = img.to_rgba8();
     if opaque {
-        let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let rgb = rgb8_from_rgba8(&rgba, pixels);
         return DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, rgb).expect("buffer matches size"));
     }
     if info.supports_alpha {
         return DynamicImage::ImageRgba8(RgbaImage::from_raw(w, h, rgba.into_owned()).expect("buffer matches size"));
     }
-    let flat: Vec<u8> = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|p| {
-            let a = p[3] as u32;
-            [0, 1, 2].map(|c| ((p[c] as u32 * a + background[c] as u32 * (255 - a) + 127) / 255) as u8)
-        })
-        .collect();
+    let flat = composite_over_background(&rgba, pixels, background);
     DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, flat).expect("buffer matches size"))
 }
 
@@ -226,6 +292,54 @@ impl Encoder for Png {
     }
 }
 
+/// The PNG a clipboard copy offers when the image has transparency: the same lossless pixels as
+/// saving it as PNG, written with fast deflate and sub-row filtering. A paste target decodes it
+/// to exactly the same pixels; speed and memory matter more than file size on the clipboard.
+/// Encoding stops early with [`Error::Cancelled`] once `cancel` fires (a newer copy replaced it).
+pub fn png_for_clipboard(img: &ImageBuf, cancel: &CancelToken) -> Result<Vec<u8>> {
+    /// Passes output to the Vec, stopping the encoder at its next chunk once cancelled.
+    struct CancelWriter<'a> {
+        out: &'a mut Vec<u8>,
+        cancel: &'a CancelToken,
+    }
+
+    impl std::io::Write for CancelWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.cancel.is_cancelled() {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    cancel.check()?;
+    let mut out = Vec::new();
+    if img.format() == PixelFormat::Rgba8 && !img.is_opaque() {
+        // 8-bit RGBA with transparency: encode the buffer as it is, with no full-size copy
+        // (the generic path below would clone it into an owned RGBA image first).
+        let rgba = img.to_rgba8();
+        let writer = CancelWriter { out: &mut out, cancel };
+        let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+        let result = encoder.write_image(rgba.as_ref(), img.width(), img.height(), image::ExtendedColorType::Rgba8);
+        drop(rgba);
+        result.map_err(|e| if cancel.is_cancelled() { Error::Cancelled } else { err("png", e) })?;
+        return Ok(out);
+    }
+    const PNG_INFO: EncoderInfo = info!("png", FormatId::Png, alpha: true, deep: true, lossy: false, icc: true);
+    let prepared = prepare(img, &PNG_INFO, [255; 3]);
+    let writer = CancelWriter { out: &mut out, cancel };
+    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+    encoder
+        .write_image(prepared.as_bytes(), prepared.width(), prepared.height(), prepared.color().into())
+        .map_err(|e| if cancel.is_cancelled() { Error::Cancelled } else { err("png", e) })?;
+    Ok(out)
+}
+
 struct Webp(EncoderInfo);
 impl Encoder for Webp {
     fn info(&self) -> &EncoderInfo {
@@ -244,13 +358,25 @@ impl Encoder for Webp {
             return Ok(out);
         }
         let q = opts.get(self.options(), "quality") as f32;
-        let rgba = img.to_rgba8();
         let has_alpha = img.color().has_alpha();
         let simple = if has_alpha {
-            webp::Encoder::from_rgba(rgba.as_raw(), img.width(), img.height()).encode(q)
+            match img {
+                DynamicImage::ImageRgba8(i) => {
+                    webp::Encoder::from_rgba(i.as_raw(), img.width(), img.height()).encode(q)
+                }
+                _ => {
+                    let rgba = img.to_rgba8();
+                    webp::Encoder::from_rgba(rgba.as_raw(), img.width(), img.height()).encode(q)
+                }
+            }
         } else {
-            let rgb = img.to_rgb8();
-            webp::Encoder::from_rgb(rgb.as_raw(), img.width(), img.height()).encode(q)
+            match img {
+                DynamicImage::ImageRgb8(i) => webp::Encoder::from_rgb(i.as_raw(), img.width(), img.height()).encode(q),
+                _ => {
+                    let rgb = img.to_rgb8();
+                    webp::Encoder::from_rgb(rgb.as_raw(), img.width(), img.height()).encode(q)
+                }
+            }
         };
         crate::webp_container::with_metadata(&simple, img.width(), img.height(), has_alpha, meta)
             .map_err(|e| err(self.0.id, e))
@@ -307,13 +433,16 @@ impl Encoder for Avif {
             return Err(err(self.0.id, "the image is empty"));
         }
         // the encoders take 8-bit RGBA, and leave the alpha plane out when every pixel is opaque
-        let rgba = img.to_rgba8();
         let subsampling = match get("subsampling") {
             1 => Some(Subsampling::Cs422),
             2 => Some(Subsampling::Cs420),
             _ => None,
         };
         if let Some(subsampling) = subsampling {
+            let rgba: Cow<'_, [u8]> = match img {
+                DynamicImage::ImageRgba8(i) => Cow::Borrowed(i.as_raw().as_slice()),
+                _ => Cow::Owned(img.to_rgba8().into_raw()),
+            };
             let settings = avif_encode::Settings {
                 quality,
                 alpha_quality,
@@ -322,7 +451,7 @@ impl Encoder for Avif {
                 subsampling,
                 exif,
             };
-            return avif_encode::encode(rgba.as_raw(), w, h, &settings).map_err(|e| err(self.0.id, e));
+            return avif_encode::encode(rgba.as_ref(), w, h, &settings).map_err(|e| err(self.0.id, e));
         }
         let depth = if ten_bits { ravif::BitDepth::Ten } else { ravif::BitDepth::Eight };
         let mut enc = ravif::Encoder::new()
@@ -333,8 +462,22 @@ impl Encoder for Avif {
         if let Some(exif) = exif {
             enc = enc.with_exif(exif);
         }
-        let pixels: &[ravif::RGBA8] = bytemuck::cast_slice(rgba.as_raw());
-        let encoded = enc.encode_rgba(ravif::Img::new(pixels, w, h)).map_err(|e| err(self.0.id, e))?;
+        let encoded = match img {
+            DynamicImage::ImageRgb8(i) => {
+                let pixels: &[ravif::RGB8] = bytemuck::cast_slice(i.as_raw());
+                enc.encode_rgb(ravif::Img::new(pixels, w, h))
+            }
+            DynamicImage::ImageRgba8(i) => {
+                let pixels: &[ravif::RGBA8] = bytemuck::cast_slice(i.as_raw());
+                enc.encode_rgba(ravif::Img::new(pixels, w, h))
+            }
+            _ => {
+                let rgba = img.to_rgba8();
+                let pixels: &[ravif::RGBA8] = bytemuck::cast_slice(rgba.as_raw());
+                enc.encode_rgba(ravif::Img::new(pixels, w, h))
+            }
+        };
+        let encoded = encoded.map_err(|e| err(self.0.id, e))?;
         Ok(encoded.avif_file)
     }
 }
@@ -553,6 +696,17 @@ impl Encoders {
     pub fn all(&self) -> impl Iterator<Item = &Arc<dyn Encoder>> {
         self.list.iter()
     }
+
+    /// The same encoders with `encoder` replacing the one for its format (or added when the
+    /// format had none).
+    pub fn with_encoder(mut self, encoder: Arc<dyn Encoder>) -> Self {
+        let format = encoder.info().format;
+        match self.list.iter_mut().find(|e| e.info().format == format) {
+            Some(slot) => *slot = encoder,
+            None => self.list.push(encoder),
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -588,5 +742,187 @@ mod tests {
         assert_eq!(png.as_bytes(), &[0, 0, 0, 0], "alpha kept");
         let opaque = ImageBuf::new(1, 1, PixelFormat::Rgba8, vec![1, 2, 3, 255]).unwrap();
         assert_eq!(prepare(&opaque, enc.for_format(FormatId::Png).unwrap().info(), [0; 3]).as_bytes(), &[1, 2, 3]);
+    }
+
+    /// The pre-parallel implementation of [`prepare`], kept as the bit-exact reference.
+    fn sequential_prepare(img: &ImageBuf, info: &EncoderInfo, background: [u8; 3]) -> DynamicImage {
+        let (w, h) = (img.width(), img.height());
+        let opaque = img.is_opaque();
+        if img.format() == PixelFormat::Rgba16 && info.supports_16bit {
+            let px: &[u16] = bytemuck::cast_slice(img.data());
+            if opaque || !info.supports_alpha {
+                let rgb: Vec<u16> = px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                return DynamicImage::ImageRgb16(image::ImageBuffer::from_raw(w, h, rgb).expect("buffer matches size"));
+            }
+            return DynamicImage::ImageRgba16(
+                image::ImageBuffer::from_raw(w, h, px.to_vec()).expect("buffer matches size"),
+            );
+        }
+        let rgba = img.to_rgba8();
+        if opaque {
+            let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            return DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, rgb).expect("buffer matches size"));
+        }
+        if info.supports_alpha {
+            return DynamicImage::ImageRgba8(
+                RgbaImage::from_raw(w, h, rgba.into_owned()).expect("buffer matches size"),
+            );
+        }
+        let flat: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let a = p[3] as u32;
+                [0, 1, 2].map(|c| ((p[c] as u32 * a + background[c] as u32 * (255 - a) + 127) / 255) as u8)
+            })
+            .collect();
+        DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, flat).expect("buffer matches size"))
+    }
+
+    fn assert_same_prepared(got: &DynamicImage, want: &DynamicImage, label: &str) {
+        assert_eq!(got.color(), want.color(), "{label} color");
+        assert_eq!((got.width(), got.height()), (want.width(), want.height()), "{label} size");
+        assert_eq!(got.as_bytes(), want.as_bytes(), "{label} bytes");
+    }
+
+    fn prepare_images(w: u32, h: u32) -> Vec<(&'static str, ImageBuf)> {
+        let pixels = w as usize * h as usize;
+        let mut d8 = Vec::with_capacity(pixels * 4);
+        let mut d8m = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            let p = [i as u8, (i * 3) as u8, (i * 7) as u8];
+            d8.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            let a = if i % 7 == 0 { 0 } else { (i % 251) as u8 };
+            d8m.extend_from_slice(&[p[0], p[1], p[2], a]);
+        }
+        let mut d16 = Vec::with_capacity(pixels * 4);
+        let mut d16m = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            let p = [(i * 211) as u16, (i * 997) as u16, u16::MAX - (i * 17 % 4096) as u16];
+            d16.extend_from_slice(&[p[0], p[1], p[2], u16::MAX]);
+            let a = if i % 5 == 0 { 0 } else { (i % 65535) as u16 };
+            d16m.extend_from_slice(&[p[0], p[1], p[2], a]);
+        }
+        let mut d32 = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            let p = match i % 29 {
+                0 => [f32::NAN, f32::INFINITY, -1.0, 1.0],
+                1 => [-5.0, 0.0, 100.0, 0.5],
+                2 => [f32::NAN, f32::NAN, f32::NAN, f32::NAN],
+                _ => [
+                    ((i * 37) % 1000) as f32 / 211.0,
+                    ((i * 91) % 1000) as f32 / 613.0,
+                    ((i * 13) % 1000) as f32 / 977.0,
+                    if i % 9 == 0 { 0.0 } else { 1.0 },
+                ],
+            };
+            d32.extend_from_slice(&p);
+        }
+        vec![
+            ("Rgba8 opaque", ImageBuf::new(w, h, PixelFormat::Rgba8, d8).unwrap()),
+            ("Rgba8 mixed", ImageBuf::new(w, h, PixelFormat::Rgba8, d8m).unwrap()),
+            (
+                "Rgba16 opaque",
+                ImageBuf::new(w, h, PixelFormat::Rgba16, bytemuck::cast_slice::<u16, u8>(&d16).to_vec()).unwrap(),
+            ),
+            (
+                "Rgba16 mixed",
+                ImageBuf::new(w, h, PixelFormat::Rgba16, bytemuck::cast_slice::<u16, u8>(&d16m).to_vec()).unwrap(),
+            ),
+            (
+                "RgbaF32 hostile",
+                ImageBuf::new(w, h, PixelFormat::RgbaF32, bytemuck::cast_slice::<f32, u8>(&d32).to_vec()).unwrap(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn parallel_prepare_is_bit_identical_to_sequential() {
+        let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool2 = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let infos = [
+            EncoderInfo {
+                id: "jpeg",
+                format: FormatId::Jpeg,
+                supports_alpha: false,
+                supports_16bit: false,
+                lossy: true,
+                embeds_icc: true,
+            },
+            EncoderInfo {
+                id: "png",
+                format: FormatId::Png,
+                supports_alpha: true,
+                supports_16bit: true,
+                lossy: false,
+                embeds_icc: true,
+            },
+            EncoderInfo {
+                id: "webp",
+                format: FormatId::Webp,
+                supports_alpha: true,
+                supports_16bit: false,
+                lossy: true,
+                embeds_icc: true,
+            },
+            EncoderInfo {
+                id: "deep-noalpha",
+                format: FormatId::Tiff,
+                supports_alpha: false,
+                supports_16bit: true,
+                lossy: false,
+                embeds_icc: true,
+            },
+        ];
+        let dims = [(1, 1), (33, 17), (1, 100_000), (100_000, 1), (257, 257)];
+        for (w, h) in dims {
+            let pixels = w as usize * h as usize;
+            assert_eq!(pool2.install(|| split_across_threads(pixels)), pixels >= PARALLEL_PIXELS);
+            for (tag, img) in prepare_images(w, h) {
+                for info in &infos {
+                    let want = pool1.install(|| sequential_prepare(&img, info, [12, 34, 56]));
+                    let got = pool2.install(|| prepare(&img, info, [12, 34, 56]));
+                    assert_same_prepared(&got, &want, &format!("{tag} {} {w}x{h}", info.id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avif_encode_rgb_and_opaque_rgba_produce_the_same_file() {
+        let enc = Avif(EncoderInfo {
+            id: "avif",
+            format: FormatId::Avif,
+            supports_alpha: true,
+            supports_16bit: false,
+            lossy: true,
+            embeds_icc: false,
+        });
+        let opts = EncodeOptions::parse(AVIF_OPTIONS, &["speed=10".to_string()]).unwrap();
+        let rgb: Vec<u8> = (0..8 * 8 * 3).map(|i| (i * 37 % 256) as u8).collect();
+        let rgba: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let rgb_img = DynamicImage::ImageRgb8(RgbImage::from_raw(8, 8, rgb).unwrap());
+        let rgba_img = DynamicImage::ImageRgba8(RgbaImage::from_raw(8, 8, rgba).unwrap());
+        let a = enc.encode(&rgb_img, &opts, &Metadata::default()).unwrap();
+        let b = enc.encode(&rgba_img, &opts, &Metadata::default()).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn clipboard_png_is_lossless_rgba_and_stops_when_cancelled() {
+        let img = ImageBuf::new(2, 1, PixelFormat::Rgba8, vec![1, 2, 3, 255, 4, 5, 6, 128]).unwrap();
+        let bytes = png_for_clipboard(&img, &CancelToken::never()).unwrap();
+        assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        assert_eq!(&bytes[16..24], &[0, 0, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(bytes[24], 8, "8-bit");
+        assert_eq!(bytes[25], 6, "RGBA");
+        // a consumer decodes it back to exactly the same pixels
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.as_raw(), &[1, 2, 3, 255, 4, 5, 6, 128]);
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(matches!(png_for_clipboard(&img, &cancel), Err(Error::Cancelled)));
     }
 }
