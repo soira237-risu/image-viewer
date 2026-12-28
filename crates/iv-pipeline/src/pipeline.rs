@@ -20,7 +20,7 @@
 //! decode), and a neighbour whose result would only push out nearer images is not kept: no
 //! decode is thrown away and repeated on every step through large images.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -126,6 +126,14 @@ struct State {
     used_bytes: u64,
     /// Current image first, then prefetch targets nearest-first.
     plan: Vec<PathBuf>,
+    /// First position in `plan` of every path in it (duplicates keep their first position), so
+    /// cache bookkeeping can test membership and rank without scanning the plan.
+    plan_rank: HashMap<PathBuf, usize>,
+    /// Cache entries outside `plan`, ordered by their unique `last_used` tick (oldest first), so
+    /// eviction removes least-recently-used entries without scanning or sorting the cache.
+    non_plan: BTreeMap<u64, PathBuf>,
+    /// Total bytes of the cache entries indexed in `non_plan`.
+    non_plan_bytes: u64,
     foreground: VecDeque<Job>,
     background: VecDeque<Job>,
     /// Decodes running, with the token of the newest job per path. A cancelled job keeps running
@@ -155,6 +163,9 @@ struct State {
     /// Cached size of images decoded before (kept for the plan and the cache only), so
     /// prefetching knows which neighbours fit.
     sizes: HashMap<PathBuf, u64>,
+    /// Remembered sizes that may no longer be cached or in the plan; pruned on the next request
+    /// without scanning every remembered size.
+    stale_sizes: HashSet<PathBuf>,
     /// Cached size of the last image decoded: the estimate for neighbours not decoded yet.
     typical_bytes: u64,
     /// The colour space of the monitor the pixels are shown on; `None` for sRGB.
@@ -191,32 +202,161 @@ pub struct Pipeline {
 }
 
 impl State {
+    /// Adds `path` to the cache and its indexes (replacing any existing entry for `path`).
+    fn insert_cached(&mut self, path: PathBuf, decoded: Arc<Decoded>, bytes: u64, last_used: u64) {
+        let in_plan = self.plan_rank.contains_key(&path);
+        if let Some(old) = self.cache.remove(&path) {
+            self.used_bytes -= old.bytes;
+            if !in_plan {
+                let removed = self.non_plan.remove(&old.last_used);
+                debug_assert!(removed.is_some(), "non-plan entry missing from LRU index");
+                self.non_plan_bytes -= old.bytes;
+            }
+        }
+        if !in_plan {
+            let prev = self.non_plan.insert(last_used, path.clone());
+            debug_assert!(prev.is_none(), "duplicate LRU tick {last_used}");
+            self.non_plan_bytes += bytes;
+        }
+        self.cache.insert(path, Entry { decoded, bytes, last_used });
+        self.used_bytes += bytes;
+    }
+
+    /// Remembers the decoded size of `path`; marks it for pruning when it is neither cached nor
+    /// in the plan (the next request drops it if it still is not).
+    fn insert_size(&mut self, path: PathBuf, bytes: u64) {
+        if self.cache.contains_key(&path) || self.plan_rank.contains_key(&path) {
+            self.stale_sizes.remove(&path);
+        } else {
+            self.stale_sizes.insert(path.clone());
+        }
+        self.sizes.insert(path, bytes);
+    }
+
+    /// Drops remembered sizes that are neither cached nor in the plan, inspecting only paths
+    /// that may have become stale since the previous request.
+    fn prune_sizes(&mut self) {
+        let State { sizes, cache, plan_rank, stale_sizes, .. } = self;
+        for p in stale_sizes.drain() {
+            if !cache.contains_key(&p) && !plan_rank.contains_key(&p) {
+                sizes.remove(&p);
+            }
+        }
+    }
+
+    /// Removes `path` from the cache and its indexes, returning the evicted entry.
+    fn remove_cached(&mut self, path: &Path) -> Option<Entry> {
+        let e = self.cache.remove(path)?;
+        self.used_bytes -= e.bytes;
+        if !self.plan_rank.contains_key(path) {
+            let removed = self.non_plan.remove(&e.last_used);
+            debug_assert!(removed.is_some(), "non-plan entry missing from LRU index");
+            self.non_plan_bytes -= e.bytes;
+        }
+        if self.sizes.contains_key(path) {
+            self.stale_sizes.insert(path.to_path_buf());
+        }
+        Some(e)
+    }
+
+    /// Updates the LRU tick of a cached `path` and returns its pixels.
+    fn touch_cached(&mut self, path: &Path, last_used: u64) -> Option<Arc<Decoded>> {
+        let in_plan = self.plan_rank.contains_key(path);
+        let e = self.cache.get_mut(path)?;
+        let old_tick = e.last_used;
+        e.last_used = last_used;
+        let decoded = e.decoded.clone();
+        if !in_plan {
+            let removed = self.non_plan.remove(&old_tick);
+            debug_assert!(removed.is_some(), "non-plan entry missing from LRU index");
+            let prev = self.non_plan.insert(last_used, path.to_path_buf());
+            debug_assert!(prev.is_none(), "duplicate LRU tick {last_used}");
+        }
+        Some(decoded)
+    }
+
+    /// Replaces `plan` and moves only the cache entries whose plan membership changed between
+    /// the non-plan LRU index and the plan index, so a plan update is O(plan), not O(cache).
+    fn set_plan(&mut self, plan: Vec<PathBuf>) {
+        let mut rank = HashMap::with_capacity(plan.len());
+        for (i, p) in plan.iter().enumerate() {
+            rank.entry(p.clone()).or_insert(i);
+        }
+        let State { cache, non_plan, non_plan_bytes, plan_rank, sizes, stale_sizes, .. } = self;
+        for p in plan_rank.keys() {
+            if !rank.contains_key(p) {
+                if let Some(e) = cache.get(p) {
+                    let prev = non_plan.insert(e.last_used, p.clone());
+                    debug_assert!(prev.is_none(), "entry leaving the plan already outside it");
+                    *non_plan_bytes += e.bytes;
+                } else if sizes.contains_key(p) {
+                    stale_sizes.insert(p.clone());
+                }
+            }
+        }
+        for p in rank.keys() {
+            if !plan_rank.contains_key(p)
+                && let Some(e) = cache.get(p)
+            {
+                let removed = non_plan.remove(&e.last_used);
+                debug_assert!(removed.is_some(), "entry entering the plan missing from LRU index");
+                *non_plan_bytes -= e.bytes;
+            }
+        }
+        *plan_rank = rank;
+        self.plan = plan;
+    }
+
+    /// Drops every cached entry and its indexes, keeping the plan (a monitor colour change).
+    fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.used_bytes = 0;
+        self.non_plan.clear();
+        self.non_plan_bytes = 0;
+        let State { sizes, stale_sizes, .. } = self;
+        stale_sizes.clear();
+        stale_sizes.extend(sizes.keys().cloned());
+    }
+
     /// Evicts until `used_bytes <= budget`: least-recently-used entries outside the plan first,
     /// then plan entries from the far end. `keep` is never evicted.
     fn enforce_budget(&mut self, budget: u64, keep: Option<&Path>) {
         if self.used_bytes <= budget {
             return;
         }
-        let mut outside: Vec<(u64, PathBuf)> = self
-            .cache
-            .iter()
-            .filter(|(p, _)| !self.plan.contains(p) && Some(p.as_path()) != keep)
-            .map(|(p, e)| (e.last_used, p.clone()))
-            .collect();
-        outside.sort();
-        let far_plan: Vec<PathBuf> = self
-            .plan
-            .iter()
-            .rev()
-            .filter(|p| self.cache.contains_key(*p) && Some(p.as_path()) != keep)
-            .cloned()
-            .collect();
-        for victim in outside.into_iter().map(|(_, p)| p).chain(far_plan) {
+        // Non-plan entries come from the LRU index oldest first: O(k log N) for k victims.
+        while self.used_bytes > budget {
+            let Some(tick) = self.non_plan.iter().find(|(_, p)| Some(p.as_path()) != keep).map(|(&t, _)| t) else {
+                break;
+            };
+            let Some(path) = self.non_plan.remove(&tick) else { unreachable!() };
+            let Some(e) = self.cache.remove(&path) else {
+                debug_assert!(false, "non-plan LRU index out of sync with cache");
+                continue;
+            };
+            debug_assert_eq!(e.last_used, tick);
+            self.used_bytes -= e.bytes;
+            self.non_plan_bytes -= e.bytes;
+            if self.sizes.contains_key(&path) {
+                self.stale_sizes.insert(path);
+            }
+        }
+        if self.used_bytes <= budget {
+            return;
+        }
+        // Then plan entries farthest-first; `keep` (the current image) is never evicted.
+        for victim in self.plan.iter().rev() {
             if self.used_bytes <= budget {
                 break;
             }
-            if let Some(e) = self.cache.remove(&victim) {
+            if Some(victim.as_path()) == keep {
+                continue;
+            }
+            if let Some(e) = self.cache.remove(victim) {
                 self.used_bytes -= e.bytes;
+                if self.sizes.contains_key(victim) {
+                    self.stale_sizes.insert(victim.clone());
+                }
             }
         }
     }
@@ -241,15 +381,18 @@ impl State {
     /// current image). Otherwise keeping it would push out an image the user reaches first,
     /// which would then be decoded again.
     fn has_room_for(&self, path: &Path, bytes: u64, budget: u64) -> bool {
-        let Some(pos) = self.plan.iter().position(|p| p == path) else { return false };
+        let Some(&pos) = self.plan_rank.get(path) else { return false };
         let replaced = self.cache.get(path).map_or(0, |e| e.bytes);
-        let evictable: u64 = self
-            .cache
-            .iter()
-            .filter(|(p, _)| p.as_path() != path)
-            .filter(|(p, _)| self.plan.iter().position(|q| q == *p).is_none_or(|q| q > pos))
-            .map(|(_, e)| e.bytes)
-            .sum();
+        // Every non-plan entry is evictable, plus plan entries strictly farther in it than
+        // `path`. Both are found without walking the cache.
+        let mut evictable = self.non_plan_bytes;
+        for (p, &rank) in &self.plan_rank {
+            if rank > pos
+                && let Some(e) = self.cache.get(p)
+            {
+                evictable += e.bytes;
+            }
+        }
         (self.used_bytes - replaced).saturating_add(bytes) <= budget.saturating_add(evictable)
     }
 
@@ -421,22 +564,17 @@ impl Shared {
                 Ok(Some(decoded)) => {
                     let decoded = Arc::new(decoded);
                     let bytes = decoded.memory_size() as u64;
-                    st.sizes.insert(job.path.clone(), bytes);
+                    st.insert_size(job.path.clone(), bytes);
                     st.typical_bytes = bytes;
                     let keep = match job.kind {
-                        Kind::Foreground => st.plan.contains(&job.path) || quick_frame,
+                        Kind::Foreground => st.plan_rank.contains_key(&job.path) || quick_frame,
                         // a prefetch of the image on screen is kept like a foreground load
                         Kind::Prefetch => is_current || st.has_room_for(&job.path, bytes, self.config.budget_bytes),
                     };
                     if keep {
                         st.tick += 1;
                         let last_used = st.tick;
-                        if let Some(old) =
-                            st.cache.insert(job.path.clone(), Entry { decoded: decoded.clone(), bytes, last_used })
-                        {
-                            st.used_bytes -= old.bytes;
-                        }
-                        st.used_bytes += bytes;
+                        st.insert_cached(job.path.clone(), decoded.clone(), bytes, last_used);
                         let current = st.plan.first().cloned();
                         st.enforce_budget(self.config.budget_bytes, current.as_deref());
                     }
@@ -627,15 +765,16 @@ impl Pipeline {
     fn request_inner(&self, current: &Path, prefetch: &[PathBuf], quick: bool) -> Option<Arc<Decoded>> {
         let mut st = self.shared.lock();
         st.quick = quick;
-        st.plan.clear();
-        st.plan.push(current.to_path_buf());
-        st.plan.extend(prefetch.iter().filter(|p| p.as_path() != current).cloned());
+        let mut plan = Vec::with_capacity(1 + prefetch.len());
+        plan.push(current.to_path_buf());
+        plan.extend(prefetch.iter().filter(|p| p.as_path() != current).cloned());
+        st.set_plan(plan);
 
         // quick browsing keeps every running foreground decode: each is an image flipped past that
         // is shown when it ends (at most one of them is live, see `foreground_may_start`)
         for (path, token) in &st.in_flight {
             let kept = quick && st.foreground_running.iter().any(|(_, t)| t.same(token));
-            if !st.plan.contains(path) && !kept {
+            if !st.plan_rank.contains_key(path) && !kept {
                 token.cancel();
             }
         }
@@ -644,10 +783,7 @@ impl Pipeline {
 
         st.tick += 1;
         let tick = st.tick;
-        let hit = st.cache.get_mut(current).map(|e| {
-            e.last_used = tick;
-            e.decoded.clone()
-        });
+        let hit = st.touch_cached(current, tick);
         // a decode of this image that was cancelled when the user left it will not be announced
         if hit.is_none() && !st.running(current) {
             // an explicit request retries a file that failed before
@@ -655,8 +791,7 @@ impl Pipeline {
             st.foreground.push_back(Job::new(current.to_path_buf(), Kind::Foreground));
         }
         // remembered sizes are only needed for what may be asked for or evicted next
-        let State { sizes, plan, cache, .. } = &mut *st;
-        sizes.retain(|p, _| cache.contains_key(p) || plan.contains(p));
+        st.prune_sizes();
         // neighbours nearest first, as far as they fit in the budget beside the current image:
         // one that does not fit would only be decoded to be thrown away (and decoded again on the
         // next step)
@@ -687,9 +822,7 @@ impl Pipeline {
     /// and its result dropped, so the next request decodes the file anew.
     pub fn invalidate(&self, path: &Path) {
         let mut st = self.shared.lock();
-        if let Some(e) = st.cache.remove(path) {
-            st.used_bytes -= e.bytes;
-        }
+        st.remove_cached(path);
         if let Some(token) = st.in_flight.remove(path) {
             token.cancel();
             st.stale.push(token);
@@ -697,6 +830,7 @@ impl Pipeline {
         st.failed.remove(path);
         st.too_big_to_prefetch.remove(path);
         st.sizes.remove(path);
+        st.stale_sizes.remove(path);
     }
 
     /// Shows pixels in the colour space of the monitor described by `profile` (`None`, or an
@@ -712,8 +846,7 @@ impl Pipeline {
         }
         st.display = profile;
         st.display_generation += 1;
-        st.cache.clear();
-        st.used_bytes = 0;
+        st.clear_cache();
         // a running decode for the old monitor no longer counts as the image's load: asking for
         // it again starts one for the new monitor (and the old one's result is dropped)
         for (_, token) in st.in_flight.drain() {
@@ -768,7 +901,9 @@ mod too_big_tests {
     use super::*;
 
     fn on_screen(path: &Path) -> State {
-        State { plan: vec![path.to_path_buf()], ..State::default() }
+        let mut st = State::default();
+        st.set_plan(vec![path.to_path_buf()]);
+        st
     }
 
     fn queued(st: &State) -> usize {
@@ -841,5 +976,464 @@ mod failure_kind_tests {
         let heif = Error::CodecMissing { format: FormatId::Heif };
         assert_eq!(FailureKind::of(&heif), FailureKind::CodecMissing { format: FormatId::Heif });
         assert_eq!(FailureKind::of(&Error::decode("x", "bad huffman table")), FailureKind::Other);
+    }
+}
+
+#[cfg(test)]
+mod cache_index_tests {
+    use super::*;
+
+    fn decoded() -> Arc<Decoded> {
+        let image = ImageBuf::new(1, 1, PixelFormat::Rgba8, vec![0; 4]).unwrap();
+        let info = ImageInfo {
+            format: FormatId::Png,
+            codec: "test",
+            width: 1,
+            height: 1,
+            frame_count: Some(1),
+            has_alpha: false,
+            bits_per_channel: 8,
+            orientation: iv_core::Orientation::Normal,
+            icc_profile: None,
+            exif: None,
+        };
+        Arc::new(Decoded::still(info, image))
+    }
+
+    fn check_invariants(st: &State) {
+        let mut rank = HashMap::new();
+        for (i, p) in st.plan.iter().enumerate() {
+            rank.entry(p.clone()).or_insert(i);
+        }
+        assert_eq!(st.plan_rank, rank, "plan_rank must hold first positions");
+        let mut non_plan = BTreeMap::new();
+        let mut ticks = HashSet::new();
+        let mut total = 0u64;
+        for (p, e) in &st.cache {
+            total += e.bytes;
+            assert!(ticks.insert(e.last_used), "duplicate last_used tick {}", e.last_used);
+            if !st.plan_rank.contains_key(p) {
+                non_plan.insert(e.last_used, p.clone());
+            }
+        }
+        assert_eq!(st.non_plan, non_plan, "non_plan index out of sync");
+        assert_eq!(st.non_plan_bytes, non_plan.values().map(|p| st.cache[p].bytes).sum::<u64>());
+        assert_eq!(st.used_bytes, total);
+        for p in st.sizes.keys() {
+            if !st.cache.contains_key(p) && !st.plan_rank.contains_key(p) {
+                assert!(st.stale_sizes.contains(p), "unpruned stale size {p:?} is not tracked");
+            }
+        }
+        assert!(st.stale_sizes.iter().all(|p| st.sizes.contains_key(p)));
+    }
+
+    fn insert_all(st: &mut State, entries: &[(&str, u64, u64)]) {
+        let decoded = decoded();
+        for &(name, bytes, tick) in entries {
+            st.insert_cached(PathBuf::from(name), decoded.clone(), bytes, tick);
+        }
+    }
+
+    #[test]
+    fn enforce_budget_evicts_non_plan_lru_first_then_plan_farthest() {
+        for (budget, expect) in [
+            (45u64, vec!["a", "b", "c", "d"]),
+            (35u64, vec!["a", "b", "c"]),
+            (20u64, vec!["a", "b"]),
+            (5u64, vec!["a"]),
+        ] {
+            let mut st = State::default();
+            st.set_plan(["a", "b", "c", "d"].iter().map(PathBuf::from).collect());
+            insert_all(
+                &mut st,
+                &[("a", 10, 100), ("b", 10, 5), ("c", 10, 6), ("d", 10, 7), ("x", 10, 1), ("y", 10, 2), ("z", 10, 3)],
+            );
+            st.enforce_budget(budget, Some(Path::new("a")));
+            check_invariants(&st);
+            let mut remaining: Vec<String> = st.cache.keys().map(|p| p.to_string_lossy().into_owned()).collect();
+            remaining.sort();
+            let expect: Vec<String> = expect.iter().map(|s| s.to_string()).collect();
+            assert_eq!(remaining, expect, "budget {budget}");
+            assert!(st.cache.contains_key(Path::new("a")), "keep is never evicted");
+            assert!(st.used_bytes <= budget.max(10), "budget {budget}: {}", st.used_bytes);
+        }
+    }
+
+    #[test]
+    fn oversized_current_image_is_kept_when_over_budget() {
+        let decoded = decoded();
+        let current = PathBuf::from("current");
+        let old = PathBuf::from("old");
+        let mut st = State::default();
+        st.set_plan(vec![current.clone()]);
+        st.insert_cached(current.clone(), decoded.clone(), 70 * 1024 * 1024, 2);
+        st.insert_cached(old.clone(), decoded, 1024 * 1024, 1);
+        st.insert_size(current.clone(), 70 * 1024 * 1024);
+        st.insert_size(old.clone(), 1024 * 1024);
+        st.enforce_budget(64 * 1024 * 1024, Some(current.as_path()));
+        check_invariants(&st);
+        assert!(st.cache.contains_key(&current), "an image larger than the budget stays while current");
+        assert!(!st.cache.contains_key(&old), "the non-plan entry is evicted first");
+        assert_eq!(st.used_bytes, 70 * 1024 * 1024);
+        // Calling it again is a no-op that still never drops the current image.
+        st.enforce_budget(64 * 1024 * 1024, Some(current.as_path()));
+        assert!(st.cache.contains_key(&current));
+        check_invariants(&st);
+    }
+
+    #[test]
+    fn empty_plan_has_no_room_and_evicts_oldest_lru_first() {
+        let mut st = State::default();
+        insert_all(&mut st, &[("p1", 10, 1), ("p2", 10, 2), ("p3", 10, 3), ("p4", 10, 4), ("p5", 10, 5)]);
+        assert!(!st.has_room_for(Path::new("p1"), 10, u64::MAX), "no plan entry can be previewed");
+        st.enforce_budget(25, None);
+        check_invariants(&st);
+        let remaining: HashSet<PathBuf> = st.cache.keys().cloned().collect();
+        assert_eq!(remaining, ["p4", "p5"].iter().map(PathBuf::from).collect::<HashSet<_>>());
+        assert_eq!(st.used_bytes, 20);
+        assert_eq!(st.non_plan_bytes, 20);
+        assert!(st.plan_rank.is_empty());
+    }
+
+    #[test]
+    fn duplicate_plan_paths_use_first_position_and_evict_farthest_first() {
+        let mut st = State::default();
+        st.set_plan(["a", "b", "a", "c", "b"].iter().map(PathBuf::from).collect());
+        insert_all(&mut st, &[("a", 10, 1), ("b", 20, 2), ("c", 30, 3), ("d", 40, 4)]);
+        check_invariants(&st);
+        assert_eq!(st.plan_rank.get(Path::new("a")), Some(&0));
+        assert_eq!(st.plan_rank.get(Path::new("b")), Some(&1));
+        assert_eq!(st.plan_rank.get(Path::new("c")), Some(&3));
+        // pos(b)=1: d (non-plan 40) + c (rank 3 > 1, 30) are evictable; a (rank 0) is not.
+        assert!(st.has_room_for(Path::new("b"), 5, 15));
+        assert!(!st.has_room_for(Path::new("b"), 5, 10));
+        assert!(!st.has_room_for(Path::new("d"), 5, u64::MAX), "outside the plan");
+        // keep a: evict d (outside), then b from the far duplicate end.
+        st.enforce_budget(50, Some(Path::new("a")));
+        check_invariants(&st);
+        let remaining: HashSet<PathBuf> = st.cache.keys().cloned().collect();
+        assert_eq!(remaining, ["a", "c"].iter().map(PathBuf::from).collect::<HashSet<_>>());
+        assert_eq!(st.used_bytes, 40);
+    }
+
+    #[test]
+    fn cache_hit_updates_lru_tick_and_later_eviction_respects_it() {
+        let mut st = State::default();
+        st.set_plan(["a", "b"].iter().map(PathBuf::from).collect());
+        insert_all(&mut st, &[("a", 10, 1), ("b", 10, 2), ("c", 10, 3)]);
+        assert!(st.touch_cached(Path::new("a"), 4).is_some());
+        assert_eq!(st.cache[Path::new("a")].last_used, 4);
+        check_invariants(&st);
+        // a leaves the plan: it becomes a non-plan candidate with its refreshed tick 4, so c
+        // (tick 3) is now the least-recently-used non-plan entry.
+        st.set_plan(vec![PathBuf::from("b")]);
+        check_invariants(&st);
+        st.enforce_budget(20, Some(Path::new("b")));
+        check_invariants(&st);
+        let remaining: HashSet<PathBuf> = st.cache.keys().cloned().collect();
+        assert_eq!(remaining, ["a", "b"].iter().map(PathBuf::from).collect::<HashSet<_>>());
+        assert_eq!(st.used_bytes, 20);
+        // Touching a non-plan entry keeps the LRU index ordered by its new tick.
+        st.set_plan(vec![PathBuf::from("b"), PathBuf::from("d")]);
+        insert_all(&mut st, &[("c", 10, 6), ("d", 10, 7)]);
+        check_invariants(&st);
+        assert!(st.touch_cached(Path::new("a"), 8).is_some());
+        check_invariants(&st);
+        st.enforce_budget(30, Some(Path::new("b")));
+        check_invariants(&st);
+        assert!(st.cache.contains_key(Path::new("a")), "recently touched a stays over older c");
+        assert!(!st.cache.contains_key(Path::new("c")));
+        assert_eq!(st.used_bytes, 30);
+    }
+
+    #[test]
+    fn tight_64_mib_budget_evicts_back_to_back_without_scanning_all_entries() {
+        let decoded = decoded();
+        let bytes = 16_384u64;
+        let n = 4096usize;
+        assert_eq!(n as u64 * bytes, 64 * 1024 * 1024);
+        let mut st = State::default();
+        st.set_plan((0..65).map(|i| PathBuf::from(format!("img{i}"))).collect());
+        for i in 0..n {
+            st.insert_cached(PathBuf::from(format!("img{i}")), decoded.clone(), bytes, i as u64 + 1);
+        }
+        let budget = n as u64 * bytes - 3 * bytes;
+        st.enforce_budget(budget, Some(Path::new("img0")));
+        check_invariants(&st);
+        assert_eq!(st.used_bytes, budget);
+        assert_eq!(st.cache.len(), n - 3);
+        for i in 0..65 {
+            assert!(st.cache.contains_key(Path::new(&format!("img{i}"))), "plan entry img{i} kept");
+        }
+        // Back-to-back eviction: another insert forces exactly one more non-plan eviction.
+        st.insert_cached(PathBuf::from("new"), decoded, bytes, (n + 1) as u64);
+        st.enforce_budget(budget, Some(Path::new("img0")));
+        check_invariants(&st);
+        assert_eq!(st.used_bytes, budget);
+        assert_eq!(st.cache.len(), n - 3);
+    }
+
+    #[test]
+    fn plan_updates_move_only_changed_memberships() {
+        let mut st = State::default();
+        st.set_plan(["a", "b"].iter().map(PathBuf::from).collect());
+        insert_all(&mut st, &[("a", 10, 1), ("b", 20, 2), ("c", 30, 3), ("d", 40, 4)]);
+        check_invariants(&st);
+        assert_eq!(st.non_plan_bytes, 70);
+        st.set_plan(["b", "c"].iter().map(PathBuf::from).collect());
+        check_invariants(&st);
+        assert_eq!(st.non_plan_bytes, 50);
+        st.set_plan(Vec::new());
+        check_invariants(&st);
+        assert_eq!(st.non_plan_bytes, 100);
+        st.set_plan(vec![PathBuf::from("d")]);
+        check_invariants(&st);
+        assert_eq!(st.non_plan_bytes, 60);
+        assert!(st.plan_rank.contains_key(Path::new("d")));
+        assert!(!st.non_plan.values().any(|p| p.as_path() == Path::new("d")));
+    }
+
+    #[derive(Default)]
+    struct Oracle {
+        cache: HashMap<PathBuf, OEntry>,
+        used: u64,
+        plan: Vec<PathBuf>,
+        sizes: HashMap<PathBuf, u64>,
+    }
+
+    struct OEntry {
+        bytes: u64,
+        last_used: u64,
+    }
+
+    impl Oracle {
+        fn insert_cached(&mut self, path: PathBuf, bytes: u64, last_used: u64) {
+            if let Some(old) = self.cache.insert(path, OEntry { bytes, last_used }) {
+                self.used -= old.bytes;
+            }
+            self.used += bytes;
+        }
+
+        fn insert_size(&mut self, path: PathBuf, bytes: u64) {
+            self.sizes.insert(path, bytes);
+        }
+
+        fn remove_cached(&mut self, path: &Path) {
+            if let Some(e) = self.cache.remove(path) {
+                self.used -= e.bytes;
+            }
+        }
+
+        fn touch_cached(&mut self, path: &Path, last_used: u64) {
+            if let Some(e) = self.cache.get_mut(path) {
+                e.last_used = last_used;
+            }
+        }
+
+        fn set_plan(&mut self, plan: Vec<PathBuf>) {
+            self.plan = plan;
+        }
+
+        fn prune_sizes(&mut self) {
+            self.sizes.retain(|p, _| self.cache.contains_key(p) || self.plan.contains(p));
+        }
+
+        fn clear_cache(&mut self) {
+            self.cache.clear();
+            self.used = 0;
+        }
+
+        // The original O(cache x plan) algorithms, kept verbatim as the equivalence oracle.
+        fn enforce_budget(&mut self, budget: u64, keep: Option<&Path>) {
+            if self.used <= budget {
+                return;
+            }
+            let mut outside: Vec<(u64, PathBuf)> = self
+                .cache
+                .iter()
+                .filter(|(p, _)| !self.plan.contains(p) && Some(p.as_path()) != keep)
+                .map(|(p, e)| (e.last_used, p.clone()))
+                .collect();
+            outside.sort();
+            let far_plan: Vec<PathBuf> = self
+                .plan
+                .iter()
+                .rev()
+                .filter(|p| self.cache.contains_key(*p) && Some(p.as_path()) != keep)
+                .cloned()
+                .collect();
+            for victim in outside.into_iter().map(|(_, p)| p).chain(far_plan) {
+                if self.used <= budget {
+                    break;
+                }
+                if let Some(e) = self.cache.remove(&victim) {
+                    self.used -= e.bytes;
+                }
+            }
+        }
+
+        fn has_room_for(&self, path: &Path, bytes: u64, budget: u64) -> bool {
+            let Some(pos) = self.plan.iter().position(|p| p == path) else { return false };
+            let replaced = self.cache.get(path).map_or(0, |e| e.bytes);
+            let evictable: u64 = self
+                .cache
+                .iter()
+                .filter(|(p, _)| p.as_path() != path)
+                .filter(|(p, _)| self.plan.iter().position(|q| q == *p).is_none_or(|q| q > pos))
+                .map(|(_, e)| e.bytes)
+                .sum();
+            (self.used - replaced).saturating_add(bytes) <= budget.saturating_add(evictable)
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn compare(st: &State, oracle: &Oracle, ctx: &str) {
+        check_invariants(st);
+        assert_eq!(st.cache.len(), oracle.cache.len(), "cache len {ctx}");
+        for (p, oe) in &oracle.cache {
+            let e = st.cache.get(p).unwrap_or_else(|| panic!("cache missing {p:?} {ctx}"));
+            assert_eq!(e.bytes, oe.bytes, "bytes {p:?} {ctx}");
+            assert_eq!(e.last_used, oe.last_used, "last_used {p:?} {ctx}");
+        }
+        for p in st.cache.keys() {
+            assert!(oracle.cache.contains_key(p), "unexpected cache entry {p:?} {ctx}");
+        }
+        assert_eq!(st.used_bytes, oracle.used, "used_bytes {ctx}");
+        assert_eq!(st.plan, oracle.plan, "plan {ctx}");
+        assert_eq!(st.sizes, oracle.sizes, "sizes {ctx}");
+    }
+
+    fn pick<T: Copy>(rng: &mut Rng, choices: &[T]) -> T {
+        choices[rng.below(choices.len())]
+    }
+
+    fn pick_path(rng: &mut Rng, paths: &[PathBuf]) -> PathBuf {
+        paths[rng.below(paths.len())].clone()
+    }
+
+    fn pick_plan(rng: &mut Rng, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let len = rng.below(9);
+        (0..len).map(|_| pick_path(rng, paths)).collect()
+    }
+
+    #[test]
+    fn randomized_operations_match_the_reference_algorithm_exactly() {
+        let paths: Vec<PathBuf> = (0..12).map(|i| PathBuf::from(format!("p{i}"))).collect();
+        let bytes_choices = [1u64, 2, 7, 64, 1000, 100_000];
+        let budgets = [0u64, 1, 10, 100, 1000, 5000, 50_000, u64::MAX / 2];
+        let decoded = decoded();
+        for seed in [0x9E37_79B9_7F4A_7C15u64, 0x1234_5678_9ABC_DEF1, 0x0BAD_5EED_CAFE_BEEF] {
+            let mut rng = Rng(seed);
+            let mut st = State::default();
+            let mut oracle = Oracle::default();
+            let mut tick = 0u64;
+            for step in 0..800 {
+                let op = rng.below(10);
+                let ctx = format!("seed {seed:#x} step {step} op {op}");
+                let random_path = pick_path(&mut rng, &paths);
+                let random_bytes = pick(&mut rng, &bytes_choices);
+                let random_budget = pick(&mut rng, &budgets);
+                match op {
+                    0 => {
+                        let plan = pick_plan(&mut rng, &paths);
+                        st.set_plan(plan.clone());
+                        oracle.set_plan(plan);
+                    }
+                    1 => {
+                        // A decode result that is kept: sizes and cache are updated.
+                        tick += 1;
+                        st.tick = tick;
+                        st.insert_size(random_path.clone(), random_bytes);
+                        oracle.insert_size(random_path.clone(), random_bytes);
+                        st.insert_cached(random_path.clone(), decoded.clone(), random_bytes, tick);
+                        oracle.insert_cached(random_path, random_bytes, tick);
+                    }
+                    2 => {
+                        // A decode result that is dropped: only its remembered size is kept.
+                        st.insert_size(random_path.clone(), random_bytes);
+                        oracle.insert_size(random_path, random_bytes);
+                    }
+                    3 => {
+                        tick += 1;
+                        st.tick = tick;
+                        let was_cached = oracle.cache.contains_key(&random_path);
+                        let hit = st.touch_cached(&random_path, tick);
+                        oracle.touch_cached(&random_path, tick);
+                        assert_eq!(hit.is_some(), was_cached, "touch hit {ctx}");
+                    }
+                    4 => {
+                        st.remove_cached(&random_path);
+                        st.sizes.remove(&random_path);
+                        st.stale_sizes.remove(&random_path);
+                        oracle.remove_cached(&random_path);
+                        oracle.sizes.remove(&random_path);
+                    }
+                    5 => {
+                        st.clear_cache();
+                        oracle.clear_cache();
+                    }
+                    6 => {
+                        let keep = match rng.below(3) {
+                            0 => oracle.plan.first().cloned(),
+                            1 => Some(random_path.clone()),
+                            _ => None,
+                        };
+                        st.enforce_budget(random_budget, keep.as_deref());
+                        oracle.enforce_budget(random_budget, keep.as_deref());
+                    }
+                    7 => {
+                        let target = if !oracle.plan.is_empty() && rng.below(2) == 0 {
+                            oracle.plan[rng.below(oracle.plan.len())].clone()
+                        } else {
+                            random_path.clone()
+                        };
+                        let q_budget = pick(&mut rng, &budgets);
+                        let got = st.has_room_for(&target, random_bytes, q_budget);
+                        let want = oracle.has_room_for(&target, random_bytes, q_budget);
+                        assert_eq!(got, want, "has_room_for {target:?} {ctx}");
+                    }
+                    8 => {
+                        st.prune_sizes();
+                        oracle.prune_sizes();
+                    }
+                    _ => {
+                        // A normal navigation: new plan, current-image hit, size pruning, eviction.
+                        let plan = pick_plan(&mut rng, &paths);
+                        st.set_plan(plan.clone());
+                        oracle.set_plan(plan.clone());
+                        if let Some(cur) = plan.first() {
+                            tick += 1;
+                            st.tick = tick;
+                            let was_cached = oracle.cache.contains_key(cur);
+                            let hit = st.touch_cached(cur, tick);
+                            oracle.touch_cached(cur, tick);
+                            assert_eq!(hit.is_some(), was_cached, "navigation hit {ctx}");
+                        }
+                        st.prune_sizes();
+                        oracle.prune_sizes();
+                        let keep = plan.first().cloned();
+                        st.enforce_budget(random_budget, keep.as_deref());
+                        oracle.enforce_budget(random_budget, keep.as_deref());
+                    }
+                }
+                compare(&st, &oracle, &ctx);
+            }
+        }
     }
 }
