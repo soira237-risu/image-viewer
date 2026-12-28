@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use iv_codec::encode::{EncodeOptions, Encoder, Encoders, Metadata, prepare};
 use iv_codec::{Registry, exif_edit};
-use iv_core::{CancelToken, Error, FormatId, Orientation, Result, Source};
+use iv_core::{CancelToken, Error, FormatId, ImageBuf, Orientation, Result, Source};
 use iv_ops::{Geometry, Op, apply};
 
 /// What to save.
@@ -171,56 +171,146 @@ pub fn export(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
     Ok(outcome)
 }
 
+/// A shape of a file or of what a conversion makes: width, height, format and size in bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutputShape {
+    pub width: u32,
+    pub height: u32,
+    pub format: FormatId,
+    pub bytes: Option<u64>,
+}
+
+/// The bytes of a conversion and what a preview needs to describe and show them without
+/// decoding them again when the target is lossless.
+pub(crate) struct EncodedPreview {
+    pub bytes: Vec<u8>,
+    pub outcome: ExportOutcome,
+    /// The source as it was read: display size, format and byte count.
+    pub source: OutputShape,
+    /// The encoded image's display size, when the pixels were encoded (always known).
+    pub encoded_size: Option<(u32, u32)>,
+    /// For a pixel-encoded lossless target: the pixels the encoder wrote (in the file's colour
+    /// space), so a preview needs no full-resolution decode of the freshly encoded file.
+    pub pixels: Option<ImageBuf>,
+}
+
+/// Whether `format` with `options` writes every pixel back unchanged (so the pixels handed to
+/// the encoder are exactly what a decoder returns).
+fn is_pixel_lossless(encoder: &dyn Encoder, format: FormatId, options: &EncodeOptions) -> bool {
+    match format {
+        FormatId::Png | FormatId::Bmp | FormatId::Qoi | FormatId::Tiff => true,
+        FormatId::Webp => options.get(encoder.options(), "lossless") == 1,
+        FormatId::Jxl => {
+            options.get(encoder.options(), "lossless") == 1 || options.get(encoder.options(), "quality") >= 100
+        }
+        _ => false,
+    }
+}
+
 /// What [`export`] would write for `req`, without writing it (`req.dest` is not touched): the
 /// file's bytes and how they were made. For previews of a conversion.
 pub fn encode(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> Result<(Vec<u8>, ExportOutcome)> {
-    let src = crate::archive::source_for(&req.source)?;
+    encode_cancellable(registry, encoders, req, &CancelToken::never())
+}
+
+/// [`encode`] that stops with [`Error::Cancelled`] when `cancel` is cancelled: before reading
+/// the source, after decoding, after edits, after the encoder's copy is prepared and after the
+/// encode itself (the encoder API has no mid-call cancellation; a cancelled result is discarded).
+pub fn encode_cancellable(
+    registry: &Registry,
+    encoders: &Encoders,
+    req: &ExportRequest,
+    cancel: &CancelToken,
+) -> Result<(Vec<u8>, ExportOutcome)> {
+    let encoded = encode_impl(registry, encoders, req, cancel, false)?;
+    Ok((encoded.bytes, encoded.outcome))
+}
+
+/// [`encode_cancellable`] for a batch preview: asks for the encoded pixels back when the output
+/// is lossless, so the preview does not decode the whole encoded image again for its thumbnail.
+pub(crate) fn encode_for_preview(
+    registry: &Registry,
+    encoders: &Encoders,
+    req: &ExportRequest,
+    cancel: &CancelToken,
+) -> Result<EncodedPreview> {
+    encode_impl(registry, encoders, req, cancel, true)
+}
+
+fn encode_impl(
+    registry: &Registry,
+    encoders: &Encoders,
+    req: &ExportRequest,
+    cancel: &CancelToken,
+    want_pixels: bool,
+) -> Result<EncodedPreview> {
+    cancel.check()?;
+    let src = crate::archive::source_for_cancellable(&req.source, cancel)?;
+    cancel.check()?;
     let identified = registry.identify(&src)?;
     let info = registry.probe(&src)?;
+    cancel.check()?;
+    let (dw, dh) = info.display_size();
+    let source = OutputShape { width: dw, height: dh, format: info.format, bytes: src.len().ok() };
     let encoder = encoders
         .for_format(req.format)
         .ok_or_else(|| Error::NoDecoder { format: req.format, reason: "no encoder for this format".into() })?;
     let g = Geometry::new((info.width, info.height), info.orientation, &req.ops);
+    let done = |bytes: Vec<u8>, outcome: ExportOutcome| EncodedPreview {
+        bytes,
+        outcome,
+        source: source.clone(),
+        encoded_size: None,
+        pixels: None,
+    };
 
     let pixel_ops = iv_ops::has_pixel_ops(&req.ops);
     // the formats that can take a JPEG without decoding it: JPEG itself and JPEG XL
     let lossless_target = matches!(req.format, FormatId::Jpeg | FormatId::Jxl);
     if identified.format == FormatId::Jpeg && lossless_target && !pixel_ops && g.is_orientation_only() {
+        cancel.check()?;
         let bytes = src.read_all()?;
+        cancel.check()?;
         // a file that cannot be taken apart is re-encoded below, which writes no metadata
         // unless asked either
         if let Some(jpeg) = jpeg_shown_as(&bytes, info.orientation, g.orientation, req.keep_metadata) {
             if req.format == FormatId::Jpeg {
-                return Ok((jpeg.into_owned(), ExportOutcome::LosslessOrientation));
+                return Ok(done(jpeg.into_owned(), ExportOutcome::LosslessOrientation));
             }
             if let Some(out) = recompress_as(encoder.as_ref(), &jpeg, g.orientation, &req.options) {
+                cancel.check()?;
                 let bytes = out.len();
-                return Ok((out, ExportOutcome::JpegRecompressed { bytes }));
+                return Ok(done(out, ExportOutcome::JpegRecompressed { bytes }));
             }
         }
     }
 
     if identified.format == FormatId::Jxl && lossless_target && !pixel_ops && g.is_orientation_only() {
+        cancel.check()?;
         let rebuilt = rebuilt_jpeg(registry, &src, (info.width, info.height), &req.ops, req.keep_metadata);
+        cancel.check()?;
         if let Some((jpeg, target)) = rebuilt {
             if req.format == FormatId::Jpeg {
                 let bytes = jpeg.len();
-                return Ok((jpeg, ExportOutcome::JpegRebuilt { bytes }));
+                return Ok(done(jpeg, ExportOutcome::JpegRebuilt { bytes }));
             }
             if let Some(out) = recompress_as(encoder.as_ref(), &jpeg, target, &req.options) {
+                cancel.check()?;
                 let bytes = out.len();
-                return Ok((out, ExportOutcome::JpegRecompressed { bytes }));
+                return Ok(done(out, ExportOutcome::JpegRecompressed { bytes }));
             }
         }
     }
 
-    let iv_codec::FirstFrame { decoded, dropped_frames } =
-        registry.decode_unmanaged_first_frame(&src, &CancelToken::never())?;
+    cancel.check()?;
+    let iv_codec::FirstFrame { decoded, dropped_frames } = registry.decode_unmanaged_first_frame(&src, cancel)?;
     drop(src);
+    cancel.check()?;
     let iv_codec::Decoded { info, image, .. } = decoded;
     let edited = apply::apply_ops_owned(image, info.orientation, &req.ops)?;
     // only the metadata is needed from here on: the decoded pixels were consumed (and freed)
     // before the encoder's copy is made
+    cancel.check()?;
 
     // a format that cannot hold the profile (AVIF, BMP, QOI, GIF) gets the pixels converted to
     // sRGB instead, so the file looks as the original did; a profile that cannot be applied
@@ -236,6 +326,7 @@ pub fn encode(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
         },
         _ => edited,
     };
+    cancel.check()?;
 
     let meta = if req.keep_metadata {
         Metadata {
@@ -253,10 +344,27 @@ pub fn encode(registry: &Registry, encoders: &Encoders, req: &ExportRequest) -> 
     };
     let prepared = prepare(&edited, encoder.info(), req.background);
     drop(edited);
+    cancel.check()?;
+    let dims = (prepared.width(), prepared.height());
+    let pixel_lossless = want_pixels && is_pixel_lossless(encoder.as_ref(), req.format, &req.options);
     let bytes = encoder.encode(&prepared, &req.options, &meta)?;
-    drop(prepared);
+    cancel.check()?;
     let len = bytes.len();
-    Ok((bytes, ExportOutcome::Encoded { bytes: len, dropped_frames }))
+    let pixels = if pixel_lossless {
+        let img = iv_codec::encode::prepared_pixels(prepared)?;
+        cancel.check()?;
+        Some(img)
+    } else {
+        drop(prepared);
+        None
+    };
+    Ok(EncodedPreview {
+        bytes,
+        outcome: ExportOutcome::Encoded { bytes: len, dropped_frames },
+        source,
+        encoded_size: Some(dims),
+        pixels,
+    })
 }
 
 /// The file name with its extension replaced by the canonical one for `format`.

@@ -78,7 +78,8 @@ impl EncodeOptions {
         Ok(Self { values })
     }
 
-    fn get(&self, specs: &[OptionSpec], key: &str) -> i64 {
+    /// The value of `key` in these option specs: the stored value, or its default.
+    pub fn get(&self, specs: &[OptionSpec], key: &str) -> i64 {
         let spec = specs.iter().find(|s| s.key == key).expect("encoder reads only its own options");
         self.values.get(key).copied().unwrap_or(match spec.kind {
             OptionKind::Int { default, .. } => default,
@@ -190,6 +191,13 @@ fn composite_over_background(rgba: &[u8], pixels: usize, background: [u8; 3]) ->
     } else {
         rgba.as_chunks::<4>().0.iter().flat_map(blend).collect()
     }
+}
+
+/// The pixels [`prepare`] made, widened to RGBA the way a decoder gives them back: RGB becomes
+/// opaque RGBA, RGB/RGBA 8/16-bit keep their samples. For previews of lossless encodes, which
+/// need no second full-resolution decode to show what was written.
+pub fn prepared_pixels(prepared: DynamicImage) -> Result<ImageBuf> {
+    crate::builtin::image_rs::to_image_buf(prepared)
 }
 
 /// Converts pixels to what the encoder accepts: 16-bit only where supported, alpha dropped when
@@ -687,6 +695,17 @@ impl Encoders {
 
     pub fn all(&self) -> impl Iterator<Item = &Arc<dyn Encoder>> {
         self.list.iter()
+    }
+
+    /// The same encoders with `encoder` replacing the one for its format (or added when the
+    /// format had none).
+    pub fn with_encoder(mut self, encoder: Arc<dyn Encoder>) -> Self {
+        let format = encoder.info().format;
+        match self.list.iter_mut().find(|e| e.info().format == format) {
+            Some(slot) => *slot = encoder,
+            None => self.list.push(encoder),
+        }
+        self
     }
 }
 
