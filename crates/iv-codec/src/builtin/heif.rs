@@ -30,8 +30,15 @@ pub(crate) struct ItemProperties {
 impl ItemProperties {
     /// The properties of the item `pitm` names, in the AVIF/HEIF file `file`.
     pub fn of_primary_item(file: &[u8]) -> Self {
+        boxes(file)
+            .find(|(kind, _)| kind == b"meta")
+            .map_or_else(Self::default, |(_, payload)| Self::of_meta_payload(payload))
+    }
+
+    /// The properties of the primary item, given the payload of the top-level `meta` box.
+    pub fn of_meta_payload(meta_payload: &[u8]) -> Self {
         let mut props = ItemProperties::default();
-        let Some((_, _, meta)) = boxes(file).find(|(kind, _)| kind == b"meta").and_then(|(_, p)| full_box(p)) else {
+        let Some((_, _, meta)) = full_box(meta_payload) else {
             return props;
         };
         let (mut primary, mut ipco, mut ipma) = (None, Vec::new(), Vec::new());
