@@ -40,7 +40,7 @@ pub use builtin::svg::SvgDecoder;
 #[cfg(windows)]
 pub use builtin::wic::WicDecoder;
 pub use color::DisplayProfile;
-pub use decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo};
+pub use decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo, FirstFrame};
 pub use metadata::Metadata;
 pub use registry::{Identified, Registry};
 

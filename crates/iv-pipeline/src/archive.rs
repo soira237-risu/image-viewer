@@ -366,7 +366,7 @@ const SEVEN_Z_CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// pay for the rest of a large block.
 const SEVEN_Z_READ_AHEAD: usize = 6;
 /// Most bytes read past the target in one pass once a forward pattern shows the user is walking
-/// through the block sequentially. Three quarters of the cache leaves room for the pages before
+/// through the block sequentially. Seven eighths of the cache leaves room for the pages before
 /// the target; a block that fits is read in one pass.
 const SEVEN_Z_READ_AHEAD_BYTES: u64 = (SEVEN_Z_CACHE_BYTES as u64) * 7 / 8;
 
@@ -1500,6 +1500,8 @@ mod seven_z_tests {
         assert_eq!(names, ["p2.png", "p10.png"]);
         assert_eq!(&*source_for(&pages[1]).unwrap().read_all().unwrap(), b"ten");
         assert!(source_for(&cb7.join("missing.png")).is_err());
+        // an entry not named like an image is not listed, but still opens by its own path
+        assert_eq!(&*source_for(&cb7.join("readme.txt")).unwrap().read_all().unwrap(), b"no");
     }
 
     /// `pages.cb7`: p01.png … p10.png ("page 01" …), one compression block each (7-Zip, -ms=off).

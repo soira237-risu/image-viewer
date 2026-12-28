@@ -62,7 +62,8 @@ pub fn thumbnail(registry: &Registry, src: &Source, side: u32, cancel: &CancelTo
     };
     let stored = match preview {
         Some(p) => p,
-        None => registry.decode(src, cancel)?.image,
+        // only the first frame is needed; an animated file's other frames are not decoded
+        None => registry.decode_first_frame(src, cancel)?.decoded.image,
     };
     cancel.check()?;
     // shrink first, then turn: turning the small image is the cheap order
@@ -214,5 +215,98 @@ mod tests {
         assert!(of(bytes, "cut.png", 256).is_err());
         assert!(of(b"not an image".to_vec(), "x.png", 256).is_err());
         assert!(of(Vec::new(), "", 256).is_err());
+    }
+
+    fn le24(v: u32) -> [u8; 3] {
+        let b = v.to_le_bytes();
+        [b[0], b[1], b[2]]
+    }
+
+    fn riff_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut c = tag.to_vec();
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            c.push(0);
+        }
+        c
+    }
+
+    fn webp_animation() -> Vec<u8> {
+        let (w, h) = (8u32, 6u32);
+        let mut body = b"WEBP".to_vec();
+        let mut vp8x = vec![0x02 | 0x10, 0, 0, 0];
+        vp8x.extend_from_slice(&le24(w - 1));
+        vp8x.extend_from_slice(&le24(h - 1));
+        body.extend(riff_chunk(b"VP8X", &vp8x));
+        body.extend(riff_chunk(b"ANIM", &[0; 6]));
+        let frames = [
+            halves(w, h),
+            image::RgbaImage::from_pixel(w, h, image::Rgba([0, 255, 0, 255])),
+            image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 255, 255])),
+        ];
+        for frame in frames {
+            let mut still = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(frame).write_to(&mut still, image::ImageFormat::WebP).unwrap();
+            let still = still.into_inner();
+            let mut anmf = Vec::new();
+            anmf.extend_from_slice(&le24(0));
+            anmf.extend_from_slice(&le24(0));
+            anmf.extend_from_slice(&le24(w - 1));
+            anmf.extend_from_slice(&le24(h - 1));
+            anmf.extend_from_slice(&le24(50));
+            anmf.push(0b10);
+            anmf.extend_from_slice(&still[12..]);
+            body.extend(riff_chunk(b"ANMF", &anmf));
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    fn animated_containers() -> Vec<(&'static str, Vec<u8>)> {
+        let gif = {
+            let mut out = Vec::new();
+            {
+                let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+                enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+                for c in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
+                    enc.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(8, 6, image::Rgba(c)))).unwrap();
+                }
+            }
+            out
+        };
+        let apng = {
+            let mut out = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut out, 8, 6);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_animated(3, 0).unwrap();
+                let mut writer = enc.write_header().unwrap();
+                for c in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
+                    writer.set_frame_delay(50, 1000).unwrap();
+                    writer.write_image_data(image::RgbaImage::from_pixel(8, 6, image::Rgba(c)).as_raw()).unwrap();
+                }
+                writer.finish().unwrap();
+            }
+            out
+        };
+        vec![("anim.gif", gif), ("anim.webp", webp_animation()), ("anim.png", apng)]
+    }
+
+    #[test]
+    fn animated_thumbnails_match_the_full_decode_first_frame() {
+        let reg = iv_codec::default_registry();
+        for (name, bytes) in animated_containers() {
+            let src = Source::from_bytes(name, bytes.clone());
+            let full = reg.decode(&src, &CancelToken::never()).unwrap();
+            let first = full.animation.as_ref().expect(name).frames[0].image.clone();
+            assert_eq!(full.image.data(), first.data(), "{name}: still image is frame 0");
+            let t = thumbnail_of(&reg, Cursor::new(bytes), name, 256, &CancelToken::never()).unwrap();
+            assert_eq!((t.width(), t.height()), (8, 6), "{name}");
+            assert_eq!(t.data(), first.data(), "{name}: thumbnail uses animation frame 0");
+        }
     }
 }
