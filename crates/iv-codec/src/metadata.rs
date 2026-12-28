@@ -12,6 +12,7 @@ use iv_core::{FormatId, ImageBuf, ImageInfo, Source};
 
 use crate::ai_meta::{self, AiMeta};
 use crate::inflate::zlib_decompress;
+use crate::stream::SourceStream;
 
 /// Longest text chunk, comment or XMP packet read (a PNG chunk may claim up to 2 GB).
 pub const MAX_CHUNK: usize = 16 << 20;
@@ -252,18 +253,22 @@ pub fn read_container(src: &Source, format: FormatId) -> Container {
     if !matches!(format, FormatId::Png | FormatId::Jpeg | FormatId::Webp | FormatId::Avif) {
         return out;
     }
-    let Ok(bytes) = src.read_all_limited(MAX_FILE) else { return out };
+    let Some(mut stream) = SourceStream::open(src) else { return out };
+    if stream.file_len() > MAX_FILE {
+        return out;
+    }
     match format {
-        FormatId::Png => png(&bytes, &mut out),
+        FormatId::Png => png(&mut stream, &mut out),
         FormatId::Jpeg => {
-            jpeg(&bytes, &mut out);
-            if crate::ultrahdr::has_gain_map(&bytes) {
+            jpeg(&mut stream, &mut out);
+            let file_len = stream.file_len();
+            if crate::ultrahdr::has_gain_map_stream(&mut stream, file_len) {
                 out.hdr = Some(HdrKind::GainMap);
             }
         }
-        FormatId::Webp => webp(&bytes, &mut out),
+        FormatId::Webp => webp(&mut stream, &mut out),
         _ => {
-            out.hdr = crate::builtin::avif::hdr_cicp(&bytes).and_then(|c| hdr_of_transfer(c.transfer));
+            out.hdr = crate::builtin::avif::hdr_cicp_stream(&mut stream).and_then(|c| hdr_of_transfer(c.transfer));
         }
     }
     out
@@ -283,33 +288,59 @@ fn be32(b: &[u8], at: usize) -> Option<u32> {
 
 /// PNG: every chunk, before and after the image data, skipping everything but text, `eXIf` and
 /// `cICP`.
-fn png(b: &[u8], out: &mut Container) {
-    if !b.starts_with(PNG_SIGNATURE) {
+fn png(stream: &mut SourceStream, out: &mut Container) {
+    let mut signature = [0u8; 8];
+    if !stream.read_exact(&mut signature) || &signature != PNG_SIGNATURE {
         return;
     }
-    let mut pos = 8;
-    while let Some(len) = be32(b, pos) {
-        let len = len as usize;
-        let Some(kind) = b.get(pos + 4..pos + 8) else { return };
-        let start = pos + 8;
-        let Some(data) = start.checked_add(len).and_then(|end| b.get(start..end)) else { return };
-        match kind {
-            b"IEND" => return,
-            b"tEXt" | b"zTXt" | b"iTXt" if len <= MAX_CHUNK => {
-                let kind: &[u8; 4] = kind.try_into().expect("four bytes");
-                if let Some(entry) = png_text(kind, data) {
-                    if entry.key == PNG_XMP_KEY {
-                        out.add_xmp(entry.value.as_bytes());
-                    } else {
-                        out.text.push(entry);
+    loop {
+        let mut head = [0u8; 8];
+        if !stream.read_exact(&mut head) {
+            return;
+        }
+        let len = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        let kind: [u8; 4] = [head[4], head[5], head[6], head[7]];
+        if &kind == b"IEND" {
+            return;
+        }
+        // Like a whole-file slice: a chunk that runs past the end stops the walk before it is
+        // looked at, preserving whatever was read before the cut.
+        let Some(data_end) = stream.pos().checked_add(len) else { return };
+        if data_end > stream.file_len() {
+            return;
+        }
+        let interesting = match &kind {
+            b"tEXt" | b"zTXt" | b"iTXt" => len <= MAX_CHUNK as u64,
+            b"eXIf" => out.exif.is_none() && len <= MAX_CHUNK as u64,
+            b"cICP" => len == 4,
+            _ => false,
+        };
+        if interesting {
+            let Some(data) = stream.read_vec(len, MAX_CHUNK) else { return };
+            match &kind {
+                b"tEXt" | b"zTXt" | b"iTXt" => {
+                    if let Some(entry) = png_text(&kind, &data) {
+                        if entry.key == PNG_XMP_KEY {
+                            out.add_xmp(entry.value.as_bytes());
+                        } else {
+                            out.text.push(entry);
+                        }
                     }
                 }
+                b"eXIf" => out.exif = Some(data),
+                b"cICP" => out.hdr = hdr_of_transfer(data[1]),
+                _ => {}
             }
-            b"eXIf" if out.exif.is_none() && len <= MAX_CHUNK => out.exif = Some(data.to_vec()),
-            b"cICP" if len == 4 => out.hdr = hdr_of_transfer(data[1]),
-            _ => {}
+            // the CRC (a missing one only ends the walk at the next header)
+            if !stream.skip(4) {
+                return;
+            }
+        } else {
+            let Some(total) = len.checked_add(4) else { return };
+            if !stream.skip(total) {
+                return;
+            }
         }
-        pos = start + len + 4; // the CRC
     }
 }
 
@@ -364,20 +395,23 @@ fn text(b: &[u8]) -> String {
 }
 
 /// JPEG: the segments before the image data; EXIF and XMP in APP1, comments in COM.
-fn jpeg(b: &[u8], out: &mut Container) {
-    if !b.starts_with(&[0xFF, 0xD8]) {
+fn jpeg(stream: &mut SourceStream, out: &mut Container) {
+    let mut signature = [0u8; 2];
+    if !stream.read_exact(&mut signature) || signature != [0xFF, 0xD8] {
         return;
     }
-    let mut pos = 2;
     loop {
-        let Some(&0xFF) = b.get(pos) else { return };
-        let mut at = pos + 1;
-        // fill bytes before a marker
-        while b.get(at) == Some(&0xFF) {
-            at += 1;
+        let Some(byte) = stream.read_u8() else { return };
+        if byte != 0xFF {
+            return;
         }
-        let Some(&marker) = b.get(at) else { return };
-        pos = at + 1;
+        // fill bytes before a marker
+        let marker = loop {
+            let Some(b) = stream.read_u8() else { return };
+            if b != 0xFF {
+                break b;
+            }
+        };
         match marker {
             // start of scan, end of image: no metadata segments after these
             0xDA | 0xD9 => return,
@@ -385,14 +419,18 @@ fn jpeg(b: &[u8], out: &mut Container) {
             0x01 | 0xD0..=0xD8 => continue,
             _ => {}
         }
-        let Some(l) = b.get(pos..pos + 2) else { return };
-        let len = usize::from(u16::from_be_bytes([l[0], l[1]]));
+        let mut l = [0u8; 2];
+        if !stream.read_exact(&mut l) {
+            return;
+        }
+        let len = usize::from(u16::from_be_bytes(l));
         if len < 2 {
             return;
         }
-        let Some(body) = b.get(pos + 2..pos + len) else { return };
+        let body_len = len - 2;
         match marker {
             0xE1 => {
+                let Some(body) = stream.read_vec(body_len as u64, usize::from(u16::MAX)) else { return };
                 if let Some(packet) = body.strip_prefix(JPEG_XMP) {
                     out.add_xmp(packet);
                 } else if let Some(tiff) = body.strip_prefix(b"Exif\0\0")
@@ -402,40 +440,68 @@ fn jpeg(b: &[u8], out: &mut Container) {
                 }
             }
             0xFE => {
-                let value = text(body).trim_end_matches('\0').to_string();
+                let Some(body) = stream.read_vec(body_len as u64, usize::from(u16::MAX)) else { return };
+                let value = text(&body).trim_end_matches('\0').to_string();
                 if !value.trim().is_empty() {
                     out.text.push(TextEntry::new("Comment", value, TextOrigin::JpegComment));
                 }
             }
-            _ => {}
+            _ => {
+                if !stream.skip(body_len as u64) {
+                    return;
+                }
+            }
         }
-        pos += len;
     }
 }
 
 /// WebP: the RIFF chunks; EXIF in `EXIF`, XMP in `XMP `, and whether the image is lossless.
-fn webp(b: &[u8], out: &mut Container) {
-    if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WEBP" {
+fn webp(stream: &mut SourceStream, out: &mut Container) {
+    let mut head = [0u8; 12];
+    if !stream.read_exact(&mut head) || &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
         return;
     }
-    let mut pos = 12;
-    while let Some(c) = b.get(pos..pos + 8) {
-        let len = u32::from_le_bytes([c[4], c[5], c[6], c[7]]) as usize;
-        let start = pos + 8;
-        let Some(body) = start.checked_add(len).and_then(|end| b.get(start..end)) else { return };
-        match &c[..4] {
-            b"XMP " if len <= MAX_CHUNK => out.add_xmp(body),
-            b"EXIF" if len <= MAX_CHUNK && out.exif.is_none() => {
-                // some writers keep the JPEG APP1 prefix
-                out.exif = Some(body.strip_prefix(b"Exif\0\0").unwrap_or(body).to_vec());
+    loop {
+        let mut c = [0u8; 8];
+        if !stream.read_exact(&mut c) {
+            return;
+        }
+        let tag: [u8; 4] = [c[0], c[1], c[2], c[3]];
+        let len = u64::from(u32::from_le_bytes([c[4], c[5], c[6], c[7]]));
+        let Some(data_end) = stream.pos().checked_add(len) else { return };
+        if data_end > stream.file_len() {
+            return;
+        }
+        let interesting = match &tag {
+            b"XMP " => len <= MAX_CHUNK as u64,
+            b"EXIF" => len <= MAX_CHUNK as u64 && out.exif.is_none(),
+            _ => false,
+        };
+        if interesting {
+            let Some(body) = stream.read_vec(len, MAX_CHUNK) else { return };
+            match &tag {
+                b"XMP " => out.add_xmp(&body),
+                b"EXIF" => {
+                    // some writers keep the JPEG APP1 prefix
+                    out.exif = Some(body.strip_prefix(b"Exif\0\0").unwrap_or(&body).to_vec());
+                }
+                _ => {}
             }
+            // chunks are padded to an even length
+            if len & 1 != 0 && !stream.skip(1) {
+                return;
+            }
+        } else {
             // Both lossless WebP (`VP8L`) and lossy WebP with an `ALPH` chunk store the alpha
             // channel losslessly, so alpha-channel stealth metadata (`stealth_pngcomp`) survives.
-            b"VP8L" | b"ALPH" => out.lossless = true,
-            _ => {}
+            if matches!(&tag, b"VP8L" | b"ALPH") {
+                out.lossless = true;
+            }
+            // chunks are padded to an even length
+            if !stream.skip(len + (len & 1)) {
+                return;
+            }
         }
-        // chunks are padded to an even length
-        pos = start + len + (len & 1);
     }
 }
 
@@ -756,5 +822,205 @@ mod tests {
         let junk =
             read_container(&Source::from_bytes("a.webp", b"RIFF\0\0\0\0WEBPVP8L\xff\xff".to_vec()), FormatId::Webp);
         assert_eq!(junk, Container::default());
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut c = (data.len() as u32).to_be_bytes().to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(data);
+        c.extend_from_slice(&[0; 4]);
+        c
+    }
+
+    fn riff_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut c = tag.to_vec();
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            c.push(0);
+        }
+        c
+    }
+
+    fn riff_webp(body: Vec<u8>) -> Vec<u8> {
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn read_from_file(name: &str, bytes: &[u8], format: FormatId) -> Container {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let got = read_container(&Source::from_path(&path), format);
+        assert_eq!(got, read_container(&Source::from_bytes(name, bytes.to_vec()), format));
+        got
+    }
+
+    #[test]
+    fn png_chunks_before_and_after_idat_are_read_from_memory_and_file() {
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend(png_chunk(b"tEXt", b"Before\0one"));
+        png.extend(png_chunk(b"IDAT", &vec![0x5a; 512 * 1024]));
+        png.extend(png_chunk(b"tEXt", b"After\0two"));
+        png.extend(png_chunk(b"eXIf", b"II*\0\x08\0\0\0\0\0\0\0\0\0"));
+        png.extend(png_chunk(b"cICP", &[9, 16, 0, 1]));
+        png.extend(png_chunk(b"IEND", b""));
+        for got in [
+            read_container(&Source::from_bytes("a.png", png.clone()), FormatId::Png),
+            read_from_file("a.png", &png, FormatId::Png),
+        ] {
+            assert_eq!(
+                got.text,
+                vec![
+                    TextEntry::new("Before", "one", TextOrigin::PngText),
+                    TextEntry::new("After", "two", TextOrigin::PngText),
+                ]
+            );
+            assert!(got.exif.as_deref().is_some_and(|e| e.starts_with(b"II*\0")));
+            assert_eq!(got.hdr, Some(HdrKind::Pq));
+        }
+    }
+
+    #[test]
+    fn webp_odd_chunk_padding_exif_and_lossless_are_streamed() {
+        let mut body = b"WEBP".to_vec();
+        body.extend(riff_chunk(b"VP8X", &[0u8; 10]));
+        body.extend(riff_chunk(b"VP8 ", &vec![7u8; 256 * 1024]));
+        // odd-sized XMP followed by EXIF: the padding byte must be skipped exactly
+        body.extend(riff_chunk(b"XMP ", b"<x>odd</x>"));
+        body.extend(riff_chunk(b"EXIF", b"Exif\0\0II*\0rest"));
+        body.extend(riff_chunk(b"ALPH", &[1, 2, 3]));
+        let webp = riff_webp(body);
+        for got in [
+            read_container(&Source::from_bytes("a.webp", webp.clone()), FormatId::Webp),
+            read_from_file("a.webp", &webp, FormatId::Webp),
+        ] {
+            assert_eq!(got.xmp.as_deref(), Some("<x>odd</x>"));
+            assert!(got.exif.as_deref().is_some_and(|e| e.starts_with(b"II*\0")));
+            assert!(got.lossless, "ALPH makes alpha lossless");
+            assert!(got.text.is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_lengths_and_truncated_segments_are_bounded_and_keep_partial_data() {
+        // PNG: a chunk claiming 4 GiB stops immediately without reading/allocating it.
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&u32::MAX.to_be_bytes());
+        png.extend_from_slice(b"tEXt");
+        png.extend_from_slice(b"A\0x");
+        assert_eq!(read_container(&Source::from_bytes("huge.png", png), FormatId::Png), Container::default());
+
+        // PNG: zero-length unknown chunks still advance, reaching later metadata.
+        let mut png = PNG_SIGNATURE.to_vec();
+        for _ in 0..1000 {
+            png.extend(png_chunk(b"junk", b""));
+        }
+        png.extend(png_chunk(b"tEXt", b"After\0ok"));
+        png.extend(png_chunk(b"IEND", b""));
+        let got = read_container(&Source::from_bytes("zeros.png", png), FormatId::Png);
+        assert_eq!(got.text, vec![TextEntry::new("After", "ok", TextOrigin::PngText)]);
+
+        // JPEG: length 0, a huge length past the end, and a cut-off COM after a good one.
+        let bad_len =
+            read_container(&Source::from_bytes("bad.jpg", vec![0xff, 0xd8, 0xff, 0xe1, 0, 0]), FormatId::Jpeg);
+        assert_eq!(bad_len, Container::default());
+        let mut huge = vec![0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff];
+        huge.extend_from_slice(b"Exif\0\0x");
+        assert_eq!(read_container(&Source::from_bytes("huge.jpg", huge), FormatId::Jpeg), Container::default());
+        let mut jpeg = vec![0xff, 0xd8];
+        for marker in [0xff, 0x01, 0xff, 0xd0] {
+            jpeg.push(marker);
+        }
+        let comment = [b"one".as_slice()];
+        jpeg.extend_from_slice(&[0xff, 0xfe]);
+        jpeg.extend_from_slice(&((comment[0].len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(comment[0]);
+        jpeg.extend_from_slice(&[0xff, 0xfe, 0x00, 0x20, b't', b'w', b'o']);
+        let got = read_container(&Source::from_bytes("cut.jpg", jpeg), FormatId::Jpeg);
+        assert_eq!(got.text, vec![TextEntry::new("Comment", "one", TextOrigin::JpegComment)]);
+
+        // WebP: a chunk claiming 4 GiB stops, while zero-length chunks advance to XMP.
+        let mut body = b"WEBP".to_vec();
+        body.extend_from_slice(b"VP8 ");
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        body.extend_from_slice(b"junk");
+        let huge = riff_webp(body);
+        assert_eq!(read_container(&Source::from_bytes("huge.webp", huge), FormatId::Webp), Container::default());
+        let mut body = b"WEBP".to_vec();
+        for _ in 0..1000 {
+            body.extend(riff_chunk(b"junk", b""));
+        }
+        body.extend(riff_chunk(b"XMP ", b"<x>ok</x>"));
+        let got = read_container(&Source::from_bytes("zeros.webp", riff_webp(body)), FormatId::Webp);
+        assert_eq!(got.xmp.as_deref(), Some("<x>ok</x>"));
+    }
+
+    #[test]
+    fn metadata_chunks_over_the_size_cap_are_skipped_and_later_chunks_are_still_read() {
+        // WebP XMP over MAX_CHUNK (and odd, so a padding byte follows): skipped without allocating
+        // the chunk body, then the following EXIF is read.
+        let big = vec![b'x'; MAX_CHUNK + 1];
+        let mut body = b"WEBP".to_vec();
+        body.extend(riff_chunk(b"VP8X", &[0u8; 10]));
+        body.extend(riff_chunk(b"XMP ", &big));
+        body.extend(riff_chunk(b"EXIF", b"II*\0ok"));
+        let got = read_container(&Source::from_bytes("cap.webp", riff_webp(body)), FormatId::Webp);
+        assert!(got.xmp.is_none(), "over MAX_CHUNK is not read");
+        assert_eq!(got.exif.as_deref(), Some(&b"II*\0ok"[..]));
+
+        // PNG zTXt over MAX_CHUNK: skipped too, following tEXt is read.
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend(png_chunk(b"zTXt", &big));
+        png.extend(png_chunk(b"tEXt", b"After\0cap"));
+        let got = read_container(&Source::from_bytes("cap.png", png), FormatId::Png);
+        assert_eq!(got.text, vec![TextEntry::new("After", "cap", TextOrigin::PngText)]);
+    }
+
+    #[test]
+    fn every_prefix_of_small_containers_reads_without_panicking_and_keeps_entries_in_order() {
+        let expected_png =
+            [TextEntry::new("A", "one", TextOrigin::PngText), TextEntry::new("B", "two", TextOrigin::PngText)];
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend(png_chunk(b"tEXt", b"A\0one"));
+        png.extend(png_chunk(b"IDAT", &vec![3u8; 4096]));
+        png.extend(png_chunk(b"tEXt", b"B\0two"));
+        png.extend(png_chunk(b"IEND", b""));
+        for end in 0..=png.len() {
+            let got = read_container(&Source::from_bytes("cut.png", png[..end].to_vec()), FormatId::Png);
+            assert!(got.text.len() <= expected_png.len());
+            assert_eq!(&got.text[..], &expected_png[..got.text.len()], "png cut at {end}");
+        }
+
+        let expected_jpeg = [
+            TextEntry::new("Comment", "one", TextOrigin::JpegComment),
+            TextEntry::new("Comment", "two", TextOrigin::JpegComment),
+        ];
+        let mut jpeg = vec![0xff, 0xd8];
+        for (marker, payload) in [(0xfe, b"one".as_slice()), (0xfe, b"two".as_slice())] {
+            jpeg.extend_from_slice(&[0xff, marker]);
+            jpeg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            jpeg.extend_from_slice(payload);
+        }
+        jpeg.extend_from_slice(&[0xff, 0xda, 0x00, 0x04, 0, 0]);
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+        for end in 0..=jpeg.len() {
+            let got = read_container(&Source::from_bytes("cut.jpg", jpeg[..end].to_vec()), FormatId::Jpeg);
+            assert!(got.text.len() <= expected_jpeg.len());
+            assert_eq!(&got.text[..], &expected_jpeg[..got.text.len()], "jpeg cut at {end}");
+        }
+
+        let mut body = b"WEBP".to_vec();
+        body.extend(riff_chunk(b"VP8 ", &vec![9u8; 4096]));
+        body.extend(riff_chunk(b"XMP ", b"<x>streamed</x>"));
+        body.extend(riff_chunk(b"EXIF", b"II*\0exif"));
+        let webp = riff_webp(body);
+        for end in 0..=webp.len() {
+            let got = read_container(&Source::from_bytes("cut.webp", webp[..end].to_vec()), FormatId::Webp);
+            assert!(got.xmp.is_none() || got.xmp.as_deref() == Some("<x>streamed</x>"), "webp cut at {end}");
+            assert!(got.exif.is_none() || got.exif.as_deref() == Some(&b"II*\0exif"[..]), "webp cut at {end}");
+        }
     }
 }

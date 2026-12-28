@@ -9,6 +9,7 @@ use iv_codec::{Metadata, default_registry};
 use iv_core::{CancelToken, FormatId, ImageBuf, PixelFormat, Source};
 use png::text_metadata::ITXtChunk;
 
+use crate::support::avif_props::{colr_icc, with_properties};
 use crate::support::gain_map;
 
 const W: u32 = 256;
@@ -432,4 +433,104 @@ fn lossy_webp_with_lossless_alph_chunk_keeps_stealth_metadata() {
         assert_eq!(n.steps, Some(28));
         assert_eq!(n.character_prompts.len(), 2);
     }
+}
+
+/// Rewrites the AVIF's single `colr` `nclx` code points in place (same box sizes, so the `iloc`
+/// offsets stay right).
+fn with_nclx(mut file: Vec<u8>, primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Vec<u8> {
+    let at = file.windows(4).position(|w| w == b"nclx").expect("an nclx colr box");
+    file[at + 4..at + 6].copy_from_slice(&primaries.to_be_bytes());
+    file[at + 6..at + 8].copy_from_slice(&transfer.to_be_bytes());
+    file[at + 8..at + 10].copy_from_slice(&matrix.to_be_bytes());
+    file[at + 10] = if full_range { 0x80 } else { 0 };
+    file
+}
+
+#[test]
+fn avif_hdr_code_points_are_read_by_the_streaming_metadata_reader() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/avif");
+    let base = std::fs::read(testdata.join("opaque.avif")).unwrap();
+    let read =
+        |bytes: Vec<u8>| iv_codec::metadata::read_container(&Source::from_bytes("h.avif", bytes), FormatId::Avif);
+    assert_eq!(read(base.clone()).hdr, None, "the encoder's SDR AVIF");
+    // Alpha-item AVIFs (and the BT.601 fixture) pass the same primary/alpha validation.
+    for name in ["alpha.avif", "alpha10.avif", "bt601-patches.avif"] {
+        assert_eq!(read(std::fs::read(testdata.join(name)).unwrap()).hdr, None, "{name}");
+    }
+    let sdr = with_nclx(base.clone(), 9, 13, 9, true);
+    assert_eq!(read(sdr.clone()).hdr, None);
+    let pq = with_nclx(base.clone(), 9, 16, 9, true);
+    assert_eq!(read(pq.clone()).hdr, Some(HdrKind::Pq));
+    let hlg = with_nclx(base.clone(), 9, 18, 9, false);
+    assert_eq!(read(hlg).hdr, Some(HdrKind::Hlg));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hdr.avif");
+    std::fs::write(&path, &pq).unwrap();
+    assert_eq!(iv_codec::metadata::read_container(&Source::from_path(&path), FormatId::Avif).hdr, Some(HdrKind::Pq));
+
+    // A PQ `nclx` wins with an ICC profile beside it (as libavif writes both); ICC + SDR stays SDR.
+    let with_icc = with_properties(&pq, &[colr_icc(b"PROFILE")]);
+    assert_eq!(read(with_icc).hdr, Some(HdrKind::Pq));
+    let sdr_icc = with_properties(&sdr, &[colr_icc(b"PROFILE")]);
+    assert_eq!(read(sdr_icc).hdr, None);
+
+    // A 64-bit top-level box after mdat is skipped cleanly.
+    let mut free = 1u32.to_be_bytes().to_vec();
+    free.extend_from_slice(b"free");
+    free.extend_from_slice(&(16u64 + 64).to_be_bytes());
+    free.extend_from_slice(&[0u8; 64]);
+    let mut with_free = pq.clone();
+    with_free.extend_from_slice(&free);
+    assert_eq!(read(with_free).hdr, Some(HdrKind::Pq));
+
+    // Truncating anywhere (including inside meta or mdat) is rejected without panicking.
+    for end in 0..pq.len() {
+        assert_eq!(read(pq[..end].to_vec()).hdr, None, "cut at {end}");
+    }
+    // Huge 64-bit box lengths are rejected immediately.
+    let mut huge = b"\0\0\0\x01free".to_vec();
+    huge.extend_from_slice(&u64::MAX.to_be_bytes());
+    huge.extend_from_slice(&[0u8; 32]);
+    assert_eq!(read(huge).hdr, None);
+    // A corrupt meta box (box size beyond the file) is rejected too.
+    let mut corrupt = pq.clone();
+    corrupt[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(read(corrupt).hdr, None);
+    // A malformed ipco child box is rejected like avif-parse rejects it.
+    let mut bad_props = pq.clone();
+    let ipco_at = bad_props.windows(4).position(|w| w == b"ipco").unwrap();
+    bad_props[ipco_at - 4..ipco_at].copy_from_slice(&7u32.to_be_bytes());
+    assert_eq!(read(bad_props).hdr, None);
+}
+
+#[test]
+fn ultra_hdr_gain_map_detection_covers_mpf_non_mpf_multi_entry_and_hdr_base() {
+    let rgb: Vec<u8> = pixels().chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let base = gain_map::jpeg(&rgb, W, H, false);
+    let map_rgb = vec![128u8; (W / 2 * H / 2) as usize];
+    let map = gain_map::jpeg(&map_rgb, W / 2, H / 2, true);
+    let map = gain_map::with_segments(&map, &[gain_map::gain_map_xmp(0.0, 2.0, 0.0, false)]);
+
+    for with_mpf in [true, false] {
+        let file = gain_map::ultra_hdr(&base, &map, with_mpf);
+        let m = meta("ultra.jpg", file.clone(), None);
+        assert_eq!(m.hdr, Some(HdrKind::GainMap), "with_mpf={with_mpf}");
+        // File-backed source must take the same streaming path.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ultra.jpg");
+        std::fs::write(&path, &file).unwrap();
+        let m = default_registry().metadata(&Source::from_path(&path), None).unwrap();
+        assert_eq!(m.hdr, Some(HdrKind::GainMap), "file with_mpf={with_mpf}");
+    }
+
+    // MPF lists a plain preview JPEG first and the actual gain map second.
+    let preview = gain_map::jpeg(&vec![100u8; (W / 2 * H / 2) as usize], W / 2, H / 2, true);
+    let multi = gain_map::multi_picture(&base, &[&preview, &map], true, map.len());
+    assert_eq!(meta("multi.jpg", multi, None).hdr, Some(HdrKind::GainMap));
+
+    // A map whose base rendition is HDR is not reported as an HDR gain map.
+    let hdr_map = gain_map::with_segments(&map, &[gain_map::gain_map_xmp(0.0, 2.0, 0.0, true)]);
+    let file = gain_map::ultra_hdr(&base, &hdr_map, true);
+    assert_eq!(meta("hdr-base.jpg", file, None).hdr, None);
 }

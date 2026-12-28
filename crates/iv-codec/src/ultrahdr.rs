@@ -27,12 +27,16 @@
 //! maps whose base rendition is the HDR one (`BaseRenditionIsHDR`) are not applied: the base
 //! is shown as decoded.
 
+#[cfg(test)]
+use iv_core::Source;
 use iv_core::{CancelToken, HdrGain, ImageBuf, PeakHistogram, PixelFormat, srgb_decode};
 use rayon::prelude::*;
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
+
+use crate::stream::SourceStream;
 
 const XMP_ID: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const ISO_ID: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
@@ -218,8 +222,238 @@ fn find_gain_map(file: &[u8]) -> Option<(&[u8], GainMapMetadata)> {
 
 /// Whether the JPEG `file` carries an SDR picture with an HDR gain map (Ultra HDR, ISO 21496-1):
 /// what the metadata window reports, without decoding anything.
+#[cfg(test)]
 pub(crate) fn has_gain_map(file: &[u8]) -> bool {
     find_gain_map(file).is_some_and(|(_, meta)| !meta.base_is_hdr)
+}
+
+/// The streaming counterpart of [`has_gain_map`]: walks only the JPEG header segments (and the
+/// few bytes of the primary JPEG's entropy data needed to find the gain map that follows it),
+/// never loading the encoded image data.
+#[cfg(test)]
+pub(crate) fn has_gain_map_source(src: &Source) -> bool {
+    let Some(mut stream) = SourceStream::open(src) else { return false };
+    let file_len = stream.file_len();
+    has_gain_map_stream(&mut stream, file_len)
+}
+
+/// [`has_gain_map_source`] over an already-open stream (the metadata reader reuses its reader).
+pub(crate) fn has_gain_map_stream(stream: &mut SourceStream, file_len: u64) -> bool {
+    let primary = scan_header(stream, 0, file_len);
+    let primary_meta = primary.metadata();
+    if let Some((tiff_at, tiff)) = &primary.mpf {
+        for (size, offset) in mpf_entries(tiff).unwrap_or_default() {
+            if offset == 0 {
+                continue;
+            }
+            let Some(start) = tiff_at.checked_add(u64::from(offset)) else { continue };
+            let end = start.saturating_add(u64::from(size)).min(file_len);
+            if start > end || end.saturating_sub(start) < 3 {
+                continue;
+            }
+            if !stream.seek_to(start) {
+                continue;
+            }
+            let mut soi = [0u8; 3];
+            if !stream.read_exact(&mut soi) || soi != [0xff, 0xd8, 0xff] {
+                continue;
+            }
+            if let Some(meta) = scan_header(stream, start, end).metadata().or(primary_meta) {
+                return !meta.base_is_hdr;
+            }
+        }
+    }
+    if !primary.announces {
+        return false;
+    }
+    let Some(end) = jpeg_end_stream(stream, 0, file_len) else { return false };
+    let Some(window_len) = file_len.checked_sub(end) else { return false };
+    let cap = window_len.min(SOI_SEARCH as u64);
+    if cap < 3 {
+        return false;
+    }
+    if !stream.seek_to(end) {
+        return false;
+    }
+    let Some(window) = stream.read_vec(cap, SOI_SEARCH) else { return false };
+    let Some(at) = window.windows(3).position(|w| w == [0xff, 0xd8, 0xff]) else { return false };
+    let jpeg_start = end + at as u64;
+    let meta = scan_header(stream, jpeg_start, file_len).metadata().or(primary_meta);
+    meta.is_some_and(|m| !m.base_is_hdr)
+}
+
+/// What one walk over a JPEG's header segments found for gain-map detection.
+#[derive(Default)]
+struct HeaderScan {
+    /// Offset and TIFF payload of the first `APP2` `MPF\0` segment.
+    mpf: Option<(u64, Vec<u8>)>,
+    iso_seen: bool,
+    iso_meta: Option<GainMapMetadata>,
+    xmp_meta: Option<GainMapMetadata>,
+    announces: bool,
+}
+
+impl HeaderScan {
+    fn metadata(&self) -> Option<GainMapMetadata> {
+        self.iso_meta.or(self.xmp_meta)
+    }
+}
+
+/// Walks the segments of the JPEG in `stream` between absolute offsets `start` and `end`, as
+/// [`segments`] does for a byte slice, collecting the gain-map metadata.
+fn scan_header(stream: &mut SourceStream, start: u64, end: u64) -> HeaderScan {
+    let mut scan = HeaderScan::default();
+    if start >= end || end - start < 2 || !stream.seek_to(start) {
+        return scan;
+    }
+    let mut signature = [0u8; 2];
+    if !stream.read_exact(&mut signature) || signature != [0xff, 0xd8] {
+        return scan;
+    }
+    loop {
+        if stream.pos() >= end {
+            return scan;
+        }
+        let Some(byte) = stream.read_u8() else { return scan };
+        if byte != 0xff {
+            return scan;
+        }
+        let marker = loop {
+            if stream.pos() >= end {
+                return scan;
+            }
+            let Some(b) = stream.read_u8() else { return scan };
+            if b != 0xff {
+                break b;
+            }
+        };
+        match marker {
+            0x01 | 0xd0..=0xd7 => continue,
+            0xd9 | 0xda => return scan,
+            _ => {}
+        }
+        if stream.pos().checked_add(2).is_none_or(|p| p > end) {
+            return scan;
+        }
+        let mut l = [0u8; 2];
+        if !stream.read_exact(&mut l) {
+            return scan;
+        }
+        let len = usize::from(u16::from_be_bytes(l));
+        if len < 2 {
+            return scan;
+        }
+        let payload_start = stream.pos();
+        let payload_len = len - 2;
+        if payload_start.checked_add(payload_len as u64).is_none_or(|p| p > end) {
+            return scan;
+        }
+        if !matches!(marker, 0xe1 | 0xe2) {
+            if !stream.skip(payload_len as u64) {
+                return scan;
+            }
+            continue;
+        }
+        let Some(payload) = stream.read_vec(payload_len as u64, usize::from(u16::MAX)) else { return scan };
+        if marker == 0xe2 {
+            if payload.starts_with(MPF_ID) && scan.mpf.is_none() {
+                let tiff_at = payload_start + MPF_ID.len() as u64;
+                scan.mpf = Some((tiff_at, payload[MPF_ID.len()..].to_vec()));
+            }
+            if payload.starts_with(ISO_ID) {
+                scan.announces = true;
+                if !scan.iso_seen {
+                    scan.iso_seen = true;
+                    scan.iso_meta = iso_metadata(&payload[ISO_ID.len()..]);
+                }
+            }
+        } else if payload.starts_with(XMP_ID) {
+            if payload.windows(HDRGM_NS.len()).any(|w| w == HDRGM_NS.as_bytes()) {
+                scan.announces = true;
+            }
+            if scan.xmp_meta.is_none() {
+                scan.xmp_meta = xmp_metadata(&String::from_utf8_lossy(&payload[XMP_ID.len()..]));
+            }
+        }
+    }
+}
+
+/// Offset just past the EOI of the JPEG between absolute offsets `start` and `end`, walking its
+/// entropy data in bounded chunks instead of loading it.
+fn jpeg_end_stream(stream: &mut SourceStream, start: u64, end: u64) -> Option<u64> {
+    if start >= end || end - start < 2 || !stream.seek_to(start) {
+        return None;
+    }
+    let mut signature = [0u8; 2];
+    if !stream.read_exact(&mut signature) || signature != [0xff, 0xd8] {
+        return None;
+    }
+    let mut next_marker: Option<u8> = None;
+    loop {
+        let marker = if let Some(m) = next_marker.take() {
+            m
+        } else {
+            if stream.pos() >= end {
+                return None;
+            }
+            if stream.read_u8()? != 0xff {
+                return None;
+            }
+            loop {
+                if stream.pos() >= end {
+                    return None;
+                }
+                let b = stream.read_u8()?;
+                if b != 0xff {
+                    break b;
+                }
+            }
+        };
+        match marker {
+            0xd9 => return Some(stream.pos()),
+            0x01 | 0xd0..=0xd7 => {}
+            _ => {
+                if stream.pos().checked_add(2)? > end {
+                    return None;
+                }
+                let mut l = [0u8; 2];
+                if !stream.read_exact(&mut l) {
+                    return None;
+                }
+                let len = u16::from_be_bytes(l);
+                if len < 2 {
+                    return None;
+                }
+                if !stream.skip(u64::from(len) - 2) {
+                    return None;
+                }
+                if stream.pos() > end {
+                    return None;
+                }
+                if marker == 0xda {
+                    loop {
+                        stream.find_ff_until(end)?;
+                        if stream.pos() >= end {
+                            return None;
+                        }
+                        let b1 = stream.read_u8()?;
+                        if b1 == 0x00 || (0xd0..=0xd7).contains(&b1) {
+                            continue;
+                        }
+                        let mut m = b1;
+                        while m == 0xff {
+                            if stream.pos() >= end {
+                                return None;
+                            }
+                            m = stream.read_u8()?;
+                        }
+                        next_marker = Some(m);
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whether the primary JPEG's segments say a gain map follows: an ISO 21496-1 box (the primary
@@ -707,6 +941,41 @@ mod tests {
             assert_eq!(jpeg_end(&j[..cut]), None, "{cut}");
         }
         assert_eq!(segments(&j).map(|(m, _, _)| m).collect::<Vec<_>>(), [0xe1]);
+    }
+
+    #[test]
+    fn streaming_gain_map_detection_matches_the_byte_slice_reader() {
+        let xmp_id = b"http://ns.adobe.com/xap/1.0/\0";
+        let iso_id = b"urn:iso:std:iso:ts:21496:-1\0";
+        let mut primary = vec![0xff, 0xd8];
+        primary.extend(seg(
+            0xe1,
+            &[xmp_id.as_slice(), b"<x xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\"/>".as_slice()].concat(),
+        ));
+        primary.extend(seg(0xe2, &[iso_id.as_slice(), &[0, 0, 0, 0]].concat()));
+        primary.extend(seg(0xda, &[1, 2, 3]));
+        primary.extend_from_slice(&[0x11, 0xff, 0x00, 0x22, 0xff, 0xd9]);
+
+        let map = |attrs: &str| {
+            [vec![0xff, 0xd8], seg(0xe1, &[xmp_id.as_slice(), attrs.as_bytes()].concat()), seg(0xda, &[1, 2, 3])]
+                .concat()
+        };
+        let hdr_base = XMP_ATTRS.replace("BaseRenditionIsHDR=\"False\"", "BaseRenditionIsHDR=\"True\"");
+        for (attrs, want) in [(XMP_ATTRS, true), (hdr_base.as_str(), false)] {
+            let file = [primary.clone(), map(attrs)].concat();
+            for end in 0..=file.len() {
+                let bytes = &file[..end];
+                let src = Source::from_bytes("u.jpg", bytes.to_vec());
+                assert_eq!(has_gain_map_source(&src), has_gain_map(bytes), "cut at {end}");
+            }
+            let whole = Source::from_bytes("u.jpg", file.clone());
+            assert_eq!(has_gain_map_source(&whole), want, "{attrs}");
+        }
+        // the primary alone is not a gain map, and ordinary headers are not either
+        for bytes in [primary.clone(), vec![0xff, 0xd8, 0xff, 0xda, 0, 4, 0, 0], b"not a jpeg".to_vec()] {
+            let src = Source::from_bytes("p.jpg", bytes.clone());
+            assert_eq!(has_gain_map_source(&src), has_gain_map(&bytes), "{bytes:?}");
+        }
     }
 
     #[test]

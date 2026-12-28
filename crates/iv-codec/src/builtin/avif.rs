@@ -25,11 +25,17 @@ use std::sync::Arc;
 use avif_decode::Image;
 use iv_core::{CancelToken, Error, FormatId, ImageBuf, ImageInfo, PixelFormat, Result, Source};
 
-use super::heif::ItemProperties;
+use super::heif::{ItemProperties, full_box};
 use crate::cicp::{self, Cicp};
 use crate::decoder::{Decoded, Decoder, DecoderInfo};
+use crate::stream::SourceStream;
 
 const ID: &str = "rav1d";
+/// Ceilings for adversarial container files: real AVIFs have a handful of boxes/items, while a
+/// malformed 16 MiB `meta` could otherwise claim millions of zero-sized items or extents.
+const MAX_BOXES: u64 = 65_536;
+const MAX_ILOC_ITEMS: u64 = 65_536;
+const MAX_ILOC_EXTENTS: u64 = 1_000_000;
 
 pub struct Rav1dAvifDecoder {
     info: DecoderInfo,
@@ -86,11 +92,587 @@ impl Header {
 }
 
 /// The code points of an AVIF whose pixels are HDR light (PQ or HLG), for the metadata window.
+#[cfg(test)]
 pub(crate) fn hdr_cicp(bytes: &[u8]) -> Option<Cicp> {
     match header(bytes).ok()?.colour() {
         Colour::Hdr(c) => Some(c),
         Colour::Sdr(_) => None,
     }
+}
+
+/// The streaming counterpart of [`hdr_cicp`]: reads the top-level boxes and the `meta` box body
+/// (bounded), skips `mdat` with a seek, and reads only the first bytes of the primary item for
+/// its AV1 sequence header — no whole-file read or primary-item copy.
+#[cfg(test)]
+pub(crate) fn hdr_cicp_source(src: &Source) -> Option<Cicp> {
+    let mut stream = SourceStream::open(src)?;
+    hdr_cicp_stream(&mut stream)
+}
+
+/// [`hdr_cicp_source`] over an already-open stream (the metadata reader reuses its reader).
+pub(crate) fn hdr_cicp_stream(stream: &mut SourceStream) -> Option<Cicp> {
+    let file_len = stream.file_len();
+    let mut pos = 0u64;
+    let mut first = true;
+    let mut boxes_seen = 0u64;
+    let mut meta: Option<Vec<u8>> = None;
+    let mut mdats: Vec<(u64, u64)> = Vec::new();
+    while pos < file_len {
+        boxes_seen += 1;
+        if boxes_seen > MAX_BOXES {
+            return None;
+        }
+        let h = read_box_header(stream, pos, file_len)?;
+        if first {
+            if &h.kind != b"ftyp" || !validate_ftyp(stream, &h) {
+                return None;
+            }
+            first = false;
+        } else {
+            match &h.kind {
+                b"meta" => {
+                    if meta.is_some() || h.payload_len > crate::metadata::MAX_CHUNK as u64 {
+                        return None;
+                    }
+                    if !stream.seek_to(h.payload_start) {
+                        return None;
+                    }
+                    meta = Some(stream.read_vec(h.payload_len, crate::metadata::MAX_CHUNK)?);
+                }
+                b"mdat" if h.payload_len > 0 => {
+                    mdats.push((h.payload_start, h.payload_len));
+                }
+                _ => {}
+            }
+        }
+        if stream.pos() < h.end && !stream.skip(h.end - stream.pos()) {
+            return None;
+        }
+        pos = h.end;
+    }
+    let meta = meta?;
+    hdr_cicp_from_meta(stream, &meta, &mdats)
+}
+
+struct BoxHeader {
+    kind: [u8; 4],
+    payload_start: u64,
+    payload_len: u64,
+    end: u64,
+}
+
+/// One top-level box header at `pos`; fails on a truncated or impossible box, and on zero-sized
+/// boxes (`avif-parse` rejects those).
+fn read_box_header(stream: &mut SourceStream, pos: u64, file_len: u64) -> Option<BoxHeader> {
+    if pos.checked_add(8)? > file_len || !stream.seek_to(pos) {
+        return None;
+    }
+    let mut head = [0u8; 8];
+    if !stream.read_exact(&mut head) {
+        return None;
+    }
+    let kind: [u8; 4] = [head[4], head[5], head[6], head[7]];
+    let sizes = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    let (header_len, size) = match sizes {
+        0 => return None,
+        1 => {
+            if pos.checked_add(16)? > file_len {
+                return None;
+            }
+            let mut big = [0u8; 8];
+            if !stream.read_exact(&mut big) {
+                return None;
+            }
+            let size = u64::from_be_bytes(big);
+            if size < 16 {
+                return None;
+            }
+            (16u64, size)
+        }
+        n if n < 8 => return None,
+        n => (8u64, u64::from(n)),
+    };
+    let end = pos.checked_add(size)?;
+    if end > file_len {
+        return None;
+    }
+    let payload_start = pos.checked_add(header_len)?;
+    let payload_len = end.checked_sub(payload_start)?;
+    Some(BoxHeader { kind, payload_start, payload_len, end })
+}
+
+fn validate_ftyp(stream: &mut SourceStream, h: &BoxHeader) -> bool {
+    if h.payload_len < 8 || !(h.payload_len - 8).is_multiple_of(4) || !stream.seek_to(h.payload_start) {
+        return false;
+    }
+    let mut major = [0u8; 4];
+    if !stream.read_exact(&mut major) {
+        return false;
+    }
+    &major == b"avif"
+}
+
+struct IlocExtent {
+    start: u64,
+    /// `None` when the extent length was zero (to the end of the mdat).
+    end: Option<u64>,
+}
+
+/// A byte-slice box whose header must fit `data`; unlike [`heif::boxes`], malformed/truncated
+/// input is an error (zero-sized boxes are rejected, as `avif-parse` does).
+fn strict_box(data: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
+    if data.len() < 8 {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let kind: [u8; 4] = [data[4], data[5], data[6], data[7]];
+    let (header, size) = match size32 {
+        0 => return None,
+        1 => {
+            if data.len() < 16 {
+                return None;
+            }
+            (16usize, u64::from_be_bytes(data[8..16].try_into().ok()?))
+        }
+        n => (8usize, u64::from(n)),
+    };
+    if size < header as u64 {
+        return None;
+    }
+    let size = usize::try_from(size).ok()?;
+    if size > data.len() {
+        return None;
+    }
+    Some((kind, &data[header..size], &data[size..]))
+}
+
+/// Reads the `meta` box body and checks enough of the HEIF structure for the AVIF decoder's
+/// acceptance, then decides whether the primary item is HDR light.
+fn hdr_cicp_from_meta(stream: &mut SourceStream, meta: &[u8], mdats: &[(u64, u64)]) -> Option<Cicp> {
+    let (version, flags, body) = full_box(meta)?;
+    if version != 0 || flags != 0 {
+        return None;
+    }
+    let mut primary_id = None;
+    let mut item_infos = None;
+    let mut iloc_payload = None;
+    let mut refs: Vec<([u8; 4], u32, u32)> = Vec::new();
+    let mut alpha_candidates: Vec<u32> = Vec::new();
+    let mut rest = body;
+    let mut boxes_seen = 0u64;
+    while !rest.is_empty() {
+        boxes_seen += 1;
+        if boxes_seen > MAX_BOXES {
+            return None;
+        }
+        let (kind, payload, after) = strict_box(rest)?;
+        match &kind {
+            b"pitm" => {
+                if primary_id.is_some() {
+                    return None;
+                }
+                primary_id = Some(parse_pitm(payload)?);
+            }
+            b"iinf" => {
+                if item_infos.is_some() {
+                    return None;
+                }
+                item_infos = Some(parse_iinf(payload)?);
+            }
+            b"iloc" => {
+                if iloc_payload.is_some() {
+                    return None;
+                }
+                iloc_payload = Some(payload);
+            }
+            b"iref" => refs.extend(parse_iref(payload)?),
+            b"iprp" => alpha_candidates.extend(validate_iprp(payload)?),
+            _ => {}
+        }
+        rest = after;
+    }
+    let primary_id = primary_id?;
+    let item_infos = item_infos?;
+    let (_, kind) = item_infos.into_iter().find(|(id, _)| *id == primary_id)?;
+    if &kind != b"av01" {
+        return None;
+    }
+    let alpha_id = refs
+        .iter()
+        .filter(|(kind, from, to)| kind == b"auxl" && *to == primary_id && *from != primary_id)
+        .map(|(_, from, _)| *from)
+        .find(|id| alpha_candidates.contains(id));
+    let (extents, alpha_extents) = parse_iloc(iloc_payload?, primary_id, alpha_id)?;
+    if let Some(alpha) = alpha_extents {
+        extents_prefix(stream, &alpha, mdats, 0)?;
+    }
+    let prefix = extents_prefix(stream, &extents, mdats, 64 * 1024)?;
+    avif_parse::AV1Metadata::parse_av1_bitstream(&prefix).ok()?;
+    let props = ItemProperties::of_meta_box(meta);
+    if let Some(nclx) = props.nclx
+        && nclx.is_hdr()
+    {
+        return Some(nclx);
+    }
+    if props.nclx.is_none()
+        && props.icc.is_none()
+        && let Some(seq) = sequence_colour(&prefix)
+        && seq.cicp.is_hdr()
+    {
+        return Some(seq.cicp);
+    }
+    None
+}
+
+fn parse_pitm(payload: &[u8]) -> Option<u32> {
+    let (version, flags, body) = full_box(payload)?;
+    if flags != 0 {
+        return None;
+    }
+    match version {
+        0 if body.len() == 2 => Some(u32::from(u16::from_be_bytes([body[0], body[1]]))),
+        1 if body.len() == 4 => Some(u32::from_be_bytes(body.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+fn parse_iinf(payload: &[u8]) -> Option<Vec<(u32, [u8; 4])>> {
+    let (version, flags, body) = full_box(payload)?;
+    if flags != 0 || version > 1 {
+        return None;
+    }
+    let (at, _count) = if version == 0 {
+        if body.len() < 2 {
+            return None;
+        }
+        (2usize, u16::from_be_bytes([body[0], body[1]]))
+    } else {
+        if body.len() < 4 {
+            return None;
+        }
+        (4usize, 0)
+    };
+    let mut rest = &body[at..];
+    let mut infos = Vec::new();
+    while !rest.is_empty() {
+        if infos.len() as u64 >= MAX_ILOC_ITEMS {
+            return None;
+        }
+        let (kind, p, after) = strict_box(rest)?;
+        if &kind != b"infe" {
+            return None;
+        }
+        if p.len() < 4 {
+            return None;
+        }
+        let (version, r) = (p[0], &p[4..]);
+        let (id, r) = match version {
+            2 if r.len() >= 2 => (u32::from(u16::from_be_bytes([r[0], r[1]])), &r[2..]),
+            3 if r.len() >= 4 => (u32::from_be_bytes(r[..4].try_into().ok()?), &r[4..]),
+            _ => return None,
+        };
+        if r.len() < 6 || u16::from_be_bytes([r[0], r[1]]) != 0 {
+            return None;
+        }
+        infos.push((id, [r[2], r[3], r[4], r[5]]));
+        rest = after;
+    }
+    Some(infos)
+}
+
+fn parse_iref(payload: &[u8]) -> Option<Vec<([u8; 4], u32, u32)>> {
+    let (version, flags, body) = full_box(payload)?;
+    if flags != 0 || version > 1 {
+        return None;
+    }
+    let id_len = if version == 0 { 2 } else { 4 };
+    let uint = |b: &[u8], n: usize| -> Option<u64> {
+        let mut v = 0u64;
+        for &x in b.get(..n)? {
+            v = v << 8 | u64::from(x);
+        }
+        Some(v)
+    };
+    let mut refs = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (kind, p, after) = strict_box(rest)?;
+        let from = uint(p, id_len)? as u32;
+        let count = uint(&p[id_len..], 2)?;
+        let mut at = id_len + 2;
+        for _ in 0..count {
+            let to = uint(&p[at..], id_len)? as u32;
+            at += id_len;
+            if from == to {
+                return None;
+            }
+            if refs.len() as u64 >= MAX_ILOC_EXTENTS {
+                return None;
+            }
+            refs.push((kind, from, to));
+        }
+        if at != p.len() {
+            return None;
+        }
+        rest = after;
+    }
+    Some(refs)
+}
+
+const ALPHA_AUX_URN: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
+
+/// Checks the `iprp` children the way `avif-parse` does (only `ipco`/`ipma`, known property
+/// boxes well formed, associations consumed exactly), returning the items associated with the
+/// alpha auxiliary-type property.
+fn validate_iprp(payload: &[u8]) -> Option<Vec<u32>> {
+    let mut rest = payload;
+    let mut seen = 0u64;
+    let mut properties: Vec<bool> = Vec::new();
+    let mut associations: Vec<(u32, u16)> = Vec::new();
+    while !rest.is_empty() {
+        seen += 1;
+        if seen > MAX_BOXES {
+            return None;
+        }
+        let (kind, p, after) = strict_box(rest)?;
+        match &kind {
+            b"ipco" => properties = validate_ipco(p)?,
+            b"ipma" => associations = validate_ipma(p)?,
+            _ => return None,
+        }
+        rest = after;
+    }
+    let mut alpha_items = Vec::new();
+    for (item, index) in associations {
+        if index != 0 && properties.get(usize::from(index - 1)) == Some(&true) {
+            alpha_items.push(item);
+        }
+    }
+    Some(alpha_items)
+}
+
+fn validate_ipco(payload: &[u8]) -> Option<Vec<bool>> {
+    let mut rest = payload;
+    let mut seen = 0u64;
+    let mut properties = Vec::new();
+    while !rest.is_empty() {
+        seen += 1;
+        if seen > MAX_BOXES {
+            return None;
+        }
+        let (kind, p, after) = strict_box(rest)?;
+        let is_alpha = match &kind {
+            b"pixi" => {
+                let (version, flags, body) = full_box(p)?;
+                if version != 0 || flags != 0 || body.is_empty() {
+                    return None;
+                }
+                let channels = usize::from(body[0]).min(16);
+                if body.len() != 1 + channels {
+                    return None;
+                }
+                false
+            }
+            b"auxC" => {
+                let (version, flags, body) = full_box(p)?;
+                if version != 0 || flags != 0 {
+                    return None;
+                }
+                body.split(|&b| b == 0).next().unwrap_or(&[]) == ALPHA_AUX_URN
+            }
+            b"clli" if p.len() < 4 => return None,
+            b"mdcv" if p.len() < 24 => return None,
+            _ => false,
+        };
+        properties.push(is_alpha);
+        rest = after;
+    }
+    Some(properties)
+}
+
+fn validate_ipma(payload: &[u8]) -> Option<Vec<(u32, u16)>> {
+    let (version, flags, body) = full_box(payload)?;
+    let mut c = SliceCursor { data: body, at: 0 };
+    let count = c.uint(4)?;
+    if count > MAX_ILOC_ITEMS {
+        return None;
+    }
+    let id_len = if version == 0 { 2 } else { 4 };
+    let index_len = if flags & 1 != 0 { 2 } else { 1 };
+    let mut associations = Vec::new();
+    for _ in 0..count {
+        let item = c.uint(id_len)? as u32;
+        let count = c.uint(1)?;
+        for _ in 0..count {
+            let raw = c.uint(index_len)? as u16;
+            let index = if index_len == 2 { raw & 0x7fff } else { raw & 0x7f };
+            if associations.len() as u64 >= MAX_ILOC_EXTENTS {
+                return None;
+            }
+            associations.push((item, index));
+        }
+    }
+    if c.at != c.data.len() {
+        return None;
+    }
+    Some(associations)
+}
+
+struct SliceCursor<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> SliceCursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(n)?;
+        let s = self.data.get(self.at..end)?;
+        self.at = end;
+        Some(s)
+    }
+
+    fn uint(&mut self, n: usize) -> Option<u64> {
+        if n == 0 {
+            return Some(0);
+        }
+        let mut v = 0u64;
+        for &x in self.take(n)? {
+            v = v << 8 | u64::from(x);
+        }
+        Some(v)
+    }
+}
+
+fn parse_iloc(
+    payload: &[u8],
+    primary_id: u32,
+    alpha_id: Option<u32>,
+) -> Option<(Vec<IlocExtent>, Option<Vec<IlocExtent>>)> {
+    let (version, flags, body) = full_box(payload)?;
+    if flags != 0 || version > 2 {
+        return None;
+    }
+    let mut c = SliceCursor { data: body, at: 0 };
+    let b0 = c.uint(1)? as u8;
+    let (offset_size, length_size) = (b0 >> 4, b0 & 15);
+    let b1 = c.uint(1)? as u8;
+    let (base_size, index_size) = (b1 >> 4, b1 & 15);
+    if !matches!(offset_size, 0 | 4 | 8)
+        || !matches!(length_size, 0 | 4 | 8)
+        || !matches!(base_size, 0 | 4 | 8)
+        || (version >= 1 && !matches!(index_size, 0 | 4 | 8))
+    {
+        return None;
+    }
+    let item_count = if version < 2 { c.uint(2)? } else { c.uint(4)? };
+    if item_count > MAX_ILOC_ITEMS {
+        return None;
+    }
+    let mut primary_extents = Vec::new();
+    let mut primary_found = false;
+    let mut alpha_extents = alpha_id.map(|_| Vec::new());
+    let mut alpha_found = false;
+    let mut total_extents = 0u64;
+    for _ in 0..item_count {
+        let id = if version < 2 { c.uint(2)? } else { c.uint(4)? } as u32;
+        let construction = if version == 0 {
+            0
+        } else {
+            let method = (c.uint(2)? & 0xf) as u8;
+            if method > 1 {
+                return None;
+            }
+            method
+        };
+        if c.uint(2)? != 0 {
+            return None;
+        }
+        let base_offset = c.uint(base_size as usize)?;
+        let extent_count = c.uint(2)?;
+        if extent_count < 1 {
+            return None;
+        }
+        total_extents = total_extents.checked_add(extent_count)?;
+        if total_extents > MAX_ILOC_EXTENTS {
+            return None;
+        }
+        let is_primary = id == primary_id;
+        let is_alpha = alpha_id == Some(id);
+        if is_primary || is_alpha {
+            if construction != 0 {
+                return None;
+            }
+            if is_primary {
+                primary_found = true;
+            } else {
+                alpha_found = true;
+            }
+        }
+        for _ in 0..extent_count {
+            if version >= 1 && index_size != 0 {
+                c.uint(index_size as usize)?;
+            }
+            let offset = c.uint(offset_size as usize)?;
+            let length = c.uint(length_size as usize)?;
+            let start = base_offset.checked_add(offset)?;
+            let end = if length == 0 { None } else { Some(start.checked_add(length)?) };
+            if is_primary {
+                primary_extents.push(IlocExtent { start, end });
+            } else if is_alpha && let Some(extents) = &mut alpha_extents {
+                extents.push(IlocExtent { start, end });
+            }
+        }
+    }
+    if c.at != c.data.len() || !primary_found {
+        return None;
+    }
+    Some((primary_extents, if alpha_found { alpha_extents } else { None }))
+}
+
+/// Reads up to `limit` bytes (enough for an AV1 sequence header when `limit` is 64 KiB) of the
+/// item's extents, validating every extent against the `mdat` boxes as `avif-parse` does. With
+/// `limit = 0` it validates the extents without reading.
+fn extents_prefix(
+    stream: &mut SourceStream,
+    extents: &[IlocExtent],
+    mdats: &[(u64, u64)],
+    limit: u64,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for extent in extents {
+        let mut found = false;
+        for &(mdat_start, mdat_len) in mdats {
+            let mdat_end = mdat_start.checked_add(mdat_len)?;
+            let (chunk_start, chunk_end) =
+                if mdat_start == extent.start && (extent.end.is_none() || extent.end == Some(mdat_end)) {
+                    (extent.start, mdat_end)
+                } else if mdat_start <= extent.start && extent.start < mdat_end {
+                    let end = extent.end.unwrap_or(mdat_end);
+                    if end < extent.start || end > mdat_end {
+                        return None;
+                    }
+                    (extent.start, end)
+                } else {
+                    continue;
+                };
+            found = true;
+            if (out.len() as u64) < limit {
+                let want = (chunk_end - chunk_start).min(limit - out.len() as u64);
+                if want > 0 {
+                    if !stream.seek_to(chunk_start) {
+                        return None;
+                    }
+                    let chunk = stream.read_vec(want, limit as usize)?;
+                    out.extend_from_slice(&chunk);
+                }
+            }
+            break;
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Probe and decode both read the file through here, so they agree on size, orientation and
@@ -490,7 +1072,7 @@ mod tests {
                 w.put(0, 1);
             }
         }
-        w.put(full_range.into(), 1).put(0, 2).put(0, 1); // range, chroma position, film grain
+        w.put(full_range.into(), 1).put(0, 2).put(0, 1).put(0, 1); // range, chroma position, uv delta, film grain
         // OBU header: type 1 (sequence header), with a size field
         let mut obu = vec![0x0a, w.bytes.len() as u8];
         obu.extend(w.bytes);
@@ -538,5 +1120,99 @@ mod tests {
         assert!(full.data()[..3].iter().all(|&v| v <= 1), "{:?}", full.data());
         assert!(rematrix(&img, (6, true), (5, true), 8).is_none(), "same coefficients");
         assert!(rematrix(&img, (0, true), (9, true), 8).is_none(), "identity is left as decoded");
+    }
+
+    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut b = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    fn full(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut p = vec![version];
+        p.extend_from_slice(&flags.to_be_bytes()[1..]);
+        p.extend_from_slice(body);
+        bx(kind, &p)
+    }
+
+    /// A minimal valid single-item AVIF (ftyp + meta + mdat) whose primary item is `seq`, with
+    /// an optional `colr` `nclx` property attached to it.
+    fn small_avif(seq: &[u8], nclx: Option<(u8, u8, u8, bool)>) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", b"avif\0\0\0\0mif1");
+        let pitm = full(b"pitm", 0, 0, &1u16.to_be_bytes());
+        let infe = full(b"infe", 2, 0, &[&1u16.to_be_bytes()[..], &0u16.to_be_bytes(), b"av01"].concat());
+        let iinf = full(b"iinf", 0, 0, &[&1u16.to_be_bytes()[..], &infe].concat());
+        let colr = nclx.map(|(p, t, m, full_range)| {
+            bx(
+                b"colr",
+                &[
+                    b"nclx".as_slice(),
+                    &u16::from(p).to_be_bytes(),
+                    &u16::from(t).to_be_bytes(),
+                    &u16::from(m).to_be_bytes(),
+                    &[if full_range { 0x80 } else { 0 }],
+                ]
+                .concat(),
+            )
+        });
+        let ipco = bx(b"ipco", colr.as_deref().unwrap_or_default());
+        let mut ipma_body = if colr.is_some() { 1u32 } else { 0u32 }.to_be_bytes().to_vec();
+        if colr.is_some() {
+            ipma_body.extend_from_slice(&1u16.to_be_bytes());
+            ipma_body.push(1); // one association
+            ipma_body.push(1); // index 1
+        }
+        let ipma = full(b"ipma", 0, 0, &ipma_body);
+        let iprp = bx(b"iprp", &[ipco, ipma].concat());
+        let iloc_payload = |base: u32| {
+            // offset_size 0, length_size 4, base_size 4; version 0 (file offsets), one item with
+            // one extent of `seq.len()` bytes starting at `base`.
+            let mut b = vec![0x04, 0x40];
+            b.extend_from_slice(&1u16.to_be_bytes());
+            b.extend_from_slice(&1u16.to_be_bytes());
+            b.extend_from_slice(&0u16.to_be_bytes());
+            b.extend_from_slice(&base.to_be_bytes());
+            b.extend_from_slice(&1u16.to_be_bytes());
+            b.extend_from_slice(&(seq.len() as u32).to_be_bytes());
+            b
+        };
+        let iloc0 = full(b"iloc", 0, 0, &iloc_payload(0));
+        let meta0 = bx(b"meta", &[&[0u8; 4][..], &pitm, &iinf, &iloc0, &iprp].concat());
+        let mdat_payload_start = (ftyp.len() + meta0.len() + 8) as u32;
+        let iloc = full(b"iloc", 0, 0, &iloc_payload(mdat_payload_start));
+        let meta = bx(b"meta", &[&[0u8; 4][..], &pitm, &iinf, &iloc, &iprp].concat());
+        assert_eq!(meta.len(), meta0.len());
+        [ftyp, meta, bx(b"mdat", seq)].concat()
+    }
+
+    #[test]
+    fn streaming_hdr_cicp_matches_avif_parse_on_valid_and_cut_files() {
+        let sdr_seq = reduced_header(None, false);
+        let pq_seq = reduced_header(Some((9, 16, 9)), true);
+        let hlg_seq = reduced_header(Some((9, 18, 9)), true);
+        let pq: Option<(u8, u8, u8, bool)> = Some((9, 16, 9, true));
+        let sdr: Option<(u8, u8, u8, bool)> = Some((9, 13, 9, true));
+        let srgb: Option<(u8, u8, u8, bool)> = Some((1, 13, 0, true));
+        let cases = [
+            (pq_seq.clone(), None, Some(cicp::TRANSFER_PQ)),
+            (sdr_seq.clone(), None, None),
+            (hlg_seq, None, Some(cicp::TRANSFER_HLG)),
+            (sdr_seq.clone(), pq, Some(cicp::TRANSFER_PQ)),
+            (sdr_seq.clone(), sdr, None),
+            (pq_seq.clone(), srgb, None),
+        ];
+        for (seq, nclx, want) in cases {
+            let file = small_avif(&seq, nclx);
+            let old = hdr_cicp(&file);
+            let new = hdr_cicp_source(&Source::from_bytes("a.avif", file.clone()));
+            assert_eq!(old.map(|c| c.transfer), want, "old, nclx={nclx:?}");
+            assert_eq!(new, old, "streaming vs slice, nclx={nclx:?}");
+            for end in 0..file.len() {
+                let cut = &file[..end];
+                let new = hdr_cicp_source(&Source::from_bytes("cut.avif", cut.to_vec()));
+                assert_eq!(new, None, "cut at {end}, nclx={nclx:?}");
+            }
+        }
     }
 }
