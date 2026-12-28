@@ -4,11 +4,14 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use image::{DynamicImage, ImageEncoder, ImageFormat, Rgba, RgbaImage};
 use iv_codec::default_registry;
 use iv_codec::encode::{EncodeOptions, Encoders};
-use iv_core::{CancelToken, FormatId, Source};
-use iv_pipeline::batch::{BatchEvent, BatchPlan, Failure, ItemOutcome, Summary, preview, run};
+use iv_core::{CancelToken, Error, FormatId, Source};
+use iv_pipeline::batch::{
+    BatchEvent, BatchPlan, Failure, ItemOutcome, Preview, PreviewCache, Shape, Summary, preview, preview_with_cache,
+    run,
+};
 
 fn image(w: u32, h: u32) -> RgbaImage {
     RgbaImage::from_fn(w, h, |x, y| Rgba([(x * 7) as u8, (y * 11) as u8, 100, 255]))
@@ -375,4 +378,205 @@ fn a_preview_shows_the_file_or_what_the_conversion_makes_of_it_without_writing()
     assert!(preview(&reg, &enc, &file, Some(&plan), 100, &cancelled).is_err());
     let broken = put(&src, "broken.png", b"\x89PNG\r\n\x1a\nnot really a png");
     assert!(preview(&reg, &enc, &broken, None, 100, &CancelToken::new()).is_err());
+}
+
+fn assert_preview_matches(preview: &Preview, image: &iv_core::ImageBuf, source: Shape, result: Option<Shape>) {
+    assert_eq!(preview.image.width(), image.width());
+    assert_eq!(preview.image.height(), image.height());
+    assert_eq!(preview.image.format(), image.format());
+    assert_eq!(preview.image.data(), image.data(), "preview pixels must be exactly the decoded output");
+    assert_eq!(preview.source, source);
+    assert_eq!(preview.result, result);
+}
+
+/// The preview a fresh conversion would show: the encoded bytes decoded and thumbnailed the
+/// long way. The optimized preview must match it pixel for pixel.
+fn reference_preview(file: &Path, plan: &BatchPlan, side: u32) -> (iv_core::ImageBuf, Shape, Shape) {
+    let (reg, enc) = (default_registry(), Encoders::default());
+    let src = Source::from_path(file);
+    let info = reg.probe(&src).unwrap();
+    let (width, height) = info.display_size();
+    let source = Shape { width, height, format: info.format, bytes: src.len().ok() };
+    let req = iv_pipeline::export::ExportRequest {
+        source: file.to_path_buf(),
+        ops: plan.ops.clone(),
+        format: plan.format,
+        options: plan.options.clone(),
+        dest: PathBuf::new(),
+        background: [255, 255, 255],
+        keep_metadata: plan.keep_metadata,
+    };
+    let (bytes, _) = iv_pipeline::export::encode(&reg, &enc, &req).unwrap();
+    let len = bytes.len() as u64;
+    let made = Source::from_bytes(format!("preview.{}", plan.format.canonical_extension()), bytes);
+    let info = reg.probe(&made).unwrap();
+    let (width, height) = info.display_size();
+    let image = iv_pipeline::thumbnail::thumbnail(&reg, &made, side, &CancelToken::new()).unwrap();
+    (image, source, Shape { width, height, format: plan.format, bytes: Some(len) })
+}
+
+#[test]
+fn previews_match_the_uncached_reference_for_lossless_and_lossy_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in");
+    let (reg, enc) = (default_registry(), Encoders::default());
+    let jpeg_enc = Encoders::default();
+    let options = |format: FormatId, pairs: &[&str]| {
+        let pairs: Vec<String> = pairs.iter().map(|p| p.to_string()).collect();
+        EncodeOptions::parse(jpeg_enc.for_format(format).unwrap().options(), &pairs).unwrap()
+    };
+    let webp_options = |pairs: &[&str]| options(FormatId::Webp, pairs);
+
+    // an alpha picture, a tagged JPEG (EXIF rotation) and a Display P3 PNG (ICC profile)
+    let alpha =
+        RgbaImage::from_fn(28, 20, |x, y| Rgba([(x * 9) as u8, (y * 12) as u8, 80, if x < 14 { 0 } else { 255 }]));
+    let png_file = put(&src, "alpha.png", &encode(&alpha, ImageFormat::Png));
+    let jpeg = encode(&image(30, 22), ImageFormat::Jpeg);
+    let tagged_jpeg = iv_codec::exif_edit::jpeg_with_orientation(&jpeg, 6).unwrap();
+    let jpeg_file = put(&src, "tagged.jpg", &tagged_jpeg);
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let mut wide_png = Vec::new();
+    {
+        let mut pe = image::codecs::png::PngEncoder::new(&mut wide_png);
+        pe.set_icc_profile(p3).unwrap();
+        pe.write_image(alpha.as_raw(), 28, 20, image::ExtendedColorType::Rgba8).unwrap();
+    }
+    let wide_file = put(&src, "wide.png", &wide_png);
+
+    let targets: Vec<(FormatId, EncodeOptions)> = vec![
+        (FormatId::Png, EncodeOptions::default()),
+        (FormatId::Bmp, EncodeOptions::default()),
+        (FormatId::Qoi, EncodeOptions::default()),
+        (FormatId::Tiff, EncodeOptions::default()),
+        (FormatId::Webp, EncodeOptions::default()),
+        (FormatId::Webp, webp_options(&["lossless=true"])),
+        (FormatId::Jxl, options(FormatId::Jxl, &["lossless=true"])),
+        (FormatId::Jpeg, EncodeOptions::default()),
+    ];
+    for file in [&png_file, &jpeg_file, &wide_file] {
+        for (format, options) in &targets {
+            for keep_metadata in [true, false] {
+                let mut p = plan(&src, None, *format);
+                p.options = options.clone();
+                p.keep_metadata = keep_metadata;
+                let p = BatchPlan { ops: vec![iv_ops::Op::rotate_cw()], ..p };
+                let cache = PreviewCache::new();
+                let got = preview_with_cache(&cache, &reg, &enc, file, Some(&p), 64, &CancelToken::new()).unwrap();
+                let (image, source, result) = reference_preview(file, &p, 64);
+                assert_eq!(
+                    got.result.as_ref().unwrap().bytes,
+                    result.bytes,
+                    "byte count is the real one for {format:?} {file:?}"
+                );
+                assert_preview_matches(&got, &image, source, Some(result));
+            }
+        }
+    }
+}
+
+#[test]
+fn preview_cache_hits_on_revisit_and_toggle_and_invalidates_on_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in");
+    let file = put(&src, "a.png", &encode(&image(60, 40), ImageFormat::Png));
+    let (reg, enc) = (default_registry(), Encoders::default());
+    let cache = PreviewCache::new();
+    let mut plan = plan(&src, None, FormatId::Webp);
+    plan.max_side = Some(30);
+    let side = 64;
+    let call = |plan: Option<&BatchPlan>, side: u32| {
+        preview_with_cache(&cache, &reg, &enc, &file, plan, side, &CancelToken::new())
+    };
+
+    let first = call(Some(&plan), side).unwrap();
+    let s = cache.stats();
+    assert_eq!((s.entries, s.hits, s.misses), (1, 0, 1));
+    let again = call(Some(&plan), side).unwrap();
+    assert_eq!(again.image.data(), first.image.data());
+    assert_eq!(again.result, first.result);
+    assert_eq!(cache.stats().hits, 1, "revisiting the same row hits the cache");
+
+    // toggling "show result" off and on hits both cached previews
+    let off = call(None, side).unwrap();
+    assert!(off.result.is_none());
+    call(None, side).unwrap();
+    call(Some(&plan), side).unwrap();
+    let s = cache.stats();
+    assert_eq!((s.entries, s.hits, s.misses), (2, 3, 2));
+
+    // a different quality, format, max_side, metadata flag, op or side is a new key
+    let base_misses = cache.stats().misses;
+    let mut changed = plan.clone();
+    changed.options =
+        EncodeOptions::parse(enc.for_format(FormatId::Webp).unwrap().options(), &["quality=40".into()]).unwrap();
+    call(Some(&changed), side).unwrap();
+    assert_eq!(cache.stats().misses, base_misses + 1, "quality changed");
+    let mut changed = plan.clone();
+    changed.format = FormatId::Jpeg;
+    call(Some(&changed), side).unwrap();
+    assert_eq!(cache.stats().misses, base_misses + 2, "format changed");
+    let mut changed = plan.clone();
+    changed.max_side = Some(20);
+    call(Some(&changed), side).unwrap();
+    assert_eq!(cache.stats().misses, base_misses + 3, "max_side changed");
+    let mut changed = plan.clone();
+    changed.keep_metadata = false;
+    call(Some(&changed), side).unwrap();
+    assert_eq!(cache.stats().misses, base_misses + 4, "metadata flag changed");
+    let mut changed = plan.clone();
+    changed.ops.push(iv_ops::Op::rotate_cw());
+    call(Some(&changed), side).unwrap();
+    assert_eq!(cache.stats().misses, base_misses + 5, "ops changed");
+    call(Some(&plan), side + 1).unwrap();
+    assert_eq!(cache.stats().misses, base_misses + 6, "side changed");
+
+    // the file on disk changed: the stamp no longer matches, so it is made anew
+    let edited = encode(&image(60, 30), ImageFormat::Png);
+    std::fs::write(&file, &edited).unwrap();
+    let after_edit = call(Some(&plan), side).unwrap();
+    assert_eq!(after_edit.source.bytes, Some(edited.len() as u64));
+    assert_eq!((after_edit.source.width, after_edit.source.height), (60, 30));
+    assert_eq!(cache.stats().misses, base_misses + 7, "file edit invalidates");
+
+    // a corrupt file is not cached: both calls fail and the cache keeps its entries
+    let broken = put(&src, "broken.png", b"\x89PNG\r\n\x1a\nnot really a png");
+    let entries_before = cache.stats().entries;
+    let misses_before = cache.stats().misses;
+    assert!(preview_with_cache(&cache, &reg, &enc, &broken, Some(&plan), side, &CancelToken::new()).is_err());
+    assert!(preview_with_cache(&cache, &reg, &enc, &broken, Some(&plan), side, &CancelToken::new()).is_err());
+    assert_eq!(cache.stats().entries, entries_before);
+    assert_eq!(cache.stats().misses, misses_before + 2);
+}
+
+#[test]
+fn preview_cache_stays_bounded_and_a_cancelled_preview_is_never_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in");
+    let (reg, enc) = (default_registry(), Encoders::default());
+    let cache = PreviewCache::new();
+    let png = encode(&image(16, 16), ImageFormat::Png);
+    let mut files = Vec::new();
+    for i in 0..10 {
+        files.push(put(&src, &format!("{i:02}.png"), &png));
+    }
+    for file in &files {
+        preview_with_cache(&cache, &reg, &enc, file, None, 16, &CancelToken::new()).unwrap();
+    }
+    let s = cache.stats();
+    assert_eq!(s.entries, 8, "never more than eight entries");
+    assert!(s.bytes <= 32 * 1024 * 1024);
+    let misses = s.misses;
+    preview_with_cache(&cache, &reg, &enc, &files[0], None, 16, &CancelToken::new()).unwrap();
+    assert_eq!(cache.stats().misses, misses + 1, "the oldest file was evicted");
+    assert_eq!(cache.stats().entries, 8);
+
+    // cancelled before start: an error, and the cache is not touched (neither hit nor store)
+    let before = cache.stats();
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    for plan in [None, Some(&plan(&src, None, FormatId::Webp))] {
+        let err = preview_with_cache(&cache, &reg, &enc, &files[0], plan, 16, &cancelled).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+    }
+    assert_eq!(cache.stats(), before);
 }

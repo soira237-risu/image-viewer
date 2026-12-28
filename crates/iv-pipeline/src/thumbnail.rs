@@ -76,6 +76,22 @@ pub fn thumbnail(registry: &Registry, src: &Source, side: u32, cancel: &CancelTo
     ImageBuf::new(upright.width(), upright.height(), PixelFormat::Rgba8, rgba)
 }
 
+/// A thumbnail (longest side at most `side`, 8-bit RGBA) made directly from upright,
+/// display-ready pixels, without encoding or decoding a file: the same resize and conversion
+/// [`thumbnail`] makes once a decoder has produced them.
+pub(crate) fn from_pixels(image: ImageBuf, side: u32, cancel: &CancelToken) -> Result<ImageBuf> {
+    cancel.check()?;
+    let (w, h) = fit(image.width(), image.height(), side);
+    let small = iv_ops::apply::resize(&image, w, h)?;
+    cancel.check()?;
+    if small.format() == PixelFormat::Rgba8 {
+        return Ok(small);
+    }
+    let rgba = small.to_rgba8().into_owned();
+    cancel.check()?;
+    ImageBuf::new(small.width(), small.height(), PixelFormat::Rgba8, rgba)
+}
+
 /// The thumbnail of a file the shell hands over as `reader`, named `name` (its extension helps
 /// tell formats without a signature apart; it may be empty). An archive shows its first page.
 pub fn thumbnail_of<R: Read + Seek>(

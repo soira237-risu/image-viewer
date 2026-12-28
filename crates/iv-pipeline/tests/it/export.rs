@@ -2,6 +2,7 @@
 
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use image::{DynamicImage, ImageEncoder, ImageFormat, Rgba, RgbaImage};
 use iv_codec::encode::{EncodeOptions, Encoders};
@@ -859,4 +860,130 @@ fn pixel_ops_cutout_trim_and_brush_export_with_alpha() {
     assert_eq!(saved.image.data()[3], 0);
     let mid = (8 * 16 + 8) * 4;
     assert_eq!(&saved.image.data()[mid..mid + 4], &[210, 30, 120, 255]);
+}
+
+struct CancelAfterDecode {
+    token: CancelToken,
+    info: iv_codec::DecoderInfo,
+}
+
+impl CancelAfterDecode {
+    fn new(token: CancelToken) -> Self {
+        Self {
+            token,
+            info: iv_codec::DecoderInfo {
+                id: "test-cancel-after-decode",
+                name: "test cancel after decode",
+                formats: &[FormatId::Png],
+                priority: 1000,
+            },
+        }
+    }
+}
+
+impl iv_codec::Decoder for CancelAfterDecode {
+    fn info(&self) -> &iv_codec::DecoderInfo {
+        &self.info
+    }
+
+    fn probe(&self, _src: &Source, _format: FormatId) -> iv_core::Result<iv_core::ImageInfo> {
+        Ok(iv_core::ImageInfo {
+            format: FormatId::Png,
+            codec: self.info.id,
+            width: 4,
+            height: 4,
+            frame_count: Some(1),
+            has_alpha: false,
+            bits_per_channel: 8,
+            orientation: Orientation::Normal,
+            icc_profile: None,
+            exif: None,
+        })
+    }
+
+    fn decode(&self, src: &Source, format: FormatId, _cancel: &CancelToken) -> iv_core::Result<iv_codec::Decoded> {
+        self.token.cancel();
+        let image = iv_core::ImageBuf::new(4, 4, iv_core::PixelFormat::Rgba8, vec![255; 4 * 4 * 4]).unwrap();
+        Ok(iv_codec::Decoded::still(self.probe(src, format)?, image))
+    }
+}
+
+struct CancelInEncode {
+    token: CancelToken,
+    info: iv_codec::encode::EncoderInfo,
+}
+
+impl CancelInEncode {
+    fn new(token: CancelToken) -> Self {
+        Self {
+            token,
+            info: iv_codec::encode::EncoderInfo {
+                id: "test-cancel-in-encode",
+                format: FormatId::Png,
+                supports_alpha: true,
+                supports_16bit: false,
+                lossy: false,
+                embeds_icc: true,
+            },
+        }
+    }
+}
+
+impl iv_codec::encode::Encoder for CancelInEncode {
+    fn info(&self) -> &iv_codec::encode::EncoderInfo {
+        &self.info
+    }
+
+    fn options(&self) -> &'static [iv_codec::encode::OptionSpec] {
+        &[]
+    }
+
+    fn encode(
+        &self,
+        _img: &image::DynamicImage,
+        _opts: &EncodeOptions,
+        _meta: &iv_codec::encode::Metadata,
+    ) -> iv_core::Result<Vec<u8>> {
+        self.token.cancel();
+        Ok(vec![1, 2, 3])
+    }
+}
+
+#[test]
+fn cancelled_encode_stops_before_decode_after_decode_and_during_encode() {
+    use iv_pipeline::export::encode_cancellable;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = write(dir.path(), "p.png", &encode(&pattern(), ImageFormat::Png));
+
+    // cancelled before anything is read: no source is opened at all
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let missing = dir.path().join("missing.png");
+    let req = request(&missing, &dir.path().join("out.png"), FormatId::Png, vec![]);
+    let err = encode_cancellable(&default_registry(), &Encoders::default(), &req, &cancelled).unwrap_err();
+    assert!(matches!(err, iv_core::Error::Cancelled), "{err:?}");
+
+    // cancelled at the end of the decode: stopped before edits and encoding
+    let token = CancelToken::new();
+    let mut reg = default_registry();
+    reg.register(Arc::new(CancelAfterDecode::new(token.clone())));
+    let req = request(&src, &dir.path().join("out.png"), FormatId::Png, vec![Op::rotate_cw()]);
+    let err = encode_cancellable(&reg, &Encoders::default(), &req, &token).unwrap_err();
+    assert!(matches!(err, iv_core::Error::Cancelled), "{err:?}");
+    assert!(!dir.path().join("out.png").exists());
+
+    // cancelled during the encoder call: the finished bytes are discarded as cancelled
+    let token = CancelToken::new();
+    let enc = Encoders::default().with_encoder(Arc::new(CancelInEncode::new(token.clone())));
+    let req = request(&src, &dir.path().join("out.png"), FormatId::Png, vec![]);
+    let err = encode_cancellable(&default_registry(), &enc, &req, &token).unwrap_err();
+    assert!(matches!(err, iv_core::Error::Cancelled), "{err:?}");
+
+    // the plain encode path still succeeds when nobody cancels
+    let req = request(&src, &dir.path().join("out.png"), FormatId::Png, vec![]);
+    let (bytes, outcome) =
+        encode_cancellable(&default_registry(), &Encoders::default(), &req, &CancelToken::new()).unwrap();
+    assert!(!bytes.is_empty());
+    assert!(matches!(outcome, ExportOutcome::Encoded { .. }));
 }

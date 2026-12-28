@@ -232,6 +232,9 @@ impl App {
             let (source, out_dir) = batch::start_folders(self.current.as_ref().map(|c| c.path.as_path()));
             self.show_batch(source, out_dir);
         } else {
+            // a preview still being made is for a window no longer on screen
+            self.batch_preview_cancel.cancel();
+            self.batch_preview_seq += 1;
             batch_window::hide();
         }
     }
@@ -688,6 +691,8 @@ impl App {
             UiEvent::BatchStart(form) => self.start_batch(form),
             UiEvent::BatchStop => self.stop_batch(),
             UiEvent::BatchClosed => {
+                self.batch_preview_cancel.cancel();
+                self.batch_preview_seq += 1;
                 self.batch_open = false;
                 batch_window::hide();
             }
