@@ -13,7 +13,7 @@
 //! SDR images with wide-gamut primaries and no ICC profile get a profile made from their code
 //! points ([`Cicp::sdr_icc`]), so the colour management that handles tagged photos converts them.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use iv_core::{Error, ImageBuf, PixelFormat, Result};
 use rayon::prelude::*;
@@ -236,6 +236,28 @@ pub fn luma_coefficients(primaries: u8) -> Option<[f64; 3]> {
 
 // ---- pixels ----
 
+/// Transfer LUTs (`PQ`/`HLG`, full/narrow range, 8/16-bit) built once per process instead of
+/// rebuilding 256 or 65,536 `powf` entries on every decode. Indexed by
+/// `(bits == 16) << 2 | full_range << 1 | hlg`.
+fn transfer_lut(bits: u32, full_range: bool, hlg: bool) -> &'static [f32] {
+    static LUTS: [OnceLock<Vec<f32>>; 8] = [const { OnceLock::new() }; 8];
+    let index = ((bits == 16) as usize) << 2 | (full_range as usize) << 1 | (hlg as usize);
+    LUTS[index].get_or_init(|| {
+        let max_code = ((1u32 << bits) - 1) as f64;
+        (0..=max_code as u32)
+            .map(|code| {
+                let e = if full_range {
+                    code as f64 / max_code
+                } else {
+                    let unit = f64::from(1u32 << (bits - 8));
+                    (code as f64 - 16.0 * unit) / (219.0 * unit)
+                };
+                (if hlg { hlg_inverse_oetf(e) } else { pq_eotf(e) }) as f32
+            })
+            .collect()
+    })
+}
+
 /// HDR pixels (`img`: 8- or 16-bit RGBA holding the non-linear R'G'B' signal `cicp` describes,
 /// straight alpha) as linear light in BT.709 primaries, 1.0 = SDR white
 /// ([`PixelFormat::RgbaF32`]). Narrow-range samples are expanded first. Fails for SDR transfers
@@ -245,8 +267,8 @@ pub fn to_scrgb(img: &ImageBuf, cicp: Cicp) -> Result<ImageBuf> {
         return Err(Error::decode("cicp", format!("transfer {} is not HDR", cicp.transfer)));
     }
     let bits = match img.format() {
-        PixelFormat::Rgba8 => 8,
-        PixelFormat::Rgba16 => 16,
+        PixelFormat::Rgba8 => 8u32,
+        PixelFormat::Rgba16 => 16u32,
         PixelFormat::RgbaF32 => return Err(Error::decode("cicp", "float pixels are linear already")),
     };
     let primaries = cicp.hdr_primaries();
@@ -255,19 +277,8 @@ pub fn to_scrgb(img: &ImageBuf, cicp: Cicp) -> Result<ImageBuf> {
     let luma = luma_coefficients(primaries).unwrap_or([0.2627, 0.6780, 0.0593]).map(|v| v as f32);
     // one table entry per code: PQ to display light, HLG to scene light (its OOTF needs the
     // pixel's luminance, so it is applied per pixel)
-    let max_code = ((1u32 << bits) - 1) as f64;
-    let lut: Vec<f32> = (0..=max_code as u32)
-        .map(|code| {
-            let e = if cicp.full_range {
-                code as f64 / max_code
-            } else {
-                let unit = f64::from(1u32 << (bits - 8));
-                (code as f64 - 16.0 * unit) / (219.0 * unit)
-            };
-            (if hlg { hlg_inverse_oetf(e) } else { pq_eotf(e) }) as f32
-        })
-        .collect();
-    let max_alpha = max_code as f32;
+    let lut = transfer_lut(bits, cicp.full_range, hlg);
+    let max_alpha = ((1u32 << bits) - 1) as f32;
     let convert = |rgb: [f32; 3], a: f32, out: &mut [f32; 4]| {
         let mut lin = rgb;
         if hlg {
@@ -450,5 +461,149 @@ mod tests {
         assert_eq!(Cicp { primaries: UNSPECIFIED, ..p3 }.sdr_icc(), None);
         assert_eq!(Cicp { transfer: TRANSFER_PQ, ..p3 }.sdr_icc(), None);
         assert_eq!(Cicp { primaries: 200, ..p3 }.sdr_icc(), None);
+    }
+
+    fn test_image(w: u32, h: u32, format: PixelFormat) -> ImageBuf {
+        let n = (w as usize) * (h as usize);
+        match format {
+            PixelFormat::Rgba8 => {
+                let mut data = Vec::with_capacity(n * 4);
+                let mut s = 0x1234_5678u32;
+                for _ in 0..n {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    data.extend_from_slice(&[(s >> 24) as u8, (s >> 16) as u8, (s >> 8) as u8, (s & 255) as u8]);
+                }
+                ImageBuf::new(w, h, format, data).unwrap()
+            }
+            PixelFormat::Rgba16 => ImageBuf::with_samples::<u16>(w, h, format, |out| {
+                let mut s = 0x243f_6a88_85a3_08d3u64;
+                for p in out.as_chunks_mut::<4>().0 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    p[0] = (s >> 48) as u16;
+                    p[1] = (s >> 32) as u16;
+                    p[2] = (s >> 16) as u16;
+                    p[3] = s as u16;
+                }
+            })
+            .unwrap(),
+            PixelFormat::RgbaF32 => panic!("not a test format"),
+        }
+    }
+
+    /// The old sequential per-decode implementation: builds its own LUT and walks pixels in order.
+    fn reference_scrgb(img: &ImageBuf, cicp: Cicp) -> ImageBuf {
+        let bits = match img.format() {
+            PixelFormat::Rgba8 => 8u32,
+            PixelFormat::Rgba16 => 16u32,
+            PixelFormat::RgbaF32 => unreachable!(),
+        };
+        let primaries = cicp.hdr_primaries();
+        let matrix = to_bt709(primaries).filter(|_| primaries != PRIMARIES_BT709);
+        let hlg = cicp.transfer == TRANSFER_HLG;
+        let luma = luma_coefficients(primaries).unwrap_or([0.2627, 0.6780, 0.0593]).map(|v| v as f32);
+        let max_code = ((1u32 << bits) - 1) as f64;
+        let lut: Vec<f32> = (0..=max_code as u32)
+            .map(|code| {
+                let e = if cicp.full_range {
+                    code as f64 / max_code
+                } else {
+                    let unit = f64::from(1u32 << (bits - 8));
+                    (code as f64 - 16.0 * unit) / (219.0 * unit)
+                };
+                (if hlg { hlg_inverse_oetf(e) } else { pq_eotf(e) }) as f32
+            })
+            .collect();
+        let max_alpha = max_code as f32;
+        let convert = |rgb: [f32; 3], a: f32| {
+            let mut lin = rgb;
+            if hlg {
+                let ys = luma[0] * lin[0] + luma[1] * lin[1] + luma[2] * lin[2];
+                let k = hlg_ootf_factor(f64::from(ys)) as f32;
+                lin = lin.map(|c| c * k);
+            }
+            if let Some(m) = &matrix {
+                lin = std::array::from_fn(|i| m[i][0] * lin[0] + m[i][1] * lin[1] + m[i][2] * lin[2]);
+            }
+            [lin[0], lin[1], lin[2], a / max_alpha]
+        };
+        ImageBuf::with_samples::<f32>(img.width(), img.height(), PixelFormat::RgbaF32, |out| match img.format() {
+            PixelFormat::Rgba16 => {
+                let src: &[u16] = bytemuck::cast_slice(img.data());
+                for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                    *o = convert([lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]], f32::from(p[3]));
+                }
+            }
+            _ => {
+                for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(img.data().as_chunks::<4>().0) {
+                    *o = convert([lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]], f32::from(p[3]));
+                }
+            }
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn cached_transfer_luts_match_the_direct_formula() {
+        for bits in [8u32, 16u32] {
+            for full_range in [true, false] {
+                for hlg in [false, true] {
+                    let lut = transfer_lut(bits, full_range, hlg);
+                    let max_code = ((1u32 << bits) - 1) as f64;
+                    assert_eq!(lut.len(), max_code as usize + 1);
+                    let expected = |code: u32| -> f32 {
+                        let e = if full_range {
+                            code as f64 / max_code
+                        } else {
+                            let unit = f64::from(1u32 << (bits - 8));
+                            (code as f64 - 16.0 * unit) / (219.0 * unit)
+                        };
+                        (if hlg { hlg_inverse_oetf(e) } else { pq_eotf(e) }) as f32
+                    };
+                    let codes: Vec<u32> = if bits == 8 {
+                        (0..=255).collect()
+                    } else {
+                        vec![0, 1, 15, 16, 235, 255, 4095, 4096, 60160, 60161, 65534, 65535]
+                    };
+                    for code in codes {
+                        let got = lut[code as usize].to_bits();
+                        assert_eq!(
+                            got,
+                            expected(code).to_bits(),
+                            "bits={bits} full={full_range} hlg={hlg} code={code}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrgb_output_is_bit_exact_across_cold_warm_and_thread_counts() {
+        let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool2 = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let sizes = [(1, 1), (33, 17), (1, 100_000), (256, 256), (513, 513)];
+        for (w, h) in sizes {
+            for format in [PixelFormat::Rgba8, PixelFormat::Rgba16] {
+                let img = test_image(w, h, format);
+                for transfer in [TRANSFER_PQ, TRANSFER_HLG] {
+                    for full_range in [true, false] {
+                        let cicp = Cicp { primaries: PRIMARIES_BT2020, transfer, matrix: 0, full_range };
+                        let expected = reference_scrgb(&img, cicp);
+                        let first = to_scrgb(&img, cicp).unwrap();
+                        let warm = to_scrgb(&img, cicp).unwrap();
+                        assert_eq!(
+                            first.data(),
+                            expected.data(),
+                            "{w}x{h} {format:?} transfer={transfer} full={full_range}"
+                        );
+                        assert_eq!(warm.data(), expected.data(), "warm {w}x{h} {format:?}");
+                        let one = pool1.install(|| to_scrgb(&img, cicp).unwrap());
+                        let two = pool2.install(|| to_scrgb(&img, cicp).unwrap());
+                        assert_eq!(one.data(), expected.data(), "1 thread {w}x{h} {format:?}");
+                        assert_eq!(two.data(), expected.data(), "2 threads {w}x{h} {format:?}");
+                    }
+                }
+            }
+        }
     }
 }
