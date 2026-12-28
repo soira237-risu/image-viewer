@@ -23,7 +23,7 @@ type Result<T> = std::result::Result<T, InflateError>;
 struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
-    bit: u32,
+    bit: u64,
     bits: u32,
 }
 
@@ -32,14 +32,36 @@ impl<'a> Bits<'a> {
         Self { data, pos: 0, bit: 0, bits: 0 }
     }
 
-    fn need(&mut self, n: u32) -> Result<u32> {
+    fn fill(&mut self, n: u32) -> Result<()> {
         while self.bits < n {
-            let byte = *self.data.get(self.pos).ok_or(InflateError::Truncated)?;
-            self.pos += 1;
-            self.bit |= u32::from(byte) << self.bits;
-            self.bits += 8;
+            let avail = self.data.len() - self.pos;
+            if avail >= 8 && self.bits <= 56 {
+                let word = u64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
+                let take = (((64 - self.bits) / 8) as usize).min(avail);
+                let mask = if take == 8 { u64::MAX } else { (1u64 << (take * 8)) - 1 };
+                self.bit |= (word & mask) << self.bits;
+                self.bits += (take * 8) as u32;
+                self.pos += take;
+            } else {
+                let byte = *self.data.get(self.pos).ok_or(InflateError::Truncated)?;
+                self.pos += 1;
+                self.bit |= u64::from(byte) << self.bits;
+                self.bits += 8;
+            }
         }
-        let v = self.bit & ((1u32 << n) - 1);
+        Ok(())
+    }
+
+    fn try_fill(&mut self, n: u32) -> bool {
+        self.fill(n).is_ok()
+    }
+
+    fn need(&mut self, n: u32) -> Result<u32> {
+        if self.bits < n {
+            self.fill(n)?;
+        }
+        let mask = if n == 0 { 0 } else { (1u64 << n) - 1 };
+        let v = (self.bit & mask) as u32;
         self.bit >>= n;
         self.bits -= n;
         Ok(v)
@@ -47,13 +69,15 @@ impl<'a> Bits<'a> {
 
     /// Drops the bits left in the current byte (before a stored block).
     fn align(&mut self) {
+        // whole bytes still sitting in the prefetch buffer were not consumed
+        self.pos -= (self.bits / 8) as usize;
         self.bit = 0;
         self.bits = 0;
     }
 
     /// Bytes of input used so far (whole bytes, the partly used one included).
     fn consumed(&self) -> usize {
-        self.pos
+        self.pos - (self.bits / 8) as usize
     }
 }
 
@@ -61,6 +85,18 @@ impl<'a> Bits<'a> {
 struct Huffman {
     counts: [u16; 16],
     symbols: Vec<u16>,
+    /// 9-bit fast lookup: `(length << 16) | symbol`, indexed by the next 9 bits of the stream
+    /// (bit 0 is the next bit). Zero means the code is longer than 9 bits or invalid.
+    table: [u32; 512],
+}
+
+fn reverse_bits(mut v: u32, len: usize) -> u32 {
+    let mut r = 0u32;
+    for _ in 0..len {
+        r = r << 1 | (v & 1);
+        v >>= 1;
+    }
+    r
 }
 
 impl Huffman {
@@ -89,10 +125,43 @@ impl Huffman {
                 offsets[usize::from(l)] += 1;
             }
         }
-        Ok(Self { counts, symbols })
+        let mut table = [0u32; 512];
+        let mut code = 0u32;
+        let mut index = 0usize;
+        for (len, &count) in counts.iter().enumerate().skip(1) {
+            for _ in 0..count {
+                let sym = symbols[index];
+                index += 1;
+                if len <= 9 {
+                    let rev = reverse_bits(code, len) as usize;
+                    let step = 1usize << len;
+                    let entry = ((len as u32) << 16) | u32::from(sym);
+                    let mut at = rev;
+                    while at < 512 {
+                        table[at] = entry;
+                        at += step;
+                    }
+                }
+                code += 1;
+            }
+            code <<= 1;
+        }
+        Ok(Self { counts, symbols, table })
     }
 
     fn decode(&self, bits: &mut Bits<'_>) -> Result<u16> {
+        if bits.bits < 9 {
+            bits.try_fill(9);
+        }
+        if bits.bits >= 9 {
+            let entry = self.table[(bits.bit & 0x1ff) as usize];
+            if entry != 0 {
+                let len = entry >> 16;
+                bits.bit >>= len;
+                bits.bits -= len;
+                return Ok((entry & 0xffff) as u16);
+            }
+        }
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
         for len in 1..16 {
             code |= bits.need(1)? as i32;
@@ -119,19 +188,16 @@ const DIST_BASE: [u16; 30] = [
 const DIST_EXTRA: [u8; 30] =
     [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
-fn push(out: &mut Vec<u8>, byte: u8, max_out: usize) -> Result<()> {
-    if out.len() >= max_out {
-        return Err(InflateError::TooLarge);
-    }
-    out.push(byte);
-    Ok(())
-}
-
 fn codes(bits: &mut Bits<'_>, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman, max_out: usize) -> Result<()> {
     loop {
         let sym = lit.decode(bits)?;
         match sym {
-            0..=255 => push(out, sym as u8, max_out)?,
+            0..=255 => {
+                if out.len() >= max_out {
+                    return Err(InflateError::TooLarge);
+                }
+                out.push(sym as u8);
+            }
             256 => return Ok(()),
             257..=285 => {
                 let i = usize::from(sym - 257);
@@ -148,9 +214,17 @@ fn codes(bits: &mut Bits<'_>, out: &mut Vec<u8>, lit: &Huffman, dist: &Huffman, 
                     return Err(InflateError::TooLarge);
                 }
                 let start = out.len() - distance;
-                for k in 0..len {
-                    let b = out[start + k];
-                    out.push(b);
+                if distance == 1 {
+                    let byte = out[start];
+                    out.resize(out.len() + len, byte);
+                } else if distance >= len {
+                    out.extend_from_within(start..start + len);
+                } else {
+                    let target = out.len() + len;
+                    while out.len() < target {
+                        let take = (out.len() - start).min(target - out.len());
+                        out.extend_from_within(start..start + take);
+                    }
                 }
             }
             _ => return Err(InflateError::Malformed),
@@ -308,7 +382,19 @@ pub fn gunzip(data: &[u8], max_out: usize) -> Result<Vec<u8>> {
 pub fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for chunk in data.chunks(5552) {
-        for &byte in chunk {
+        let (blocks, rest) = chunk.as_chunks::<16>();
+        for block in blocks {
+            let mut sum = 0u32;
+            let mut weighted = 0u32;
+            for (i, &byte) in block.iter().enumerate() {
+                let v = u32::from(byte);
+                sum += v;
+                weighted += (16 - i as u32) * v;
+            }
+            b += 16 * a + weighted;
+            a += sum;
+        }
+        for &byte in rest {
             a += u32::from(byte);
             b += a;
         }
@@ -320,19 +406,42 @@ pub fn adler32(data: &[u8]) -> u32 {
 
 /// CRC-32 (IEEE, as gzip and PNG use it).
 pub fn crc32(data: &[u8]) -> u32 {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, entry) in t.iter_mut().enumerate() {
+    static TABLE: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
+    let tables = TABLE.get_or_init(|| {
+        let mut t = [[0u32; 256]; 8];
+        for (i, entry) in t[0].iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
                 c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
             }
             *entry = c;
         }
+        for k in 1..8 {
+            for i in 0..256 {
+                let prev = t[k - 1][i];
+                t[k][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            }
+        }
         t
     });
-    !data.iter().fold(!0u32, |c, &b| table[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8))
+    let mut c = !0u32;
+    let (chunks, rest) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes(chunk[..4].try_into().unwrap()) ^ c;
+        let hi = u32::from_le_bytes(chunk[4..].try_into().unwrap());
+        c = tables[7][(lo & 0xff) as usize]
+            ^ tables[6][((lo >> 8) & 0xff) as usize]
+            ^ tables[5][((lo >> 16) & 0xff) as usize]
+            ^ tables[4][(lo >> 24) as usize]
+            ^ tables[3][(hi & 0xff) as usize]
+            ^ tables[2][((hi >> 8) & 0xff) as usize]
+            ^ tables[1][((hi >> 16) & 0xff) as usize]
+            ^ tables[0][(hi >> 24) as usize];
+    }
+    for &byte in rest {
+        c = tables[0][((c ^ u32::from(byte)) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
 }
 
 /// Wraps `data` in a gzip member made of stored (uncompressed) DEFLATE blocks: what the tests
@@ -380,8 +489,9 @@ mod tests {
         z.extend_from_slice(&adler32(b"hello hello hello hello").to_be_bytes());
         assert_eq!(zlib_decompress(&z, 1 << 20).unwrap(), b"hello hello hello hello");
         assert_eq!(gunzip(&gz, 5), Err(InflateError::TooLarge));
+        let n = gz.len();
         let mut bad = gz;
-        bad[gz.len() - 8] ^= 1;
+        bad[n - 8] ^= 1;
         assert_eq!(gunzip(&bad, 1 << 20), Err(InflateError::Checksum));
     }
 
@@ -394,6 +504,165 @@ mod tests {
         let expected =
             br#"{"prompt": "1girl, solo, masterpiece", "uc": "lowres, bad anatomy", "steps": 28, "seed": 1234567890}"#;
         assert_eq!(inflate_raw(&raw, 1 << 20).unwrap(), expected);
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    const DYN_LONG: &str = "edfd0190244992244922b16864f5dcffffffffffffffffffffffffffffffffffffffffffffffffffff7fcdc7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb7ffefff7ffffffffffffffffffff19462db1a8e7dcfdfffffffffffffffffaf3fbdd3fd56ffffbfe3dfffb3dbf0f";
+
+    #[test]
+    fn long_huffman_codes_and_overlapping_copies_are_exact() {
+        // A dynamic block whose used literal/length codes are 7, 8, 9, 10, 11, 12, 14 and
+        // 15 bits long; tokens exercise RLE (dist 1), dist < len and dist >= len copies.
+        let raw = hex(DYN_LONG);
+        let mut expected = vec![b'A'];
+        for _ in 0..5 {
+            let b = *expected.last().unwrap();
+            expected.push(b);
+        }
+        expected.extend_from_slice(b"BC");
+        for _ in 0..10 {
+            let b = expected[expected.len() - 4];
+            expected.push(b);
+        }
+        expected.push(b'D');
+        for _ in 0..258 {
+            let b = expected[expected.len() - 4];
+            expected.push(b);
+        }
+        for _ in 0..258 {
+            let b = *expected.last().unwrap();
+            expected.push(b);
+        }
+        assert_eq!(inflate_raw(&raw, 1 << 20).unwrap(), expected);
+        assert_eq!(inflate_raw(&raw, expected.len()).unwrap(), expected);
+        assert_eq!(inflate_raw(&raw, expected.len() - 1), Err(InflateError::TooLarge));
+        // zlib and gzip wrappers around the same block
+        let mut z = vec![0x78, 0x9c];
+        z.extend_from_slice(&raw);
+        z.extend_from_slice(&adler32(&expected).to_be_bytes());
+        assert_eq!(zlib_decompress(&z, 1 << 20).unwrap(), expected);
+        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        gz.extend_from_slice(&raw);
+        gz.extend_from_slice(&crc32(&expected).to_le_bytes());
+        gz.extend_from_slice(&(expected.len() as u32).to_le_bytes());
+        assert_eq!(gunzip(&gz, 1 << 20).unwrap(), expected);
+        let n = gz.len();
+        let mut bad = gz;
+        bad[n - 8] ^= 1;
+        assert_eq!(gunzip(&bad, 1 << 20), Err(InflateError::Checksum));
+        let mut bad = z;
+        let n = bad.len();
+        bad[n - 1] ^= 1;
+        assert_eq!(zlib_decompress(&bad, 1 << 20), Err(InflateError::Checksum));
+    }
+
+    #[test]
+    fn stored_block_after_non_byte_aligned_fixed_block() {
+        // Fixed block with one literal 'A' and its end-of-block, then a byte-aligned stored
+        // final block "hello": checks that prefetched bits are rewound before the stored body.
+        let raw = hex("7204040500faff68656c6c6f");
+        assert_eq!(inflate_raw(&raw, 100).unwrap(), b"Ahello");
+        assert_eq!(inflate_raw(&raw, 6).unwrap(), b"Ahello");
+        assert_eq!(inflate_raw(&raw, 5), Err(InflateError::TooLarge));
+    }
+
+    #[test]
+    fn compressed_patterns_and_limits_are_exact() {
+        let rle = hex("78daedc1010d000000c2a0acef5fc21c6e40010000000000000000c0bf019fbbcde3");
+        assert_eq!(zlib_decompress(&rle, 10_000).unwrap(), vec![b'a'; 10_000]);
+        assert_eq!(zlib_decompress(&rle, 9_999), Err(InflateError::TooLarge));
+        let overlap = hex("78daedc4470d0000080430adc7f06f011d24eda3a99e8d2449922449922449922449922449bf3bb3151c12");
+        assert_eq!(zlib_decompress(&overlap, 10_000).unwrap(), b"abcde".repeat(2000));
+        assert_eq!(zlib_decompress(&overlap, 9_999), Err(InflateError::TooLarge));
+        let mixed = hex(
+            "78daedc8d10980201400c055de044de3048651088942e4f84ee1dfdde7a5bb44ff9eb3461eed7fe36af38824a594524a29a594524a29a594524ab9271735bea625",
+        );
+        assert_eq!(zlib_decompress(&mixed, 6300).unwrap(), b"The quick brown fox. ".repeat(300));
+        assert_eq!(zlib_decompress(&mixed, 6299), Err(InflateError::TooLarge));
+        // a bomb: 100 KB of zeros-ish output from 121 bytes must not allocate past max_out
+        let bomb = hex(
+            "78daedc13101000000c2a0aceb5fc21a1e4001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000af0679660b4d",
+        );
+        assert_eq!(zlib_decompress(&bomb, 100_000).unwrap(), vec![b'a'; 100_000]);
+        assert_eq!(zlib_decompress(&bomb, 99_999), Err(InflateError::TooLarge));
+        assert_eq!(zlib_decompress(&bomb, 0), Err(InflateError::TooLarge));
+        // the same block in gzip form, with the length trailer checked
+        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        gz.extend_from_slice(&bomb[2..bomb.len() - 4]);
+        gz.extend_from_slice(&crc32(&vec![b'a'; 100_000]).to_le_bytes());
+        gz.extend_from_slice(&100_000u32.to_le_bytes());
+        assert_eq!(gunzip(&gz, 100_000).unwrap(), vec![b'a'; 100_000]);
+        assert_eq!(gunzip(&gz, 99_999), Err(InflateError::TooLarge));
+        let mut wrong_size = gz.clone();
+        let n = wrong_size.len();
+        wrong_size[n - 1] ^= 1;
+        assert_eq!(gunzip(&wrong_size, 100_000), Err(InflateError::Checksum));
+    }
+
+    #[test]
+    fn reports_exact_error_variants() {
+        // malformed streams: fixed symbol 286, distance past the start, stored length mismatch,
+        // block type 3, over-subscribed dynamic literal tree
+        let malformed = [
+            "1b03",
+            "73044200",
+            "010500000068656c6c6f",
+            "07",
+            "05c001040000000090030000000000000000000000000000000000000000000000000000000000000000",
+        ];
+        for h in malformed {
+            assert_eq!(inflate_raw(&hex(h), 1 << 20), Err(InflateError::Malformed), "{h}");
+        }
+        // truncated in the middle of a fixed block, a dynamic block, a stored header/body
+        assert_eq!(inflate_raw(&hex("1b"), 100), Err(InflateError::Truncated));
+        assert_eq!(inflate_raw(&hex("72040001"), 100), Err(InflateError::Truncated));
+        assert_eq!(inflate_raw(&hex("010500"), 100), Err(InflateError::Truncated));
+        let dyn_long = hex(DYN_LONG);
+        assert_eq!(inflate_raw(&dyn_long[..dyn_long.len() / 2], 1 << 20), Err(InflateError::Truncated));
+        assert_eq!(inflate_raw(&[], 10), Err(InflateError::Truncated));
+        assert_eq!(zlib_decompress(&[0x78], 10), Err(InflateError::Truncated));
+        assert_eq!(zlib_decompress(&[0x79, 0x00], 10), Err(InflateError::Malformed));
+        assert_eq!(zlib_decompress(&[0x78, 0xbb], 10), Err(InflateError::Malformed));
+        assert_eq!(gunzip(&[0x1f, 0x8b, 8, 0], 10), Err(InflateError::Truncated));
+    }
+
+    #[test]
+    fn checksums_match_bytewise_reference_on_all_tail_lengths() {
+        let table = |b: u8| {
+            let mut c = u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+            c
+        };
+        let reference_crc = |data: &[u8]| {
+            let mut c = !0u32;
+            for &b in data {
+                c = table((c ^ u32::from(b)) as u8) ^ (c >> 8);
+            }
+            !c
+        };
+        let reference_adler = |data: &[u8]| {
+            let (mut a, mut b) = (1u32, 0u32);
+            for &x in data {
+                a = (a + u32::from(x)) % 65521;
+                b = (b + a) % 65521;
+            }
+            b << 16 | a
+        };
+        let data: Vec<u8> = (0..12_345u32).map(|i| (i * 131 + 17) as u8).collect();
+        for len in 0..=data.len().min(40) {
+            assert_eq!(crc32(&data[..len]), reference_crc(&data[..len]), "crc len {len}");
+            assert_eq!(adler32(&data[..len]), reference_adler(&data[..len]), "adler len {len}");
+        }
+        for len in [255, 256, 257, 5551, 5552, 5553, 11_000, 12_345] {
+            assert_eq!(crc32(&data[..len]), reference_crc(&data[..len]), "crc len {len}");
+            assert_eq!(adler32(&data[..len]), reference_adler(&data[..len]), "adler len {len}");
+        }
     }
 
     #[test]
