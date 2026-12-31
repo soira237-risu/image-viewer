@@ -15,6 +15,11 @@ const ID: &str = "resvg";
 pub const MIN_LONG_SIDE: f32 = 1024.0;
 pub const MAX_LONG_SIDE: f32 = 8192.0;
 
+/// A preview is only rendered when the full raster is at least this many times larger than the
+/// requested side (so at least 4x the pixels): below that, rasterising a second time saves too
+/// little to be worth it.
+const PREVIEW_MIN_SHRINK: f32 = 2.0;
+
 pub struct SvgDecoder {
     info: DecoderInfo,
 }
@@ -85,6 +90,36 @@ fn info_from(tree: &usvg::Tree, format: FormatId) -> ImageInfo {
     }
 }
 
+/// The preview raster size: the full raster scaled to have the requested longest side, keeping
+/// the full raster's shape (the same rounding of its two sides).
+fn preview_size(width: u32, height: u32, target_side: u32) -> (u32, u32) {
+    let long = width.max(height);
+    let target = target_side.max(1).min(long);
+    let scale = target as f64 / long as f64;
+    (((width as f64 * scale).round() as u32).max(1), ((height as f64 * scale).round() as u32).max(1))
+}
+
+/// Rasterises `tree` at `width`×`height` and returns straight-alpha RGBA.
+fn render(tree: &usvg::Tree, width: u32, height: u32, cancel: &CancelToken) -> Result<ImageBuf> {
+    ImageBuf::byte_len(width, height, PixelFormat::Rgba8)?;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or_else(|| err("cannot allocate canvas"))?;
+    let size = tree.size();
+    let transform = tiny_skia::Transform::from_scale(width as f32 / size.width(), height as f32 / size.height());
+    cancel.check()?;
+    resvg::render(tree, transform, &mut pixmap.as_mut());
+    cancel.check()?;
+    // tiny-skia stores premultiplied alpha; the pipeline uses straight alpha
+    let rgba: Vec<u8> = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    ImageBuf::new(width, height, PixelFormat::Rgba8, rgba)
+}
+
 impl Decoder for SvgDecoder {
     fn info(&self) -> &DecoderInfo {
         &self.info
@@ -94,28 +129,31 @@ impl Decoder for SvgDecoder {
         Ok(info_from(&parse(&src.read_all()?)?, format))
     }
 
+    fn preview(
+        &self,
+        src: &Source,
+        format: FormatId,
+        target_side: u32,
+        cancel: &CancelToken,
+    ) -> Result<Option<ImageBuf>> {
+        cancel.check()?;
+        let tree = parse(&src.read_all()?)?;
+        let info = info_from(&tree, format);
+        let full_long = info.width.max(info.height);
+        let target = target_side.max(1);
+        if (full_long as f32) < (target as f32) * PREVIEW_MIN_SHRINK {
+            return Ok(None);
+        }
+        let (width, height) = preview_size(info.width, info.height, target);
+        let image = render(&tree, width, height, cancel)?;
+        Ok(Some(image))
+    }
+
     fn decode(&self, src: &Source, format: FormatId, cancel: &CancelToken) -> Result<Decoded> {
         cancel.check()?;
         let tree = parse(&src.read_all()?)?;
         let info = info_from(&tree, format);
-        ImageBuf::byte_len(info.width, info.height, PixelFormat::Rgba8)?;
-        let mut pixmap =
-            tiny_skia::Pixmap::new(info.width, info.height).ok_or_else(|| err("cannot allocate canvas"))?;
-        let size = tree.size();
-        let transform =
-            tiny_skia::Transform::from_scale(info.width as f32 / size.width(), info.height as f32 / size.height());
-        cancel.check()?;
-        resvg::render(&tree, transform, &mut pixmap.as_mut());
-        // tiny-skia stores premultiplied alpha; the pipeline uses straight alpha
-        let rgba: Vec<u8> = pixmap
-            .pixels()
-            .iter()
-            .flat_map(|p| {
-                let c = p.demultiply();
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            })
-            .collect();
-        let image = ImageBuf::new(info.width, info.height, PixelFormat::Rgba8, rgba)?;
+        let image = render(&tree, info.width, info.height, cancel)?;
         Ok(Decoded::still(info, image))
     }
 }
@@ -170,17 +208,140 @@ mod tests {
         s
     }
 
-    /// Alpha at the centre of an SVG whose only content is `<image href="{href}">`.
-    fn centre_alpha(href: &str) -> u8 {
+    /// The decoded (or previewed) image of an SVG whose only content is `<image href="{href}">`.
+    fn image_alpha(href: &str, preview: bool) -> u8 {
+        let side = if preview { 2048 } else { 1024 };
         let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024">
-                <image x="0" y="0" width="1024" height="1024" xlink:href="{href}"/>
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{side}" height="{side}">
+                <image x="0" y="0" width="{side}" height="{side}" xlink:href="{href}"/>
             </svg>"#
         );
-        let d = SvgDecoder::default()
-            .decode(&Source::from_bytes("a.svg", svg.into_bytes()), FormatId::Svg, &CancelToken::never())
-            .unwrap();
-        d.image.data()[((512 * 1024 + 512) * 4 + 3) as usize]
+        let src = Source::from_bytes("a.svg", svg.into_bytes());
+        let dec = SvgDecoder::default();
+        let image = if preview {
+            dec.preview(&src, FormatId::Svg, 512, &CancelToken::never()).unwrap().expect("a preview")
+        } else {
+            dec.decode(&src, FormatId::Svg, &CancelToken::never()).unwrap().image
+        };
+        let (x, y) = (image.width() / 2, image.height() / 2);
+        image.data()[((y * image.width() + x) * 4 + 3) as usize]
+    }
+
+    fn centre_alpha(href: &str) -> u8 {
+        image_alpha(href, false)
+    }
+
+    fn centre_alpha_preview(href: &str) -> u8 {
+        image_alpha(href, true)
+    }
+
+    fn sample(image: &ImageBuf, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * image.width() + x) * 4) as usize;
+        image.data()[i..i + 4].try_into().unwrap()
+    }
+
+    fn svg_of(body: &str, width: &str, height: &str) -> Source {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">{body}</svg>"#);
+        Source::from_bytes("a.svg", svg.into_bytes())
+    }
+
+    #[test]
+    fn preview_shape_matches_the_full_raster() {
+        let body = r##"<rect width="100%" height="100%" fill="#123456"/>"##;
+        let view_box_only = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 300">
+            <rect width="100%" height="100%" fill="#123456"/></svg>"##
+            .to_vec();
+        let cases = [
+            ("wide", svg_of(body, "800", "400"), 1024u32, 512u32),
+            ("tall", svg_of(body, "400", "800"), 512, 1024),
+            ("square", svg_of(body, "800", "800"), 1024, 1024),
+            ("viewBox", Source::from_bytes("a.svg", view_box_only), 1024, 512),
+        ];
+        for (name, src, want_w, want_h) in cases {
+            let dec = SvgDecoder::default();
+            let full = dec.decode(&src, FormatId::Svg, &CancelToken::never()).unwrap();
+            let (fw, fh) = (full.image.width(), full.image.height());
+            assert_eq!((fw, fh), (want_w, want_h), "{name}");
+            let preview = dec.preview(&src, FormatId::Svg, 256, &CancelToken::never()).unwrap().expect("preview");
+            let (pw, ph) = (preview.width(), preview.height());
+            assert_eq!(pw.max(ph), 256, "{name}: preview longest side");
+            let full_ratio = fw as f64 / fh as f64;
+            let preview_ratio = pw as f64 / ph as f64;
+            assert!((preview_ratio / full_ratio - 1.0).abs() < 0.02, "{name}: full {fw}x{fh}, preview {pw}x{ph}");
+        }
+    }
+
+    #[test]
+    fn preview_matches_the_shrunk_full_render() {
+        let src = svg_of(
+            r##"<rect x="0" y="0" width="400" height="800" fill="#ff0000"/>
+                <rect x="400" y="0" width="400" height="400" fill="#0000ff" fill-opacity="0.5"/>
+                <rect x="400" y="400" width="400" height="400" fill="#00ff00" fill-opacity="0"/>"##,
+            "800",
+            "800",
+        );
+        let dec = SvgDecoder::default();
+        let full = dec.decode(&src, FormatId::Svg, &CancelToken::never()).unwrap();
+        let preview = dec.preview(&src, FormatId::Svg, 256, &CancelToken::never()).unwrap().expect("preview");
+        assert_eq!((preview.width(), preview.height()), (256, 256));
+        assert_eq!((full.image.width(), full.image.height()), (1024, 1024));
+
+        let full_rgba = image::RgbaImage::from_raw(1024, 1024, full.image.data().to_vec()).unwrap();
+        let shrunk = image::imageops::resize(&full_rgba, 256, 256, image::imageops::FilterType::Triangle);
+        for (x, y) in [(32, 128), (64, 64), (220, 64), (220, 220), (64, 192)] {
+            let a = sample(&preview, x, y);
+            let b = shrunk.get_pixel(x, y).0;
+            for c in 0..4 {
+                assert!((a[c] as i32 - b[c] as i32).abs() <= 6, "({x},{y}) preview {a:?} vs shrunk full {b:?}");
+            }
+        }
+        let blue = sample(&preview, 220, 64);
+        assert_eq!(&blue[..3], &[0, 0, 255]);
+        assert!((blue[3] as i32 - 128).abs() <= 2, "{blue:?}");
+        assert_eq!(sample(&preview, 220, 220)[3], 0);
+    }
+
+    #[test]
+    fn small_and_near_target_svgs_have_no_preview() {
+        let src = svg_of(r##"<rect width="100%" height="100%" fill="#ff0000"/>"##, "48", "48");
+        let dec = SvgDecoder::default();
+        let full = dec.decode(&src, FormatId::Svg, &CancelToken::never()).unwrap();
+        assert_eq!((full.image.width(), full.image.height()), (1024, 1024));
+        for target in [1024, 1920, 2048, 600] {
+            assert!(
+                dec.preview(&src, FormatId::Svg, target, &CancelToken::never()).unwrap().is_none(),
+                "target {target}"
+            );
+        }
+        // at half the full side the preview is still offered, and a zero target gives one pixel
+        assert_eq!(dec.preview(&src, FormatId::Svg, 512, &CancelToken::never()).unwrap().unwrap().width(), 512);
+        let one = dec.preview(&src, FormatId::Svg, 0, &CancelToken::never()).unwrap().unwrap();
+        assert_eq!((one.width(), one.height()), (1, 1));
+        assert_eq!(preview_size(8192, 1, 256), (256, 1), "a sliver keeps at least one pixel");
+    }
+
+    #[test]
+    fn preview_errors_and_cancellation_match_decode() {
+        let valid = br##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800">
+            <rect width="100%" height="100%" fill="#ff0000"/></svg>"##;
+        let bad_cases: [Vec<u8>; 3] = [
+            b"<svg xmlns='http://www.w3.org/2000/svg'><rect></svg>".to_vec(),
+            valid[..valid.len() / 2].to_vec(),
+            Vec::new(),
+        ];
+        let dec = SvgDecoder::default();
+        for bad in bad_cases {
+            let src = Source::from_bytes("bad.svg", bad);
+            let decode_err = dec.decode(&src, FormatId::Svg, &CancelToken::never()).unwrap_err().to_string();
+            let preview_err = dec.preview(&src, FormatId::Svg, 256, &CancelToken::never()).unwrap_err().to_string();
+            assert_eq!(decode_err, preview_err);
+            assert!(matches!(dec.preview(&src, FormatId::Svg, 256, &CancelToken::never()), Err(Error::Decode { .. })));
+        }
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let big = svg_of(r##"<rect width="100%" height="100%" fill="#ff0000"/>"##, "2000", "2000");
+        assert!(matches!(dec.preview(&big, FormatId::Svg, 256, &cancel), Err(Error::Cancelled)));
     }
 
     #[test]
@@ -200,6 +361,16 @@ mod tests {
         assert!(rel.is_relative() && rel.is_file());
         assert_eq!(centre_alpha(&rel.display().to_string()), 0, "relative path");
         // an embedded image is part of the document and still drawn
-        assert_eq!(centre_alpha(&format!("data:image/png;base64,{}", base64(&green_png()))), 255);
+        let embedded = format!("data:image/png;base64,{}", base64(&green_png()));
+        assert_eq!(centre_alpha(&embedded), 255);
+        // the preview resolver refuses external files the same way
+        assert_eq!(centre_alpha_preview(&png.display().to_string()), 0, "preview: absolute path");
+        assert_eq!(
+            centre_alpha_preview(&format!("file:///{}", png.display().to_string().replace('\\', "/"))),
+            0,
+            "preview: file URL"
+        );
+        assert_eq!(centre_alpha_preview(&rel.display().to_string()), 0, "preview: relative path");
+        assert_eq!(centre_alpha_preview(&embedded), 255, "preview: embedded image is drawn");
     }
 }
