@@ -9,7 +9,8 @@
 //! is always there (MSVC `cl` on Windows, the system compiler elsewhere).
 //!
 //! Only the encoder library and what it needs are linked: `jxl`, `jxl_cms` (colour management
-//! through skcms), Highway and Brotli. Decoding stays with the pure-Rust `jxl-oxide`.
+//! through skcms), Highway and Brotli. Decoding stays with the pure-Rust `jxl` (jxl-rs) and
+//! `jxl-oxide` crates, not libjxl.
 
 use std::path::{Path, PathBuf};
 

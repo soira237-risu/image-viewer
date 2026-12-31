@@ -8,6 +8,7 @@ mod color;
 mod decode;
 mod encode;
 mod hdr;
+mod jxl;
 mod metadata;
 mod png_regression;
 
