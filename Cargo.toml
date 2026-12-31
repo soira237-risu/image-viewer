@@ -13,7 +13,7 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 # the highest rust-version among the locked dependencies (avif-decode 3.0); scripts/package.ps1 checks it
 rust-version = "1.98"
