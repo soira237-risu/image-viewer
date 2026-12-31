@@ -4,7 +4,7 @@
 
 use iv_codec::ai_meta::{AiMeta, MetaSource, embed_stealth};
 use iv_codec::inflate::crc32;
-use iv_codec::metadata::{ExifField, HdrKind, TextOrigin};
+use iv_codec::metadata::{ExifField, HdrKind, TextOrigin, read_container};
 use iv_codec::{Metadata, default_registry};
 use iv_core::{CancelToken, FormatId, ImageBuf, PixelFormat, Source};
 use png::text_metadata::ITXtChunk;
@@ -533,4 +533,131 @@ fn ultra_hdr_gain_map_detection_covers_mpf_non_mpf_multi_entry_and_hdr_base() {
     let hdr_map = gain_map::with_segments(&map, &[gain_map::gain_map_xmp(0.0, 2.0, 0.0, true)]);
     let file = gain_map::ultra_hdr(&base, &hdr_map, true);
     assert_eq!(meta("hdr-base.jpg", file, None).hdr, None);
+}
+
+/// A PNG chunk with its length, type, data and CRC.
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut both = kind.to_vec();
+    both.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&both).to_be_bytes());
+    out
+}
+
+/// An RGB PNG whose image data is split into `part`-byte IDAT chunks, with a `tEXt` chunk before
+/// the image data and another after it.
+fn multi_idat_png(w: u32, h: u32, rgb: &[u8], part: usize) -> Vec<u8> {
+    let mut base = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut base, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(rgb).unwrap();
+        writer.finish().unwrap();
+    }
+    assert_eq!(&base[..8], b"\x89PNG\r\n\x1a\n");
+    let mut out = base[..8].to_vec();
+    let mut idat = Vec::new();
+    let mut at = 8;
+    while at + 12 <= base.len() {
+        let len = u32::from_be_bytes(base[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &base[at + 4..at + 8];
+        let body = &base[at + 8..at + 8 + len];
+        match kind {
+            b"IHDR" => {
+                out.extend_from_slice(&base[at..at + 12 + len]);
+                out.extend_from_slice(&png_chunk(b"tEXt", b"Before\0value before"));
+            }
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => {
+                for piece in idat.chunks(part) {
+                    out.extend_from_slice(&png_chunk(b"IDAT", piece));
+                }
+                out.extend_from_slice(&png_chunk(b"tEXt", b"After\0value after"));
+                out.extend_from_slice(&base[at..at + 12]);
+            }
+            _ => out.extend_from_slice(&base[at..at + 12 + len]),
+        }
+        at += 12 + len;
+    }
+    out
+}
+
+/// The metadata signature of a source, for comparing file and memory reads.
+fn meta_result(src: &Source) -> Result<String, String> {
+    default_registry().metadata(src, None).map(|m| format!("{m:?}")).map_err(|e| e.to_string())
+}
+
+#[test]
+fn png_metadata_is_identical_from_file_and_memory_before_and_after_idat() {
+    let w = 48;
+    let h = 32;
+    let rgb: Vec<u8> = (0..w * h).flat_map(|i| [(i * 3) as u8, (i * 5) as u8, (i * 7) as u8]).collect();
+    let png = multi_idat_png(w, h, &rgb, 96);
+
+    let from_mem = meta_result(&Source::from_bytes("multi.png", png.clone())).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multi.png");
+    std::fs::write(&path, &png).unwrap();
+    let from_file = meta_result(&Source::from_path(&path)).unwrap();
+    assert_eq!(from_mem, from_file, "metadata from a file and from memory must match");
+
+    let m = default_registry().metadata(&Source::from_bytes("multi.png", png.clone()), None).unwrap();
+    let keys: Vec<&str> = m.text.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(keys, ["Before", "After"]);
+    assert_eq!(m.text[0].value, "value before");
+    assert_eq!(m.text[1].value, "value after");
+
+    // A large IDAT (well past the 64 KiB read buffer) is skipped whole: both text chunks survive.
+    let mut big = png[..8].to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    big.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    big.extend_from_slice(&png_chunk(b"tEXt", b"Before\0value before"));
+    big.extend_from_slice(&png_chunk(b"IDAT", &vec![0x5Au8; 130_000]));
+    big.extend_from_slice(&png_chunk(b"tEXt", b"After\0value after"));
+    big.extend_from_slice(&png_chunk(b"IEND", &[]));
+    let mem = meta_result(&Source::from_bytes("big.png", big.clone())).unwrap();
+    std::fs::write(&path, &big).unwrap();
+    let file = meta_result(&Source::from_path(&path)).unwrap();
+    assert_eq!(mem, file);
+    let m = default_registry().metadata(&Source::from_bytes("big.png", big), None).unwrap();
+    assert_eq!(m.text.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["Before", "After"]);
+}
+
+#[test]
+fn every_truncated_prefix_of_a_multi_idat_png_gives_the_same_streamed_metadata() {
+    let w = 40;
+    let h = 24;
+    let rgb: Vec<u8> = (0..w * h).flat_map(|i| [(i * 11) as u8, (i * 13) as u8, (i * 17) as u8]).collect();
+    let png = multi_idat_png(w, h, &rgb, 64);
+    let idat_at = png.windows(4).position(|win| win == b"IDAT").unwrap();
+    let after_data_at = png.windows(17).position(|win| win == b"After\0value after").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cut.png");
+    let mut saw_before_only = false;
+    for cut in 0..=png.len() {
+        let prefix = &png[..cut];
+        std::fs::write(&path, prefix).unwrap();
+        let from_file = read_container(&Source::from_path(&path), FormatId::Png);
+        let from_memory = read_container(&Source::from_bytes("cut.png", prefix.to_vec()), FormatId::Png);
+        assert_eq!(from_file, from_memory, "file and memory differ at cut {cut}");
+        let meta_file = meta_result(&Source::from_path(&path));
+        let meta_memory = meta_result(&Source::from_bytes("cut.png", prefix.to_vec()));
+        assert_eq!(meta_file, meta_memory, "metadata from file and memory differ at cut {cut}");
+        if cut > idat_at && cut < after_data_at {
+            assert_eq!(from_memory.text.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["Before"], "cut {cut}");
+            saw_before_only = true;
+        }
+    }
+    let full = read_container(&Source::from_bytes("full.png", png.clone()), FormatId::Png);
+    assert_eq!(full.text.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["Before", "After"]);
+    assert!(saw_before_only, "a prefix before the after-IDAT text must show only the first chunk");
+    assert_eq!(full.text.len(), 2);
 }
