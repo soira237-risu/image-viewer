@@ -29,6 +29,7 @@ gamut-jxl.workspace = true
 gamut-jxl-sys.workspace = true
 iv-libjxl.workspace = true
 png.workspace = true
+flate2.workspace = true
 crc32fast.workspace = true
 
 [dev-dependencies]

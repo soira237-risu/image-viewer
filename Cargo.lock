@@ -786,6 +786,7 @@ dependencies = [
  "avif-serialize",
  "bytemuck",
  "crc32fast",
+ "flate2",
  "gamut-jxl",
  "gamut-jxl-sys",
  "image",

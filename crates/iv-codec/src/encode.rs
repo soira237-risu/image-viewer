@@ -133,6 +133,10 @@ fn err(id: &'static str, e: impl std::fmt::Display) -> Error {
 /// Pixels at which preparing an image is split across rayon threads.
 const PARALLEL_PIXELS: usize = 64 * 1024;
 
+/// Pixel bytes at which the PNG encoder switches from the serial png path to bands in rayon.
+/// Below this the serial encoder is as fast and avoids the parallel overhead.
+const PNG_PARALLEL_MIN_BYTES: usize = 2 * 1024 * 1024;
+
 /// Whether preparing `pixels` pixels should be split across threads.
 fn split_across_threads(pixels: usize) -> bool {
     pixels >= PARALLEL_PIXELS && rayon::current_num_threads() > 1
@@ -287,6 +291,42 @@ impl Encoder for Png {
             2 => CompressionType::Best,
             _ => CompressionType::Default,
         };
+        if let Some(level) = match c {
+            CompressionType::Default => Some(6),
+            CompressionType::Best => Some(9),
+            _ => None,
+        } && let Some(color) = crate::png_parallel::ColorType::new(img.color())
+        {
+            let w = img.width();
+            let h = img.height();
+            let bpp = color.channels * usize::from(color.bit_depth / 8);
+            let row_bytes = w as usize * bpp;
+            let raw = img.as_bytes();
+            if raw.len() >= PNG_PARALLEL_MIN_BYTES
+                && rayon::current_num_threads() > 1
+                && crate::png_parallel::band_rows(row_bytes) < h as usize
+            {
+                // PNG is big-endian; 16-bit DynamicImage samples are native-endian (as image's
+                // PngEncoder converts them too).
+                let owned;
+                let bytes: &[u8] = if color.bit_depth == 16 && cfg!(target_endian = "little") {
+                    owned = raw.as_chunks::<2>().0.iter().flat_map(|s| [s[1], s[0]]).collect::<Vec<u8>>();
+                    &owned
+                } else {
+                    raw
+                };
+                return crate::png_parallel::encode(
+                    w,
+                    h,
+                    color,
+                    bytes,
+                    meta.icc.as_deref(),
+                    meta.exif.as_deref(),
+                    level,
+                )
+                .map_err(|e| err(self.0.id, e));
+            }
+        }
         write_with(PngEncoder::new_with_quality(&mut out, c, FilterType::Adaptive), img, meta, self.0.id)?;
         Ok(out)
     }
