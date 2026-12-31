@@ -52,6 +52,9 @@ avif-serialize = "0.8.9"
 jxl-oxide = { version = "0.12.6", features = ["image"] }
 resvg = "0.50"
 png = "0.18"
+# raw deflate with the same zlib-rs backend and level png 0.18 uses for its Balanced/High
+# compression, called directly by the parallel PNG encoder (one stream per band of rows)
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 crc32fast = "1"
 moxcms = "0.9.2"
 webp = "0.3.1"

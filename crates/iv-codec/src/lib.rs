@@ -25,6 +25,7 @@ pub mod inflate;
 pub mod json;
 mod jxl_encode;
 pub mod metadata;
+mod png_parallel;
 mod registry;
 pub mod sniff;
 mod stream;
