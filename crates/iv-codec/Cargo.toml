@@ -21,6 +21,7 @@ rav1e.workspace = true
 avif-serialize.workspace = true
 rayon.workspace = true
 jxl-oxide.workspace = true
+jxl.workspace = true
 resvg.workspace = true
 moxcms.workspace = true
 webp.workspace = true

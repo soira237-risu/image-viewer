@@ -10,6 +10,7 @@ mod builtin {
     pub mod image_rs;
     pub mod jpeg;
     pub mod jxl;
+    mod jxl_rs;
     pub mod svg;
     #[cfg(windows)]
     pub mod wic;
