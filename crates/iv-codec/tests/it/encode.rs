@@ -562,3 +562,162 @@ fn avif_colour_can_be_subsampled() {
     assert!(alpha_error.unwrap() < 40, "alpha is off by up to {alpha_error:?}");
     assert!(bytes.windows(exif.len()).any(|w| w == exif), "the EXIF block is in the file");
 }
+
+/// Encodes `img` as JPEG XL inside `pool` (or the current/global rayon pool when `None`).
+fn encode_jxl_in(img: &ImageBuf, opts: &[&str], pool: Option<&rayon::ThreadPool>) -> Vec<u8> {
+    let encoders = Encoders::default();
+    let enc = encoders.for_format(FormatId::Jxl).unwrap();
+    let parsed = EncodeOptions::parse(enc.options(), &opts.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+    let prepared = prepare(img, enc.info(), [255, 255, 255]);
+    let run = || enc.encode(&prepared, &parsed, &Metadata::default()).unwrap();
+    match pool {
+        Some(pool) => pool.install(run),
+        None => run(),
+    }
+}
+
+/// Losslessly recompresses `jpeg` as JPEG XL inside `pool`.
+fn recompress_jxl_in(jpeg: &[u8], pool: Option<&rayon::ThreadPool>) -> Result<Vec<u8>, String> {
+    let encoders = Encoders::default();
+    let enc = encoders.for_format(FormatId::Jxl).unwrap();
+    let opts = EncodeOptions::parse(enc.options(), &[]).unwrap();
+    let run = || enc.recompress_jpeg(jpeg, &opts).expect("JPEG XL can recompress JPEGs").map_err(|e| e.to_string());
+    match pool {
+        Some(pool) => pool.install(run),
+        None => run(),
+    }
+}
+
+/// A photo-like JPEG for the recompression tests.
+fn test_jpeg(w: u32, h: u32) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    let mut seed = 0x1234_5678u32;
+    for y in 0..h {
+        for x in 0..w {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let n = (seed % 21) as i32 - 10;
+            let wave = (((x as f32 * 0.19).sin() + (y as f32 * 0.13).cos()) * 36.0) as i32;
+            let c = |base: i32| (base + wave + n).clamp(0, 255) as u8;
+            rgb.extend_from_slice(&[c((x * 210 / w) as i32), c((y * 180 / h) as i32 + 25), c(120)]);
+        }
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+        .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    jpeg
+}
+
+/// A 16-bit photo-like ramp whose low bits matter.
+fn deep_photo(w: u32, h: u32) -> ImageBuf {
+    ImageBuf::with_samples(w, h, PixelFormat::Rgba16, |px: &mut [u16]| {
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                px[i] = (x * 1000 + 7) as u16;
+                px[i + 1] = (y * 1000 + 3) as u16;
+                px[i + 2] = 30000 + ((x + y) % 100) as u16 * 13;
+                px[i + 3] = if (x + y) % 7 == 0 { 40000 } else { 65535 };
+            }
+        }
+    })
+    .unwrap()
+}
+
+/// The parallel runner must not change a single byte of the output, in every mode and from
+/// different kinds of calling threads (rayon worker, ordinary thread).
+#[test]
+fn jpeg_xl_encoding_is_byte_identical_across_thread_counts() {
+    use rayon::ThreadPoolBuilder;
+    let counts = [1usize, 2, 8];
+    let pools: Vec<_> = counts.iter().map(|&n| ThreadPoolBuilder::new().num_threads(n).build().unwrap()).collect();
+    let photo = photo(640, 640);
+    let alpha = gradient(640, 640, true);
+    let deep = deep_photo(384, 384);
+    let tiny = ImageBuf::new(1, 1, PixelFormat::Rgba8, vec![10, 20, 30, 255]).unwrap();
+    let cases: Vec<(&str, &ImageBuf, Vec<&str>)> = vec![
+        ("lossy", &photo, vec!["quality=90"]),
+        ("lossless", &photo, vec!["lossless=true"]),
+        ("alpha lossy", &alpha, vec!["quality=75"]),
+        ("alpha lossless", &alpha, vec!["lossless=true"]),
+        ("16-bit lossy", &deep, vec!["quality=90"]),
+        ("16-bit lossless", &deep, vec!["lossless=true"]),
+        ("progressive lossy", &photo, vec!["quality=85", "progressive=true"]),
+        ("progressive lossless", &photo, vec!["lossless=true", "progressive=true"]),
+        ("one pixel", &tiny, vec!["lossless=true"]),
+    ];
+    for (name, img, opts) in cases {
+        let want = encode_jxl_in(img, &opts, Some(&pools[0]));
+        for (n, pool) in counts.iter().zip(&pools).skip(1) {
+            let got = encode_jxl_in(img, &opts, Some(pool));
+            assert_eq!(got, want, "{name}: {n} threads differs from the single-threaded output");
+        }
+    }
+
+    // lossless JPEG recompression, including a damaged/truncated JPEG
+    let jpeg = test_jpeg(512, 384);
+    let want = recompress_jxl_in(&jpeg, Some(&pools[0])).unwrap();
+    for (n, pool) in counts.iter().zip(&pools).skip(1) {
+        let got = recompress_jxl_in(&jpeg, Some(pool)).unwrap();
+        assert_eq!(got, want, "lossless JPEG recompression: {n} threads differs from single-threaded");
+    }
+    let truncated = &jpeg[..jpeg.len() / 2];
+    let want = recompress_jxl_in(truncated, Some(&pools[0]));
+    for (n, pool) in counts.iter().zip(&pools).skip(1) {
+        let got = recompress_jxl_in(truncated, Some(pool));
+        assert_eq!(got, want, "truncated JPEG recompression: {n} threads differs from single-threaded");
+    }
+}
+
+/// Several encodes at once from different ordinary threads (the batch case) share the global
+/// rayon pool; each must still produce the single-threaded bytes.
+#[test]
+fn jpeg_xl_concurrent_encodes_match_the_single_threaded_output() {
+    use rayon::ThreadPoolBuilder;
+    use std::sync::Barrier;
+
+    let one = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let photo = photo(512, 384);
+    let alpha = gradient(512, 384, true);
+    let deep = deep_photo(320, 256);
+    let jpeg = test_jpeg(384, 288);
+    let cases: Vec<(&ImageBuf, Vec<&str>)> = vec![
+        (&photo, vec!["quality=90"]),
+        (&alpha, vec!["lossless=true"]),
+        (&deep, vec!["quality=80"]),
+        (&photo, vec!["lossless=true", "progressive=true"]),
+    ];
+    let want: Vec<Vec<u8>> = cases.iter().map(|(img, opts)| encode_jxl_in(img, opts, Some(&one))).collect();
+    let want_jpeg = recompress_jxl_in(&jpeg, Some(&one)).unwrap();
+    let barrier = Barrier::new(cases.len() + 1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .iter()
+            .zip(&want)
+            .map(|((img, opts), expected)| {
+                let barrier = &barrier;
+                let expected = expected.as_slice();
+                scope.spawn(move || {
+                    barrier.wait();
+                    let got = encode_jxl_in(img, opts, None);
+                    assert_eq!(got.as_slice(), expected, "concurrent encode differs: {:?}", opts);
+                })
+            })
+            .collect();
+        {
+            let barrier = &barrier;
+            let expected = want_jpeg.as_slice();
+            scope.spawn(move || {
+                barrier.wait();
+                let got = recompress_jxl_in(&jpeg, None).unwrap();
+                assert_eq!(got.as_slice(), expected, "concurrent recompression differs");
+            });
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+}
