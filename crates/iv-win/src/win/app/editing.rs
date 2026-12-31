@@ -261,7 +261,7 @@ impl App {
         checkpoints.sort_by_key(|(n, _)| *n);
         let Stage { image, restore_base } = replayed.end;
         prune_checkpoints(&mut checkpoints, &image);
-        let picture = Picture::new(&image, !image.is_opaque());
+        let picture = raster::on_ui_pool(|| Picture::new(&image, !image.is_opaque()));
         self.edited_cache =
             Some(EditedCache { path: job.path, ops: job.ops, image, picture, restore_base, trailing, checkpoints });
     }
@@ -580,7 +580,7 @@ impl App {
             self.set_notice(self.t().save_not_loaded.into());
             return;
         };
-        let Ok(base) = iv_ops::filters::to_rgba8(&before.image) else { return };
+        let Ok(base) = raster::on_ui_pool(|| iv_ops::filters::to_rgba8(&before.image)) else { return };
         let scale = self.brush_scale();
         let (kind, hardness) = self.panel.brush_tool.to_op(self.panel.brush_strength, scale);
         // as replaying the stroke does: the eraser's first stroke keeps what it erases from
@@ -588,10 +588,10 @@ impl App {
         if kind == iv_ops::BrushKind::Erase && restore_base.is_none() {
             restore_base = Some(base.clone());
         }
-        let restore_base = restore_base.and_then(|r| iv_ops::filters::to_rgba8(&r).ok());
+        let restore_base = raster::on_ui_pool(|| restore_base.and_then(|r| iv_ops::filters::to_rgba8(&r).ok()));
         let (w, h) = (base.width(), base.height());
         let radius = crate::panel::BrushTool::radius(self.panel.brush_radius, scale);
-        let has_alpha = kind == iv_ops::BrushKind::Erase || !base.is_opaque();
+        let has_alpha = kind == iv_ops::BrushKind::Erase || raster::on_ui_pool(|| !base.is_opaque());
         // the one copy of the image a stroke makes: what it paints on
         let Ok(canvas) = ImageBuf::new(w, h, iv_core::PixelFormat::Rgba8, base.data().to_vec()) else { return };
         let mut live = LiveBrush {
@@ -669,7 +669,7 @@ impl App {
         let (prefix, _) = split_pixel_prefix(ops);
         match (&self.current, &self.edited_cache) {
             (Some(cur), Some(cache)) if cache.path == cur.path && cache.ops.as_slice() == prefix => {
-                !cache.image.is_opaque()
+                raster::on_ui_pool(|| !cache.image.is_opaque())
             }
             _ => true,
         }
