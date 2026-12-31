@@ -871,3 +871,23 @@ fn bmp_cancelled_token_returns_cancelled() {
     );
     assert!(matches!(r, Err(Error::Cancelled)));
 }
+
+/// Decoding a real TIFF from a file (which crosses the read-ahead buffer) matches decoding the
+/// same bytes from memory, and the file reader keeps working across seek/read boundaries.
+#[test]
+fn tiff_from_a_file_matches_from_memory() {
+    let w = 300u32;
+    let h = 300u32;
+    let img = RgbaImage::from_fn(w, h, |x, y| {
+        Rgba([((x * 31 + y * 7) % 256) as u8, ((y * 53 + 9) % 256) as u8, ((x * 3 + y * 29) % 256) as u8, 255])
+    });
+    let bytes = encode(&DynamicImage::ImageRgba8(img), ImageFormat::Tiff);
+    assert!(bytes.len() > 64 * 1024, "crosses the default read-ahead buffer");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("striped.tiff");
+    std::fs::write(&path, &bytes).unwrap();
+    let file = default_registry().decode(&Source::from_path(&path), &CancelToken::never()).unwrap();
+    let memory = decode("striped.tiff", bytes);
+    assert_eq!(format!("{:?}", file.info), format!("{:?}", memory.info));
+    assert_eq!(file.image.data(), memory.image.data());
+}
