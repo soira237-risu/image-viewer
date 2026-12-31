@@ -51,8 +51,9 @@ rav1e = { version = "0.8.1", default-features = false, features = ["threading"] 
 avif-serialize = "0.8.9"
 jxl-oxide = { version = "0.12.6", features = ["image"] }
 # JPEG XL fast-path decoder: pure-Rust jxl-rs (BSD-3-Clause), SIMD chosen at run time; jxl-oxide
-# stays the header reader and fallback.
-jxl = "0.8.0"
+# stays the header reader and fallback. Without the AVX-512 copy of its code (350 KB of the
+# executable): such processors use the AVX2 one.
+jxl = { version = "0.8.0", default-features = false, features = ["sse42", "avx"] }
 resvg = "0.50"
 png = "0.18"
 crc32fast = "1"
