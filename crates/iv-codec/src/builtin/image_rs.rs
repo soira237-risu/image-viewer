@@ -672,8 +672,16 @@ fn png_decode(src: &Source, cancel: &CancelToken) -> Result<Decoded> {
     let mut reader = src.reader()?;
     let header = png_scan(&mut reader)?;
     let has_actl = header.actl_frames.is_some();
+    let apng_supported = header.bit_depth == 8;
     let (mut info, hdr) = png_info_from_header(header)?;
     if has_actl {
+        if info.frame_count.is_none()
+            && apng_supported
+            && apng_reaches_cap(src, info.width, info.height, MAX_ANIMATION_BYTES)
+        {
+            let fresh = src.reader()?;
+            return png_decode_still(fresh, info, hdr, cancel);
+        }
         reader.seek(SeekFrom::Start(0))?;
         let filtered = PngChunkReader::new(reader).map_err(Error::Io)?;
         let dec = PngDecoder::new(filtered).map_err(err)?;
@@ -988,25 +996,44 @@ fn png_animation_header(src: &Source) -> Option<AnimationHeader> {
 /// full canvas would exceed [`MAX_ANIMATION_BYTES`] is not counted (it decodes as its first frame,
 /// with an unknown count too).
 fn capped_frames(header: AnimationHeader, format: FormatId, width: u32, height: u32) -> Option<u32> {
+    capped_frames_with_cap(header, format, width, height, MAX_ANIMATION_BYTES)
+}
+
+fn capped_frames_with_cap(header: AnimationHeader, format: FormatId, width: u32, height: u32, cap: u64) -> Option<u32> {
     let frames = header.frames.max(1);
     // A still image (other than GIF, whose decode goes through the frame iterator) never hits
     // the animation cap.
-    if frames > 1 || format == FormatId::Gif {
-        let total =
-            u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4).saturating_mul(u64::from(frames));
-        if total > MAX_ANIMATION_BYTES {
-            return None;
-        }
+    if (frames > 1 || format == FormatId::Gif) && frames_exceed_cap(frames, width, height, cap) {
+        return None;
     }
     Some(frames)
 }
 
-/// Frame count that can be known from headers alone.
-fn frame_count(src: &Source, format: FormatId, width: u32, height: u32) -> Result<Option<u32>> {
+/// Whether `frames` full-canvas RGBA frames exceed `cap` bytes, the same rule the frame iterator
+/// applies after each composited frame (`total > cap`).
+fn frames_exceed_cap(frames: u32, width: u32, height: u32, cap: u64) -> bool {
+    u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4).saturating_mul(u64::from(frames)) > cap
+}
+
+/// Whether a successful header walk says the animation is over `cap`. A walk that failed
+/// (`None`) never takes this shortcut.
+fn header_says_over_cap(header: Option<AnimationHeader>, format: FormatId, width: u32, height: u32, cap: u64) -> bool {
+    header.is_some_and(|h| capped_frames_with_cap(h, format, width, height, cap).is_none())
+}
+
+/// Frame count that can be known from headers alone. `header` is the container walk's result
+/// when the caller already ran it.
+fn frame_count(
+    src: &Source,
+    format: FormatId,
+    width: u32,
+    height: u32,
+    header: Option<AnimationHeader>,
+) -> Result<Option<u32>> {
     Ok(match format {
-        FormatId::Gif => gif_animation_header(src).and_then(|h| capped_frames(h, format, width, height)),
+        FormatId::Gif => header.and_then(|h| capped_frames(h, format, width, height)),
         FormatId::Webp => {
-            if let Some(header) = webp_animation_header(src) {
+            if let Some(header) = header {
                 return Ok(capped_frames(header, format, width, height));
             }
             // a container the walk could not read: fall back to the decoder's own header check
@@ -1018,7 +1045,12 @@ fn frame_count(src: &Source, format: FormatId, width: u32, height: u32) -> Resul
 }
 
 /// The info of every format but PNG, which has its own header scan ([`png_scan`]).
-fn info_from(dec: &mut impl ImageDecoder, src: &Source, format: FormatId) -> Result<ImageInfo> {
+fn info_from(
+    dec: &mut impl ImageDecoder,
+    src: &Source,
+    format: FormatId,
+    header: Option<AnimationHeader>,
+) -> Result<ImageInfo> {
     let (width, height) = dec.dimensions();
     let (bits_per_channel, has_alpha) = color_traits(dec.color_type());
     Ok(ImageInfo {
@@ -1026,7 +1058,7 @@ fn info_from(dec: &mut impl ImageDecoder, src: &Source, format: FormatId) -> Res
         codec: ID,
         width,
         height,
-        frame_count: frame_count(src, format, width, height)?,
+        frame_count: frame_count(src, format, width, height, header)?,
         has_alpha,
         bits_per_channel,
         // a malformed orientation tag is not worth failing the image over
@@ -1188,6 +1220,148 @@ fn decode_first_animation_frame(src: &Source, format: FormatId, cancel: &CancelT
 /// their first frame rather than truncated (a cut animation would loop at the wrong point).
 pub const MAX_ANIMATION_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Whether the file holds all bytes its RIFF header declares. A cut WebP still has a header
+/// walk result counting the chunks whose headers survived; its frame decode errors, so it must
+/// not take the over-cap shortcut.
+fn webp_container_complete(src: &Source) -> bool {
+    let Ok(mut r) = src.reader() else { return false };
+    let mut head = [0u8; 12];
+    if r.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let riff_size = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+    src.len().is_ok_and(|len| len >= 8u64.saturating_add(riff_size))
+}
+
+/// Whether an APNG's chunk stream really holds enough frames to exceed `cap` after decoding.
+/// `acTL` only declares a count; a cut or malformed file may hold fewer frames (today's frame
+/// iterator then plays the shorter animation or errors). Walks chunk headers like [`png_scan`]
+/// and counts complete frame data sequences, stopping at the first frame that pushes the total
+/// over the cap, so valid over-cap files (and files cut after that point) take the shortcut while
+/// shorter or broken ones keep the old path and its result.
+fn apng_reaches_cap(src: &Source, width: u32, height: u32, cap: u64) -> bool {
+    let frame_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4);
+    if frame_bytes == 0 {
+        return false;
+    }
+    let max_frames = u32::try_from(cap / frame_bytes).unwrap_or(u32::MAX);
+    let file_len = src.len().unwrap_or(u64::MAX);
+    let Ok(mut r) = src.reader() else { return false };
+    let mut sig = [0u8; 8];
+    if r.read_exact(&mut sig).is_err() || sig != PNG_SIG {
+        return false;
+    }
+    let mut pos = 8u64;
+    let mut frames = 0u32;
+    let mut expected_seq = 0u32;
+    let mut expect_data = false;
+    let mut frame_has_data = false;
+    let skip = |r: &mut SourceReader, pos: &mut u64, bytes: u64| -> bool {
+        let Some(next) = pos.checked_add(bytes) else { return false };
+        if next > file_len || r.seek(SeekFrom::Current(i64::try_from(bytes).unwrap_or(i64::MAX))).is_err() {
+            return false;
+        }
+        *pos = next;
+        true
+    };
+    loop {
+        let mut head = [0u8; 8];
+        if r.read_exact(&mut head).is_err() {
+            return false;
+        }
+        pos = pos.saturating_add(8);
+        let len = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        let kind: [u8; 4] = head[4..8].try_into().expect("four bytes");
+        match &kind {
+            b"fcTL" => {
+                if len != 26 {
+                    return false;
+                }
+                let mut b = [0u8; 26];
+                let mut stored = [0u8; 4];
+                if r.read_exact(&mut b).is_err() || r.read_exact(&mut stored).is_err() {
+                    return false;
+                }
+                pos = pos.saturating_add(30);
+                if !crc_ok(&kind, &b, u32::from_be_bytes(stored)) {
+                    return false;
+                }
+                if frame_has_data {
+                    frames = frames.saturating_add(1);
+                    if frames > max_frames {
+                        return true;
+                    }
+                }
+                let seq = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                if seq != expected_seq {
+                    return false;
+                }
+                expected_seq = expected_seq.wrapping_add(1);
+                let fw = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+                let fh = u32::from_be_bytes([b[8], b[9], b[10], b[11]]);
+                let fx = u32::from_be_bytes([b[12], b[13], b[14], b[15]]);
+                let fy = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+                let in_bounds = fw != 0
+                    && fh != 0
+                    && width.checked_sub(fx).is_some_and(|w| fw <= w)
+                    && height.checked_sub(fy).is_some_and(|h| fh <= h);
+                if !in_bounds || !matches!(b[24], 0..=2) || !matches!(b[25], 0..=1) {
+                    return false;
+                }
+                expect_data = true;
+                frame_has_data = false;
+            }
+            b"fdAT" => {
+                if len < 4 {
+                    return false;
+                }
+                let mut seqb = [0u8; 4];
+                if r.read_exact(&mut seqb).is_err() {
+                    return false;
+                }
+                pos = pos.saturating_add(4);
+                let seq = u32::from_be_bytes(seqb);
+                if seq != expected_seq {
+                    return false;
+                }
+                expected_seq = expected_seq.wrapping_add(1);
+                if expect_data {
+                    expect_data = false;
+                    frame_has_data = true;
+                } else if !frame_has_data {
+                    return false;
+                }
+                if !skip(&mut r, &mut pos, len - 4 + 4) {
+                    return false;
+                }
+            }
+            b"IDAT" => {
+                if expect_data {
+                    expect_data = false;
+                    frame_has_data = true;
+                }
+                if !skip(&mut r, &mut pos, len + 4) {
+                    return false;
+                }
+            }
+            b"IEND" => {
+                if frame_has_data {
+                    frames = frames.saturating_add(1);
+                    if frames > max_frames {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            _ => {
+                if !skip(&mut r, &mut pos, len + 4) {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 /// Browsers treat GIF delays of 0–10 ms as 100 ms; authors rely on it.
 pub fn effective_delay(numer: u32, denom: u32) -> Duration {
     let ms = if denom == 0 { 0.0 } else { numer as f64 / denom as f64 };
@@ -1246,7 +1420,8 @@ impl Decoder for ImageRsDecoder {
             return png_probe(src);
         }
         let mut dec = open(src, format)?;
-        info_from(&mut dec, src, format)
+        let header = animation_header(src, format);
+        info_from(&mut dec, src, format, header)
     }
 
     /// The first frame of a multi-frame GIF, WebP or APNG, composited exactly as the full decode
@@ -1271,8 +1446,14 @@ impl Decoder for ImageRsDecoder {
             return png_decode(src, cancel);
         }
         cancel.check()?;
+        let header = animation_header(src, format);
         let mut dec = open(src, format)?;
-        let mut info = info_from(&mut dec, src, format)?;
+        let mut info = info_from(&mut dec, src, format, header)?;
+        if header_says_over_cap(header, format, info.width, info.height, MAX_ANIMATION_BYTES)
+            && (format != FormatId::Webp || webp_container_complete(src))
+        {
+            return decode_still(dec, src, info, cancel);
+        }
 
         if let Some(mut frames) = decode_frames(src, format, cancel)? {
             info.frame_count = Some(frames.len() as u32);
@@ -1356,6 +1537,53 @@ mod tests {
         c.extend_from_slice(payload);
         c.extend_from_slice(&[0; 4]); // CRC (the header walk does not check it)
         c
+    }
+
+    fn chunk_be_crc(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut c = (payload.len() as u32).to_be_bytes().to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(payload);
+        let mut h = crc32fast::Hasher::new();
+        h.update(kind);
+        h.update(payload);
+        c.extend_from_slice(&h.finalize().to_be_bytes());
+        c
+    }
+
+    /// A minimal APNG chunk stream the frame walk accepts: `frames` full-canvas frames, the
+    /// first on `IDAT`, the rest on `fdAT`, with valid sequence numbers and `fcTL` CRCs.
+    fn apng_walk_bytes(frames: u32, w: u32, h: u32) -> Vec<u8> {
+        let mut out = PNG_SIG.to_vec();
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out.extend(chunk_be_crc(b"IHDR", &ihdr));
+        let mut actl = frames.to_be_bytes().to_vec();
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        out.extend(chunk_be_crc(b"acTL", &actl));
+        let mut seq = 0u32;
+        for i in 0..frames {
+            let mut fctl = seq.to_be_bytes().to_vec();
+            seq += 1;
+            fctl.extend_from_slice(&w.to_be_bytes());
+            fctl.extend_from_slice(&h.to_be_bytes());
+            fctl.extend_from_slice(&0u32.to_be_bytes()); // x
+            fctl.extend_from_slice(&0u32.to_be_bytes()); // y
+            fctl.extend_from_slice(&1u16.to_be_bytes()); // delay num
+            fctl.extend_from_slice(&10u16.to_be_bytes()); // delay den
+            fctl.push(0); // dispose
+            fctl.push(0); // blend
+            out.extend(chunk_be_crc(b"fcTL", &fctl));
+            if i == 0 {
+                out.extend(chunk_be(b"IDAT", &[1, 2, 3]));
+            } else {
+                let fdat = seq.to_be_bytes().to_vec();
+                seq += 1;
+                out.extend(chunk_be(b"fdAT", &fdat));
+            }
+        }
+        out.extend(chunk_be(b"IEND", &[]));
+        out
     }
 
     fn chunk_le(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -1479,5 +1707,134 @@ mod tests {
         let mut png = png_bytes(Some(3), 8, 6);
         png[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(png_animation_header(&Source::from_bytes("bad.png", png)).is_none());
+    }
+
+    /// The old rule: the frame iterator decodes full-canvas RGBA frames and returns `None` as
+    /// soon as the running total is strictly over the cap.
+    fn old_rule_keeps(frame_bytes: u64, frames: u32, cap: u64) -> bool {
+        let mut total = 0u64;
+        for _ in 0..frames {
+            total += frame_bytes;
+            if total > cap {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn cap_decision_matches_the_frame_iterator_at_exact_and_one_over() {
+        let cases = [
+            (1280u32, 720u32, 145u32, 146u32, MAX_ANIMATION_BYTES),
+            (4, 4, 5, 6, 64 * 5), // exactly at the cap and one frame over
+            (1, 1, 3, 4, 4 * 3),  // one-pixel frames
+            (0, 1, 0, 1, 0),      // zero size adds no bytes
+        ];
+        for (w, h, at, over, cap) in cases {
+            let frame_bytes = u64::from(w) * u64::from(h) * 4;
+            assert_eq!(
+                frames_exceed_cap(at, w, h, cap),
+                old_rule_keeps(frame_bytes, at, cap),
+                "{w}x{h} at {at} cap {cap}"
+            );
+            assert_eq!(
+                frames_exceed_cap(over, w, h, cap),
+                old_rule_keeps(frame_bytes, over, cap),
+                "{w}x{h} over {over} cap {cap}"
+            );
+            for format in [FormatId::Gif, FormatId::Webp, FormatId::Png] {
+                let at_h = AnimationHeader { frames: at, width: w, height: h };
+                let over_h = AnimationHeader { frames: over, width: w, height: h };
+                assert_eq!(
+                    capped_frames_with_cap(at_h, format, w, h, cap).is_none(),
+                    old_rule_keeps(frame_bytes, at.max(1), cap),
+                    "{format:?} {w}x{h} at {at}"
+                );
+                assert_eq!(
+                    capped_frames_with_cap(over_h, format, w, h, cap).is_none(),
+                    old_rule_keeps(frame_bytes, over.max(1), cap),
+                    "{format:?} {w}x{h} over {over}"
+                );
+            }
+        }
+        // 145 x 1280x720x4 is under 512 MiB; 146 is over.
+        assert!(!frames_exceed_cap(145, 1280, 720, MAX_ANIMATION_BYTES));
+        assert!(frames_exceed_cap(146, 1280, 720, MAX_ANIMATION_BYTES));
+    }
+
+    #[test]
+    fn header_decision_keeps_walk_failures_apart_from_over_cap() {
+        let over = AnimationHeader { frames: 3, width: 4, height: 4 };
+        let fits = AnimationHeader { frames: 2, width: 4, height: 4 };
+        let cap = 128;
+        for format in [FormatId::Gif, FormatId::Webp, FormatId::Png] {
+            assert!(header_says_over_cap(Some(over), format, 4, 4, cap));
+            assert!(!header_says_over_cap(Some(fits), format, 4, 4, cap));
+            // a failed walk is not an over-cap animation
+            assert!(!header_says_over_cap(None, format, 4, 4, cap));
+        }
+        // malformed GIF/WebP headers fail the walk instead of claiming over-cap
+        let bad_gif = b"not a gif".to_vec();
+        assert!(gif_animation_header(&Source::from_bytes("bad.gif", bad_gif)).is_none());
+        let bad_webp = b"not a webp".to_vec();
+        assert!(webp_animation_header(&Source::from_bytes("bad.webp", bad_webp)).is_none());
+        assert!(!header_says_over_cap(
+            gif_animation_header(&Source::from_bytes("bad.gif", b"not a gif".to_vec())),
+            FormatId::Gif,
+            1,
+            1,
+            0
+        ));
+    }
+
+    #[test]
+    fn truncated_headers_never_take_the_over_cap_shortcut_early() {
+        // GIF and WebP header walks count frames present in the file, not a declared count.
+        let gif = gif_bytes(3);
+        let webp = webp_bytes(3, true);
+        let cap = 8; // 1x1 RGBA: two frames fit exactly, three are over
+        for len in 0..=gif.len() {
+            let src = Source::from_bytes("cut.gif", gif[..len].to_vec());
+            let header = gif_animation_header(&src);
+            let want = header.is_some_and(|h| frames_exceed_cap(h.frames.max(1), 1, 1, cap));
+            assert_eq!(header_says_over_cap(header, FormatId::Gif, 1, 1, cap), want, "gif len {len}");
+            if header.is_none() {
+                assert!(!header_says_over_cap(header, FormatId::Gif, 1, 1, cap));
+            }
+        }
+        assert!(webp_container_complete(&Source::from_bytes("a.webp", webp.clone())));
+        for len in 0..=webp.len() {
+            let src = Source::from_bytes("cut.webp", webp[..len].to_vec());
+            // A cut container keeps the old path even if the header walk saw three ANMF headers.
+            let cut_complete = webp_container_complete(&src);
+            assert_eq!(cut_complete, len == webp.len(), "webp complete len {len}");
+            let shortcut = header_says_over_cap(webp_animation_header(&src), FormatId::Webp, 8, 6, cap) && cut_complete;
+            if len < webp.len() {
+                assert!(!shortcut, "truncated webp len {len} must keep the old path");
+            }
+        }
+        assert!(header_says_over_cap(
+            webp_animation_header(&Source::from_bytes("a.webp", webp)),
+            FormatId::Webp,
+            8,
+            6,
+            cap
+        ));
+
+        // APNG: acTL declares a count; the walk counts complete frame data sequences present.
+        let png3 = apng_walk_bytes(3, 4, 4);
+        let png2 = apng_walk_bytes(2, 4, 4);
+        let at_cap = 2 * 4 * 4 * 4;
+        assert!(!apng_reaches_cap(&Source::from_bytes("2.png", png2.clone()), 4, 4, at_cap), "at cap");
+        assert!(apng_reaches_cap(&Source::from_bytes("3.png", png3.clone()), 4, 4, at_cap), "one over");
+        assert!(!apng_reaches_cap(&Source::from_bytes("3.png", png3.clone()), 4, 4, at_cap + 64), "under cap");
+        let iend_head_start = png3.len() - 12;
+        for len in 0..=png3.len() {
+            let src = Source::from_bytes("cut.png", png3[..len].to_vec());
+            let got = apng_reaches_cap(&src, 4, 4, at_cap);
+            assert_eq!(got, len >= iend_head_start + 8, "png len {len}");
+        }
+        // malformed / non-PNG input never takes the shortcut
+        assert!(!apng_reaches_cap(&Source::from_bytes("bad", b"nope".to_vec()), 4, 4, 0));
     }
 }
