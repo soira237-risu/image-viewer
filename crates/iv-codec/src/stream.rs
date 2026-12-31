@@ -23,6 +23,31 @@ const SMALL_READ: usize = 256;
 /// Gaps up to this size are read through; larger ones are seeked over.
 const READ_THROUGH_MAX: u64 = 32 * 1024;
 
+/// Counts the reads `SourceStream` issues, so tests can bound them.
+#[cfg(test)]
+mod stats {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn reset() {
+        COUNTS.with(|c| c.set((0, 0)));
+    }
+
+    pub(super) fn record(bytes: usize) {
+        COUNTS.with(|c| {
+            let (reads, total) = c.get();
+            c.set((reads + 1, total + bytes as u64));
+        });
+    }
+
+    pub(super) fn get() -> (u64, u64) {
+        COUNTS.with(Cell::get)
+    }
+}
+
 enum Inner {
     File(File),
     Memory(Cursor<Arc<[u8]>>),
@@ -34,10 +59,15 @@ impl Inner {
     }
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
+        let result = match self {
             Inner::File(f) => f.read(buf),
             Inner::Memory(c) => c.read(buf),
+        };
+        #[cfg(test)]
+        if let Ok(n) = result {
+            stats::record(n);
         }
+        result
     }
 
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
@@ -56,6 +86,9 @@ pub(crate) struct SourceStream {
     buf: Vec<u8>,
     start: usize,
     end: usize,
+    /// Nothing has been read or positioned yet: the first fill reads a full block so all
+    /// headers of a small file come in one read.
+    first_fill: bool,
 }
 
 impl SourceStream {
@@ -76,7 +109,7 @@ impl SourceStream {
                 SourceReader::File(buffered) => (Inner::File(buffered.into_inner()), file_len),
             }
         };
-        Some(Self { inner, pos: 0, file_len, buf: Vec::new(), start: 0, end: 0 })
+        Some(Self { inner, pos: 0, file_len, buf: Vec::new(), start: 0, end: 0, first_fill: true })
     }
 
     pub(crate) fn file_len(&self) -> u64 {
@@ -89,7 +122,8 @@ impl SourceStream {
 
     /// Reads up to `want` bytes into the buffer (which must be empty), replacing its contents.
     fn fill(&mut self, want: usize) -> io::Result<usize> {
-        let want = want.clamp(1, READ_BUF);
+        let want = if self.first_fill { READ_BUF } else { want.clamp(1, READ_BUF) };
+        self.first_fill = false;
         if self.buf.len() < want {
             self.buf.resize(want, 0);
         }
@@ -111,6 +145,7 @@ impl SourceStream {
     pub(crate) fn read_exact(&mut self, buf: &mut [u8]) -> bool {
         let mut filled = 0;
         if self.inner.is_memory() {
+            self.first_fill = false;
             while filled < buf.len() {
                 match self.inner.read(&mut buf[filled..]) {
                     Ok(0) => return false,
@@ -137,6 +172,7 @@ impl SourceStream {
             let remaining = buf.len() - filled;
             if remaining >= READ_BUF {
                 // A large read needs no buffering: fill the destination directly.
+                self.first_fill = false;
                 match self.inner.read(&mut buf[filled..]) {
                     Ok(0) => return false,
                     Ok(n) => {
@@ -148,7 +184,9 @@ impl SourceStream {
                 }
                 continue;
             }
-            let want = remaining.clamp(SMALL_READ, READ_BUF);
+            // A header-sized request after a seek reads only a little; a larger one reads a
+            // full block so the following segments are covered by the same read.
+            let want = if remaining > SMALL_READ { READ_BUF } else { SMALL_READ };
             match self.fill(want) {
                 Ok(0) | Err(_) => return false,
                 Ok(_) => {}
@@ -183,6 +221,7 @@ impl SourceStream {
                 self.start = 0;
                 self.end = 0;
                 self.pos = pos;
+                self.first_fill = false;
                 true
             }
             Err(_) => false,
@@ -196,6 +235,7 @@ impl SourceStream {
         if n == 0 {
             return true;
         }
+        self.first_fill = false;
         if self.inner.is_memory() {
             let Some(target) = self.pos.checked_add(n) else { return false };
             return match self.inner.seek(SeekFrom::Start(target)) {
@@ -214,7 +254,7 @@ impl SourceStream {
         if remaining == 0 {
             return true;
         }
-        if remaining <= READ_THROUGH_MAX {
+        if n <= READ_THROUGH_MAX {
             while remaining > 0 {
                 if self.start == self.end {
                     match self.fill(READ_BUF) {
@@ -342,6 +382,97 @@ mod tests {
         let path = dir.path().join("data.bin");
         std::fs::write(&path, &data).unwrap();
         check_stream(&Source::from_path(&path), &data);
+    }
+
+    /// Builds a typical JPEG header: SOI, APP0, a 14 KB EXIF APP1, a 1 KB ICC APP2, a 40 KB
+    /// XMP APP1 and the start-of-scan marker.
+    fn typical_jpeg() -> Vec<u8> {
+        let seg = |marker: u8, payload: &[u8]| -> Vec<u8> {
+            let mut out = vec![0xff, marker];
+            out.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        };
+        let exif = {
+            let mut d = b"Exif\0\0".to_vec();
+            d.extend_from_slice(b"MM\0*\0\0\0\x08\0\0\0\0\0\0");
+            d.resize(14_000, 0x5a);
+            d
+        };
+        let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+        icc.resize(1_000, 0x11);
+        let mut xmp = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+        xmp.extend_from_slice(b"<x:xmpmeta><rdf:RDF>");
+        xmp.resize(40_000, b'a');
+        xmp.extend_from_slice(b"</rdf:RDF></x:xmpmeta>");
+        let mut out = vec![0xff, 0xd8];
+        out.extend(seg(0xe0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"));
+        out.extend(seg(0xe1, &exif));
+        out.extend(seg(0xe2, &icc));
+        out.extend(seg(0xe1, &xmp));
+        out.extend_from_slice(&[0xff, 0xda, 0x00, 0x02]);
+        out.extend(std::iter::repeat_n(0u8, 4096));
+        out
+    }
+
+    /// A PNG with `count` 64 KiB IDAT chunks, a tEXt chunk before them and one after.
+    fn many_idat_png(count: usize) -> Vec<u8> {
+        let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut both = kind.to_vec();
+            both.extend_from_slice(data);
+            out.extend_from_slice(&crate::inflate::crc32(&both).to_be_bytes());
+        };
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&256u32.to_be_bytes());
+        ihdr.extend_from_slice(&256u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"tEXt", b"Before\0x");
+        for _ in 0..count {
+            out.extend_from_slice(&65536u32.to_be_bytes());
+            out.extend_from_slice(b"IDAT");
+            out.extend(std::iter::repeat_n(0x5au8, 65536));
+            out.extend_from_slice(&[0; 4]);
+        }
+        chunk(&mut out, b"tEXt", b"After\0y");
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn typical_jpeg_metadata_fits_in_the_first_read() {
+        let data = typical_jpeg();
+        assert!((50_000..64 * 1024).contains(&data.len()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("typical.jpg");
+        std::fs::write(&path, &data).unwrap();
+        stats::reset();
+        let c = crate::metadata::read_container(&Source::from_path(&path), iv_core::FormatId::Jpeg);
+        let (reads, bytes) = stats::get();
+        assert!(c.exif.is_some() && c.xmp.is_some());
+        // one read for the segments, then has_gain_map_stream walks them again (256 B signature
+        // plus one full block for the segments)
+        assert!(reads <= 3, "a typical JPEG header took {reads} reads");
+        assert!(bytes <= 2 * data.len() as u64 + 1024, "a typical JPEG header read {bytes} bytes");
+    }
+
+    #[test]
+    fn many_large_idats_read_only_a_fraction_of_the_png() {
+        let chunks = 128usize;
+        let data = many_idat_png(chunks);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.png");
+        std::fs::write(&path, &data).unwrap();
+        stats::reset();
+        let c = crate::metadata::read_container(&Source::from_path(&path), iv_core::FormatId::Png);
+        let (reads, bytes) = stats::get();
+        assert_eq!(c.text.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["Before", "After"]);
+        assert!(reads <= 2 * chunks as u64 + 8, "PNG read {reads} times");
+        assert!(bytes < data.len() as u64 / 10, "PNG read {bytes} of {} bytes", data.len());
     }
 
     #[test]
