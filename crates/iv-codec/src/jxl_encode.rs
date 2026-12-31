@@ -2,12 +2,14 @@
 //! `gamut-jxl` does not pass on: progressive decoding, the decoding speed tier, film noise.
 //!
 //! The declarations come from `gamut-jxl-sys`; the library is the one `iv-libjxl` builds and
-//! links. As there, no parallel runner is set: one image is encoded on the calling thread.
+//! links. Encoding runs on the current rayon pool through a `JxlParallelRunner` callback.
 
 use std::ffi::c_void;
 
 use gamut_jxl_sys::encode::{self as sys, JxlEncoderFrameSettingId as Setting};
 use gamut_jxl_sys::types as ty;
+
+use crate::jxl_runner::{JxlParallelRunner, rayon_parallel_runner};
 
 // `JxlEncoderFrameSettingId` values `gamut-jxl-sys` has no names for (`jxl/encode.h`).
 const DECODING_SPEED: Setting = Setting(1);
@@ -18,6 +20,12 @@ const RESPONSIVE: Setting = Setting(16);
 const PROGRESSIVE_AC: Setting = Setting(17);
 const PROGRESSIVE_DC: Setting = Setting(19);
 
+/// Pixels from which waking the rayon pool is cheaper than the encoding it saves (matching the
+/// threshold pixel preparation uses). Tiny images stay on libjxl's single-thread runner.
+const PARALLEL_PIXELS: usize = 64 * 1024;
+/// Compressed JPEG size from which lossless recompression uses the parallel runner.
+const PARALLEL_JPEG_BYTES: usize = 64 * 1024;
+
 unsafe extern "C" {
     /// `JxlEncoderFrameSettingsSetFloatOption` (`jxl/encode.h`), not declared by `gamut-jxl-sys`.
     fn JxlEncoderFrameSettingsSetFloatOption(
@@ -25,6 +33,54 @@ unsafe extern "C" {
         option: Setting,
         value: f32,
     ) -> sys::JxlEncoderStatus;
+
+    /// `JxlEncoderSetParallelRunner` (`jxl/encode.h`), not declared by `gamut-jxl-sys`.
+    fn JxlEncoderSetParallelRunner(
+        enc: *mut sys::JxlEncoder,
+        parallel_runner: JxlParallelRunner,
+        parallel_runner_opaque: *mut c_void,
+    ) -> sys::JxlEncoderStatus;
+}
+
+/// Makes this encoder run libjxl's tasks on the current rayon pool.
+fn set_parallel_runner(enc: &Encoder) -> Result<(), String> {
+    // SAFETY: `enc.0` is a freshly created encoder and no output exists yet; the callback matches
+    // `JxlParallelRunner` and needs no runner opaque state.
+    enc.check(
+        unsafe { JxlEncoderSetParallelRunner(enc.0, rayon_parallel_runner, std::ptr::null_mut()) },
+        "parallel runner",
+    )
+}
+
+/// Losslessly recompresses a JPEG codestream into JPEG XL (the `jbrd` reconstruction path),
+/// setting the same rayon parallel runner as [`encode`].
+pub(crate) fn recompress_jpeg(jpeg: &[u8], effort: i64) -> Result<Vec<u8>, String> {
+    if jpeg.is_empty() {
+        return Err("the JPEG is empty".into());
+    }
+    // SAFETY: `jpeg` is a valid slice for the whole call and every libjxl pointer below stays
+    // valid until the call that uses it returns; the encoder handle is freed by `Encoder`'s drop.
+    unsafe {
+        let handle = sys::JxlEncoderCreate(std::ptr::null());
+        if handle.is_null() {
+            return Err("out of memory".into());
+        }
+        let enc = Encoder(handle);
+        if jpeg.len() >= PARALLEL_JPEG_BYTES {
+            set_parallel_runner(&enc)?;
+        }
+        enc.check(sys::JxlEncoderUseContainer(enc.0, ty::JxlBool::TRUE), "container")?;
+        enc.check(sys::JxlEncoderStoreJPEGMetadata(enc.0, ty::JxlBool::TRUE), "JPEG metadata")?;
+        let frame = sys::JxlEncoderFrameSettingsCreate(enc.0, std::ptr::null());
+        if frame.is_null() {
+            return Err("out of memory".into());
+        }
+        enc.check(sys::JxlEncoderFrameSettingsSetOption(frame, Setting::EFFORT, effort), "effort")?;
+        enc.check(sys::JxlEncoderAddJPEGFrame(frame, jpeg.as_ptr(), jpeg.len()), "JPEG")?;
+        sys::JxlEncoderCloseInput(enc.0);
+
+        finish(&enc)
+    }
 }
 
 /// Which of JPEG XL's two coding tools a lossy frame uses.
@@ -92,6 +148,31 @@ impl Encoder {
     }
 }
 
+/// Drains the encoder's output after `JxlEncoderCloseInput` into one buffer.
+fn finish(enc: &Encoder) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chunk = 64 * 1024;
+    loop {
+        let filled = out.len();
+        out.resize(filled + chunk, 0u8);
+        // SAFETY: `out` was just resized to `filled + chunk`, so `filled` is in bounds.
+        let mut next = unsafe { out.as_mut_ptr().add(filled) };
+        let mut room = chunk;
+        // SAFETY: `enc.0` is live, `next` points into the writable tail of `out` with `room`
+        // bytes available, and `room` is at least 64 KiB (libjxl requires at least 32).
+        let status = unsafe { sys::JxlEncoderProcessOutput(enc.0, &mut next, &mut room) };
+        out.truncate(filled + chunk - room);
+        match status {
+            sys::JxlEncoderStatus::SUCCESS => return Ok(out),
+            sys::JxlEncoderStatus::NEED_MORE_OUTPUT => chunk = (chunk * 2).min(64 * 1024 * 1024),
+            other => {
+                enc.check(other, "encoding")?;
+                return Err("encoding failed".into());
+            }
+        }
+    }
+}
+
 fn truth(on: bool) -> ty::JxlBool {
     if on { ty::JxlBool::TRUE } else { ty::JxlBool::FALSE }
 }
@@ -132,6 +213,9 @@ pub(crate) fn encode(
             return Err("out of memory".into());
         }
         let enc = Encoder(handle);
+        if (width as usize).saturating_mul(height as usize) >= PARALLEL_PIXELS {
+            set_parallel_runner(&enc)?;
+        }
         // boxes need the container; without them the bare codestream is smaller
         enc.check(sys::JxlEncoderUseContainer(enc.0, truth(exif.is_some())), "container")?;
         if exif.is_some() {
@@ -222,23 +306,28 @@ pub(crate) fn encode(
         }
         sys::JxlEncoderCloseInput(enc.0);
 
-        let mut out = Vec::new();
-        let mut chunk = 64 * 1024;
-        loop {
-            let filled = out.len();
-            out.resize(filled + chunk, 0u8);
-            let mut next = out.as_mut_ptr().add(filled);
-            let mut room = chunk;
-            let status = sys::JxlEncoderProcessOutput(enc.0, &mut next, &mut room);
-            out.truncate(filled + chunk - room);
-            match status {
-                sys::JxlEncoderStatus::SUCCESS => return Ok(out),
-                sys::JxlEncoderStatus::NEED_MORE_OUTPUT => chunk = (chunk * 2).min(64 * 1024 * 1024),
-                other => {
-                    enc.check(other, "encoding")?;
-                    return Err("encoding failed".into());
-                }
-            }
-        }
+        finish(&enc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_rejects_empty_dimensions() {
+        let settings = Settings {
+            distance: Some(1.0),
+            effort: 7,
+            tool: Tool::Auto,
+            progressive: false,
+            decoding_speed: 0,
+            photon_noise_iso: 0.0,
+            icc: None,
+            exif: None,
+        };
+        assert!(encode(0, 1, 4, Samples::U8(&[]), &settings).is_err());
+        assert!(encode(1, 0, 4, Samples::U8(&[]), &settings).is_err());
+        assert!(encode(0, 0, 4, Samples::U16(&[]), &settings).is_err());
     }
 }

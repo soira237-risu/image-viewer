@@ -24,6 +24,7 @@ pub mod exif_edit;
 pub mod inflate;
 pub mod json;
 mod jxl_encode;
+mod jxl_runner;
 pub mod metadata;
 mod registry;
 pub mod sniff;
