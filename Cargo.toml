@@ -10,6 +10,7 @@ members = [
     "crates/iv-libjxl",
     "crates/iv-thumb",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.10.0"
@@ -114,6 +115,11 @@ windows = { version = "0.62.2", features = [
 # the `#[implement]` macro of COM objects (crates/iv-thumb) names this crate; the same one `windows` uses
 windows-core = "0.62.2"
 tempfile = "3"
+
+# jxl-jbr (jxl-oxide's JPEG rebuilding) with upstream fixes that have no release yet; see
+# vendor/jxl-jbr/README.md for what they are and when to drop this
+[patch.crates-io]
+jxl-jbr = { path = "vendor/jxl-jbr" }
 
 [profile.release]
 codegen-units = 1

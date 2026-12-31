@@ -468,6 +468,32 @@ fn jpeg_to_jxl_is_recompressed_losslessly_and_rebuilds_bit_for_bit() {
     assert_eq!(std::fs::read(&back).unwrap(), original, "JPEG -> JPEG XL -> JPEG gives the same bytes");
 }
 
+/// Small synthetic JPEGs of kinds published jxl-jbr 0.2.1 does not rebuild (see
+/// vendor/jxl-jbr/README.md): it panicked on the first three and gave a damaged file for the last.
+#[test]
+fn jpegs_of_every_scan_layout_come_back_from_jxl_bit_for_bit() {
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/jpeg");
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    for name in ["progressive-420", "progressive-422", "empty-dht", "equal-sampling-1x2"] {
+        let src = testdata.join(name).with_extension("jpg");
+        let original = std::fs::read(&src).unwrap();
+        let (jxl, back) = (dir.path().join(format!("{name}.jxl")), dir.path().join(format!("{name}.jpg")));
+        let outcome = run(&jxl_request(&src, &jxl, vec![], &[]));
+        assert!(matches!(outcome, ExportOutcome::JpegRecompressed { .. }), "{name}: {outcome:?}");
+        let req = request(&jxl, &back, FormatId::Jpeg, vec![]);
+        // a panic is caught so that every file is reported
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req)));
+        match outcome {
+            Ok(ExportOutcome::JpegRebuilt { .. }) if std::fs::read(&back).unwrap() == original => {}
+            Ok(ExportOutcome::JpegRebuilt { .. }) => wrong.push(format!("{name}: rebuilt with other bytes")),
+            Ok(other) => wrong.push(format!("{name}: not rebuilt ({other:?})")),
+            Err(_) => wrong.push(format!("{name}: panicked")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn jpeg_to_jxl_without_metadata_keeps_none_of_it() {
     let dir = tempfile::tempdir().unwrap();
