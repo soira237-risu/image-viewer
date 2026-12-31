@@ -127,6 +127,10 @@ pub fn thumbnail_of<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use iv_codec::{Decoded, Decoder, DecoderInfo, SvgDecoder};
 
     use super::*;
 
@@ -329,5 +333,65 @@ mod tests {
             assert_eq!((t.width(), t.height()), (8, 6), "{name}");
             assert_eq!(t.data(), first.data(), "{name}: thumbnail uses animation frame 0");
         }
+    }
+
+    /// A decoder that wraps the real SVG decoder and records whether the full decode was asked
+    /// for (it fails instead of rendering the full raster).
+    struct SpySvg {
+        inner: SvgDecoder,
+        info: DecoderInfo,
+        decodes: Arc<AtomicUsize>,
+    }
+
+    impl Decoder for SpySvg {
+        fn info(&self) -> &DecoderInfo {
+            &self.info
+        }
+
+        fn probe(&self, src: &Source, format: FormatId) -> Result<ImageInfo> {
+            self.inner.probe(src, format)
+        }
+
+        fn preview(
+            &self,
+            src: &Source,
+            format: FormatId,
+            target_side: u32,
+            cancel: &CancelToken,
+        ) -> Result<Option<ImageBuf>> {
+            self.inner.preview(src, format, target_side, cancel)
+        }
+
+        fn decode(&self, _: &Source, _: FormatId, _: &CancelToken) -> Result<Decoded> {
+            self.decodes.fetch_add(1, Ordering::SeqCst);
+            Err(Error::decode("svg-spy", "full decode must not run for a thumbnail"))
+        }
+    }
+
+    #[test]
+    fn a_big_svg_thumbnail_uses_the_preview_and_never_decodes_the_full_raster() {
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut reg = iv_codec::default_registry();
+        reg.register(Arc::new(SpySvg {
+            inner: SvgDecoder::default(),
+            info: DecoderInfo { id: "svg-spy", name: "svg-spy", formats: &[FormatId::Svg], priority: 101 },
+            decodes: decodes.clone(),
+        }));
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="10000">
+            <rect x="0" y="0" width="5000" height="10000" fill="#ff0000"/>
+            <rect x="5000" y="0" width="5000" height="10000" fill="#0000ff"/>
+        </svg>"##;
+        let src = Source::from_bytes("big.svg", svg.to_vec());
+        let t = thumbnail(&reg, &src, 256, &CancelToken::never()).unwrap();
+        assert_eq!((t.width(), t.height(), t.format()), (256, 256, PixelFormat::Rgba8));
+        assert_eq!(px(&t, 64, 128), [255, 0, 0, 255]);
+        assert_eq!(px(&t, 192, 128), [0, 0, 255, 255]);
+        assert_eq!(decodes.load(Ordering::SeqCst), 0, "the full 8192x8192 raster was not rendered");
+    }
+
+    #[test]
+    fn a_broken_svg_thumbnail_fails_without_panicking() {
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><rect></svg>";
+        assert!(of(svg.to_vec(), "bad.svg", 256).is_err());
     }
 }

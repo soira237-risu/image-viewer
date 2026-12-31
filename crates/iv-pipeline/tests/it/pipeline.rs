@@ -1186,6 +1186,35 @@ fn preview_and_ready(rx: &Receiver<PipelineEvent>, path: &Path) -> (Option<iv_co
 }
 
 #[test]
+fn svg_preview_is_announced_before_the_full_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("poster.svg");
+    std::fs::write(
+        &path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="4000">
+            <rect x="0" y="0" width="2000" height="4000" fill="#ff0000"/>
+            <rect x="2000" y="0" width="2000" height="4000" fill="#0000ff"/>
+        </svg>"##,
+    )
+    .unwrap();
+    let (p, rx) = pipeline(u64::MAX, 1);
+    p.request(&path, &[]);
+    let (preview, decoded) = preview_and_ready(&rx, &path);
+    let preview = preview.expect("SVG preview before ready");
+    assert_eq!((preview.width(), preview.height()), (1920, 1920));
+    assert_eq!((decoded.image.width(), decoded.image.height()), (4000, 4000));
+    let px = |img: &iv_core::ImageBuf, x: u32, y: u32| {
+        let i = ((y * img.width() + x) * 4) as usize;
+        img.data()[i..i + 4].to_vec()
+    };
+    assert_eq!(px(&preview, 480, 960), vec![255, 0, 0, 255]);
+    assert_eq!(px(&preview, 1440, 960), vec![0, 0, 255, 255]);
+    assert_eq!(px(&decoded.image, 1000, 2000), vec![255, 0, 0, 255]);
+    assert_eq!(px(&decoded.image, 3000, 2000), vec![0, 0, 255, 255]);
+    settle(&p);
+}
+
+#[test]
 fn animation_preview_is_announced_before_full_decode() {
     let dir = tempfile::tempdir().unwrap();
     let gif = dir.path().join("a.gif");
