@@ -235,6 +235,7 @@ impl App {
             });
         }
         if !self.dirty && (frame.width(), frame.height()) == self.viewport {
+            self.notify_shown();
             return;
         }
         self.dirty = false;
@@ -420,6 +421,7 @@ impl App {
             && !cur.shown_logged
         {
             cur.shown_logged = true;
+            self.pipeline.shown(&cur.path);
             let stats = self.pipeline.stats();
             self.trace.mark(&format!(
                 "shown {} {:.1} ms after request ({}; drawn in {:.1} ms) | cache {} images, {:.0} MiB of {:.0} MiB{}",
@@ -432,6 +434,18 @@ impl App {
                 self.pipeline.budget_bytes() as f64 / 1048576.0,
                 if self.quick_browsing { " | quick browsing" } else { "" }
             ));
+        }
+    }
+
+    /// The full image is on screen even if nothing needed redrawing: let prefetching start. The
+    /// `shown` trace line stays with `shown_logged` in the draw path, so a later redraw still
+    /// logs it once.
+    fn notify_shown(&self) {
+        if let (Some(cur), Some(d)) = (&self.current, &self.display)
+            && d.path == cur.path
+            && d.kind == Shown::Full
+        {
+            self.pipeline.shown(&cur.path);
         }
     }
 

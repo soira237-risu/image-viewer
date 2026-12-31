@@ -34,18 +34,30 @@ use rayon::prelude::*;
 /// Longest side asked of a preview.
 const PREVIEW_TARGET: u32 = 1920;
 
+/// Whether `path` names a JPEG XL file by its extension (no file read).
+fn is_jxl(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jxl"))
+}
+
 #[derive(Clone, Debug)]
 pub struct PipelineConfig {
     /// Background (prefetch) worker threads.
     pub prefetch_workers: usize,
     /// Upper bound for decoded pixels held in the cache.
     pub budget_bytes: u64,
+    /// How long a request waits for [`Pipeline::shown`] after its foreground result before
+    /// prefetching starts anyway (`None`: no hold; tests and CLI use prefetching as before).
+    pub hold_prefetch: Option<Duration>,
 }
 
 impl Default for PipelineConfig {
     fn default() -> Self {
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        Self { prefetch_workers: (cores.saturating_sub(2)).clamp(1, 3), budget_bytes: 1024 * 1024 * 1024 }
+        Self {
+            prefetch_workers: (cores.saturating_sub(2)).clamp(1, 3),
+            budget_bytes: 1024 * 1024 * 1024,
+            hold_prefetch: None,
+        }
     }
 }
 
@@ -120,6 +132,13 @@ struct Entry {
     last_used: u64,
 }
 
+/// Prefetching is held back for the image on screen until it has been drawn, or its deadline.
+struct Hold {
+    path: PathBuf,
+    /// When prefetching may start anyway; set when the foreground result is announced.
+    deadline: Option<Instant>,
+}
+
 #[derive(Default)]
 struct State {
     cache: HashMap<PathBuf, Entry>,
@@ -143,6 +162,10 @@ struct State {
     /// may have read the old bytes, so whatever they produce is dropped, never cached or
     /// announced.
     stale: Vec<CancelToken>,
+    /// Background prefetch is held back for this request until it is drawn or its deadline.
+    hold: Option<Hold>,
+    /// Background JPEG XL decodes running (they use all cores, so they prefetch one at a time).
+    jxl_prefetch_running: usize,
     failed: HashSet<PathBuf>,
     /// Images whose decoded size is too large to prefetch (more than half the budget): they are
     /// decoded only when the user opens them.
@@ -370,6 +393,14 @@ impl State {
         !self.quick || self.foreground_running.iter().all(|(_, t)| t.is_cancelled())
     }
 
+    /// Whether the image on screen still has a live foreground load queued or running. A prefetch
+    /// of the current image that the user moved onto is that load too.
+    fn foreground_live(&self) -> bool {
+        !self.foreground.is_empty()
+            || self.foreground_running.iter().any(|(_, t)| !t.is_cancelled())
+            || self.plan.first().is_some_and(|p| self.running(p))
+    }
+
     /// Expected cached size of `path`: known when it is cached or was decoded before, else the
     /// size of the last decode (0 before the first one: no limit yet).
     fn estimate(&self, path: &Path) -> u64 {
@@ -443,12 +474,46 @@ impl Shared {
             if st.shutdown {
                 return None;
             }
-            // a prefetch worker takes the image on screen first: the foreground worker may still
+            // A hold with no live foreground load and no deadline cannot wait for anything.
+            if let Some(h) = &st.hold
+                && h.deadline.is_none()
+                && !st.foreground_live()
+            {
+                st.hold = None;
+                self.wake.notify_all();
+            }
+            // A prefetch worker takes the image on screen first: the foreground worker may still
             // be finishing a decode the user has already left (decoders only stop between stages)
             let foreground = if st.foreground_may_start() { st.foreground.pop_front() } else { None };
             let job = match kind {
                 Kind::Foreground => foreground,
-                Kind::Prefetch => foreground.or_else(|| st.background.pop_front()),
+                Kind::Prefetch => {
+                    if foreground.is_some() {
+                        foreground
+                    } else if self.config.hold_prefetch.is_some() && st.hold.is_some() {
+                        // JPEG XL on screen: no new neighbour decode while it loads or while the
+                        // viewer holds prefetching back until its first frame is drawn.
+                        if let Some(deadline) = st.hold.as_ref().and_then(|h| h.deadline)
+                            && Instant::now() >= deadline
+                        {
+                            st.hold = None;
+                            self.wake.notify_all();
+                            continue;
+                        }
+                        None
+                    } else {
+                        // In a JPEG XL folder, prefetch one neighbour at a time (each decode uses
+                        // all cores); other folders keep parallel prefetching as before.
+                        let jxl_folder =
+                            self.config.hold_prefetch.is_some() && st.plan.first().is_some_and(|p| is_jxl(p));
+                        let front_jxl = st.background.front().is_some_and(|j| is_jxl(&j.path));
+                        if jxl_folder && front_jxl && st.jxl_prefetch_running > 0 {
+                            None
+                        } else {
+                            st.background.pop_front()
+                        }
+                    }
+                }
             };
             if let Some(mut job) = job {
                 job.display = st.display.clone();
@@ -457,10 +522,20 @@ impl Shared {
                 st.in_flight.insert(job.path.clone(), token.clone());
                 if job.kind == Kind::Foreground {
                     st.foreground_running.push((job.path.clone(), token.clone()));
+                } else if is_jxl(&job.path) {
+                    st.jxl_prefetch_running += 1;
                 }
                 return Some((job, token));
             }
-            st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+            let timeout = if kind == Kind::Prefetch {
+                st.hold.as_ref().and_then(|h| h.deadline).map(|d| d.saturating_duration_since(Instant::now()))
+            } else {
+                None
+            };
+            st = match timeout {
+                Some(timeout) => self.wake.wait_timeout(st, timeout).unwrap_or_else(|e| e.into_inner()).0,
+                None => self.wake.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
         }
     }
 
@@ -548,6 +623,8 @@ impl Shared {
         });
 
         let mut requeued = false;
+        let mut hold_changed = false;
+        let jxl_prefetch = kind == Kind::Prefetch && is_jxl(&job.path);
         let event = {
             let mut st = self.lock();
             st.reserved_bytes -= reserved;
@@ -591,6 +668,14 @@ impl Shared {
                         let current = st.plan.first().cloned();
                         st.enforce_budget(self.config.budget_bytes, current.as_deref());
                     }
+                    // The foreground result is in: hold prefetching for at most `hold_prefetch`
+                    // while the viewer draws its first frame.
+                    if is_current
+                        && let Some(hold) = st.hold.as_mut().filter(|h| h.path == job.path && h.deadline.is_none())
+                    {
+                        hold.deadline = Some(Instant::now() + self.config.hold_prefetch.unwrap_or(Duration::ZERO));
+                        hold_changed = true;
+                    }
                     // a prefetch result nobody can keep is not worth announcing
                     (is_current || quick_frame || st.cache.contains_key(&job.path)).then(|| PipelineEvent::Ready {
                         path: job.path,
@@ -598,8 +683,18 @@ impl Shared {
                         elapsed: started.elapsed(),
                     })
                 }
-                Err(Error::Cancelled) => None,
+                Err(Error::Cancelled) => {
+                    if is_current && st.hold.as_ref().is_some_and(|h| h.path == job.path) && !st.foreground_live() {
+                        st.hold = None;
+                        hold_changed = true;
+                    }
+                    None
+                }
                 Err(e) => {
+                    if is_current && st.hold.as_ref().is_some_and(|h| h.path == job.path) {
+                        st.hold = None;
+                        hold_changed = true;
+                    }
                     st.failed.insert(job.path.clone());
                     Some(PipelineEvent::Failed { path: job.path, error: e.to_string(), kind: FailureKind::of(&e) })
                 }
@@ -610,15 +705,21 @@ impl Shared {
         }
         // A foreground decode holds its quick-browse slot until its result is announced: the
         // next image may start only now, so it can never be announced (or shown) before this one.
-        if kind == Kind::Foreground {
+        if kind == Kind::Foreground || jxl_prefetch {
             let mut st = self.lock();
-            if let Some(i) = st.foreground_running.iter().position(|(_, t)| t.same(&cancel)) {
+            if kind == Kind::Foreground
+                && let Some(i) = st.foreground_running.iter().position(|(_, t)| t.same(&cancel))
+            {
                 st.foreground_running.remove(i);
+            }
+            if jxl_prefetch {
+                st.jxl_prefetch_running = st.jxl_prefetch_running.saturating_sub(1);
             }
         }
         // freed budget lets a waiting prefetch start; a finished foreground decode lets the next
-        // quick-browse image start; a load queued above needs a worker
-        if reserved > 0 || kind == Kind::Foreground || requeued {
+        // quick-browse image start; a finished JXL prefetch lets the next one start; a load queued
+        // above needs a worker
+        if reserved > 0 || kind == Kind::Foreground || requeued || hold_changed || jxl_prefetch {
             self.wake.notify_all();
         }
     }
@@ -825,9 +926,28 @@ impl Pipeline {
         }
         st.background.extend(todo.into_iter().map(|path| Job::new(path, Kind::Prefetch)));
         st.enforce_budget(self.shared.config.budget_bytes, Some(current));
+        // Hold prefetching back until the first frame is drawn (or the timeout) only for JPEG XL,
+        // whose decode already uses all cores; other formats keep prefetching as before.
+        st.hold = self
+            .shared
+            .config
+            .hold_prefetch
+            .filter(|_| !quick && hit.is_none() && is_jxl(current))
+            .map(|_| Hold { path: current.to_path_buf(), deadline: None });
         drop(st);
         self.shared.wake.notify_all();
         hit
+    }
+
+    /// The viewer has drawn the first frame of the image on screen at `path`: prefetching may
+    /// start. Ignored when `path` is not the current image or no hold is active.
+    pub fn shown(&self, path: &Path) {
+        let mut st = self.shared.lock();
+        if st.plan.first().is_some_and(|p| p == path) && st.hold.as_ref().is_some_and(|h| h.path == path) {
+            st.hold = None;
+            drop(st);
+            self.shared.wake.notify_all();
+        }
     }
 
     /// Forgets everything known about `path`, e.g. after the file was saved over: its cached

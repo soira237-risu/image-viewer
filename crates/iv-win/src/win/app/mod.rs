@@ -525,8 +525,12 @@ impl App {
     ) -> Self {
         let (tx, rx) = channel();
         let sink = tx.clone();
-        let config =
-            PipelineConfig { budget_bytes: settings.cache_mib as u64 * 1024 * 1024, ..PipelineConfig::default() };
+        let config = PipelineConfig {
+            budget_bytes: settings.cache_mib as u64 * 1024 * 1024,
+            // JPEG XL only: hold neighbour decodes until its first frame is drawn, or 300 ms
+            hold_prefetch: Some(Duration::from_millis(300)),
+            ..PipelineConfig::default()
+        };
         let registry = Arc::new(iv_codec::default_registry());
         let pipeline = Pipeline::new(registry.clone(), config, move |e| {
             send(&sink, AppEvent::Pipeline(e));

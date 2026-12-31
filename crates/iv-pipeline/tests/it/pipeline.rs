@@ -27,7 +27,7 @@ fn pipeline(budget: u64, workers: usize) -> (Pipeline, Receiver<PipelineEvent>) 
     let tx = std::sync::Mutex::new(tx);
     let p = Pipeline::new(
         Arc::new(iv_codec::default_registry()),
-        PipelineConfig { prefetch_workers: workers, budget_bytes: budget },
+        PipelineConfig { prefetch_workers: workers, budget_bytes: budget, hold_prefetch: None },
         move |e| {
             let _ = tx.lock().unwrap().send(e);
         },
@@ -460,14 +460,52 @@ fn pipeline_with(
     workers: usize,
     also: impl Fn(&PipelineEvent) + Send + Sync + 'static,
 ) -> (Pipeline, Receiver<PipelineEvent>) {
+    pipeline_with_hold(reg, budget, workers, None, also)
+}
+
+fn pipeline_with_hold(
+    reg: iv_codec::Registry,
+    budget: u64,
+    workers: usize,
+    hold_prefetch: Option<Duration>,
+    also: impl Fn(&PipelineEvent) + Send + Sync + 'static,
+) -> (Pipeline, Receiver<PipelineEvent>) {
     let (tx, rx) = channel();
     let tx = std::sync::Mutex::new(tx);
-    let p =
-        Pipeline::new(Arc::new(reg), PipelineConfig { prefetch_workers: workers, budget_bytes: budget }, move |e| {
+    let p = Pipeline::new(
+        Arc::new(reg),
+        PipelineConfig { prefetch_workers: workers, budget_bytes: budget, hold_prefetch },
+        move |e| {
             also(&e);
             let _ = tx.lock().unwrap().send(e);
-        });
+        },
+    );
     (p, rx)
+}
+
+/// A pipeline with one blocking gate per `(prefix, in_probe)` entry; every gated file is held
+/// until its own gate is opened.
+fn multi_gated(
+    prefixes: &[(&'static str, bool)],
+    workers: usize,
+    hold_prefetch: Option<Duration>,
+) -> (Pipeline, Receiver<PipelineEvent>, Vec<Gated>) {
+    let mut reg = iv_codec::default_registry();
+    let mut gates = Vec::new();
+    for (prefix, in_probe) in prefixes {
+        let g = Gated::default();
+        reg.register(Arc::new(Gate {
+            info: iv_codec::DecoderInfo { id: prefix, name: prefix, formats: &[FormatId::Png], priority: 1000 },
+            prefix,
+            open: g.open.clone(),
+            waiting: g.waiting.clone(),
+            held: g.held.clone(),
+            in_probe: *in_probe,
+        }));
+        gates.push(g);
+    }
+    let (p, rx) = pipeline_with_hold(reg, u64::MAX, workers, hold_prefetch, |_| {});
+    (p, rx, gates)
 }
 
 fn failed_for(rx: &Receiver<PipelineEvent>, path: &Path) -> String {
@@ -1276,4 +1314,258 @@ fn a_wide_gamut_animation_preview_matches_the_full_decode() {
     assert_eq!(preview.data(), decoded.image.data(), "same pixels on a P3 monitor");
     assert!(near(&preview.data()[..4], [234, 51, 35, 255], 2), "{:?}", &preview.data()[..4]);
     settle(&p);
+}
+
+/// Copies `files[0]` to `dir/name`, so the test has a file whose name has a chosen prefix.
+fn copy_as(dir: &Path, files: &[PathBuf], idx: usize, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::copy(&files[idx], &p).unwrap();
+    p
+}
+
+#[test]
+fn jxl_prefetch_waits_for_shown_then_runs_one_at_a_time_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 1);
+    // The hold is chosen by the .jxl extension; the gated decoder handles the PNG bytes inside.
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let n1 = copy_as(dir.path(), &files, 0, "n1.jxl");
+    let n2 = copy_as(dir.path(), &files, 0, "n2.jxl");
+    // Long hold so only `shown` releases it.
+    let (p, rx, gates) =
+        multi_gated(&[("fg", false), ("n1", false), ("n2", false)], 3, Some(Duration::from_secs(3600)));
+
+    p.request(&fg, &[n1.clone(), n2.clone()]);
+    gates[0].wait_for(1);
+    assert_eq!(gates[1].waiting.load(Ordering::Acquire), 0, "no neighbour starts while foreground decodes");
+    assert_eq!(gates[2].waiting.load(Ordering::Acquire), 0);
+    assert_eq!(p.stats().in_flight, 1, "{:?}", p.stats());
+
+    gates[0].open();
+    ready_for(&rx, &fg);
+    // Foreground is announced, but its first frame has not been shown: prefetch is still held.
+    assert_eq!(gates[1].waiting.load(Ordering::Acquire), 0, "no neighbour starts before shown");
+    assert_eq!(p.stats().in_flight, 0, "{:?}", p.stats());
+
+    p.shown(&fg);
+    gates[1].wait_for(1); // nearest first
+    assert_eq!(gates[2].waiting.load(Ordering::Acquire), 0, "one JXL neighbour at a time");
+    gates[1].open();
+    gates[2].wait_for(1);
+    gates[2].open();
+    settle(&p);
+    assert!(p.cached(&n1).is_some());
+    assert!(p.cached(&n2).is_some());
+}
+
+#[test]
+fn non_jxl_with_hold_config_prefetches_during_the_foreground_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 1);
+    let fg = copy_as(dir.path(), &files, 0, "fg.png");
+    let nb = copy_as(dir.path(), &files, 0, "nb.png");
+    let (p, rx, gates) = multi_gated(&[("fg", false), ("nb", false)], 2, Some(Duration::from_secs(3600)));
+    p.request(&fg, std::slice::from_ref(&nb));
+    gates[0].wait_for(1);
+    gates[1].wait_for(1); // other formats take the old path: neighbour starts right away
+    gates[0].open();
+    gates[1].open();
+    ready_for(&rx, &fg);
+    p.shown(&fg);
+    settle(&p);
+    assert!(p.cached(&nb).is_some());
+}
+
+#[test]
+fn shown_for_another_plan_or_path_does_not_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 1);
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let nb = copy_as(dir.path(), &files, 0, "nb.jxl");
+    let other = copy_as(dir.path(), &files, 0, "other.jxl");
+    let n2 = copy_as(dir.path(), &files, 0, "n2.jxl");
+    let (p, rx, gates) = multi_gated(
+        &[("fg", false), ("nb", false), ("other", false), ("n2", false)],
+        1,
+        Some(Duration::from_secs(3600)),
+    );
+    p.request(&fg, std::slice::from_ref(&nb));
+    gates[0].wait_for(1);
+    gates[0].open();
+    ready_for(&rx, &fg);
+    p.shown(&other);
+    assert_eq!(gates[1].waiting.load(Ordering::Acquire), 0, "a shown for another path is ignored");
+    // a new plan with its own hold: a shown for the old image must not release it
+    p.request(&other, std::slice::from_ref(&n2));
+    gates[2].wait_for(1);
+    gates[2].open();
+    ready_for(&rx, &other);
+    p.shown(&fg);
+    assert_eq!(gates[3].waiting.load(Ordering::Acquire), 0, "a shown for a path no longer current is ignored");
+    p.shown(&other);
+    gates[3].wait_for(1);
+    gates[3].open();
+    settle(&p);
+    assert!(p.cached(&n2).is_some());
+}
+
+#[test]
+fn fallback_starts_prefetch_when_shown_never_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 2);
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let nb = copy_as(dir.path(), &files, 1, "nb.jxl");
+    let (p, rx) =
+        pipeline_with_hold(iv_codec::default_registry(), u64::MAX, 1, Some(Duration::from_millis(50)), |_| {});
+    p.request(&fg, std::slice::from_ref(&nb));
+    ready_for(&rx, &fg);
+    // no `shown`: the timeout after Ready must let the neighbour decode on its own
+    ready_for(&rx, &nb);
+    assert!(p.cached(&nb).is_some());
+}
+
+#[test]
+fn a_cached_current_image_does_not_hold_prefetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 2);
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let nb = copy_as(dir.path(), &files, 1, "nb.jxl");
+    let (p, rx) =
+        pipeline_with_hold(iv_codec::default_registry(), u64::MAX, 1, Some(Duration::from_secs(3600)), |_| {});
+    p.request(&fg, &[]);
+    ready_for(&rx, &fg);
+    p.shown(&fg);
+    // now a hit: no foreground decode, so no hold; the neighbour starts without `shown`
+    assert!(p.request(&fg, std::slice::from_ref(&nb)).is_some());
+    ready_for(&rx, &nb);
+    assert!(p.cached(&nb).is_some());
+}
+
+#[test]
+fn a_failed_foreground_releases_the_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 1);
+    let bad = dir.path().join("bad.jxl");
+    std::fs::write(&bad, b"\x89PNG\r\n\x1a\nnot really").unwrap();
+    let nb = copy_as(dir.path(), &files, 0, "nb.jxl");
+    let (p, rx) =
+        pipeline_with_hold(iv_codec::default_registry(), u64::MAX, 1, Some(Duration::from_secs(3600)), |_| {});
+    p.request(&bad, std::slice::from_ref(&nb));
+    failed_for(&rx, &bad);
+    ready_for(&rx, &nb);
+    assert!(p.cached(&nb).is_some());
+}
+
+#[test]
+fn navigating_onto_a_queued_neighbour_loads_it_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 1);
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let nb = copy_as(dir.path(), &files, 0, "nb.jxl");
+    let (p, rx, gates) = multi_gated(&[("fg", false), ("nb", false)], 1, Some(Duration::from_secs(3600)));
+    p.request(&fg, std::slice::from_ref(&nb));
+    gates[0].open();
+    ready_for(&rx, &fg);
+    assert_eq!(gates[1].waiting.load(Ordering::Acquire), 0, "neighbour is still queued behind the hold");
+    p.request(&nb, &[]);
+    gates[1].wait_for(1);
+    gates[1].open();
+    ready_for(&rx, &nb);
+    p.shown(&nb);
+    settle(&p);
+    assert!(p.cached(&nb).is_some());
+}
+
+#[test]
+fn navigating_onto_a_running_prefetch_finishes_it_as_the_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 1);
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let nb = copy_as(dir.path(), &files, 0, "nb.jxl");
+    let (p, rx, gates) = multi_gated(&[("fg", false), ("nb", false)], 1, Some(Duration::from_secs(3600)));
+    p.request(&fg, std::slice::from_ref(&nb));
+    gates[0].open();
+    ready_for(&rx, &fg);
+    p.shown(&fg);
+    gates[1].wait_for(1);
+    p.request(&nb, &[]);
+    gates[1].open();
+    ready_for(&rx, &nb);
+    p.shown(&nb);
+    settle(&p);
+    assert!(p.cached(&nb).is_some());
+}
+
+#[test]
+fn a_foreground_request_overtakes_a_queued_jxl_prefetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 1);
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let n1 = copy_as(dir.path(), &files, 0, "n1.jxl");
+    let n2 = copy_as(dir.path(), &files, 0, "n2.jxl");
+    let (p, rx, gates) =
+        multi_gated(&[("fg", false), ("n1", false), ("n2", false)], 2, Some(Duration::from_secs(3600)));
+    p.request(&fg, &[n1.clone(), n2.clone()]);
+    gates[0].open();
+    ready_for(&rx, &fg);
+    p.shown(&fg);
+    gates[1].wait_for(1);
+    assert_eq!(gates[2].waiting.load(Ordering::Acquire), 0, "second neighbour waits behind the first");
+    p.request(&n2, &[]);
+    gates[2].wait_for(1); // foreground job starts even while n1 is still decoding
+    gates[1].open();
+    gates[2].open();
+    ready_for(&rx, &n2);
+    p.shown(&n2);
+    settle(&p);
+    assert!(p.cached(&n2).is_some());
+}
+
+#[test]
+fn dropping_a_held_pipeline_does_not_wait_for_the_hold_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 1);
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let n1 = copy_as(dir.path(), &files, 0, "n1.jxl");
+    let n2 = copy_as(dir.path(), &files, 0, "n2.jxl");
+    let (p, rx) =
+        pipeline_with_hold(iv_codec::default_registry(), u64::MAX, 2, Some(Duration::from_secs(3600)), |_| {});
+    p.request(&fg, &[n1, n2]);
+    ready_for(&rx, &fg);
+    // a hold is active and both prefetch workers are waiting on it for an hour
+    let t = Instant::now();
+    drop(p);
+    assert!(t.elapsed() < Duration::from_secs(2), "drop waited {:?}", t.elapsed());
+}
+
+#[test]
+fn quick_browsing_clears_a_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 2);
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let other = copy_as(dir.path(), &files, 1, "other.jxl");
+    let (p, rx) =
+        pipeline_with_hold(iv_codec::default_registry(), u64::MAX, 1, Some(Duration::from_secs(3600)), |_| {});
+    p.request(&fg, std::slice::from_ref(&other));
+    ready_for(&rx, &fg);
+    p.request_quick(&fg);
+    p.request_quick(&other);
+    ready_for(&rx, &other);
+}
+
+#[test]
+fn without_hold_prefetch_neighbours_start_during_a_foreground_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = write_pngs(dir.path(), 1);
+    let fg = copy_as(dir.path(), &files, 0, "fg.jxl");
+    let nb = copy_as(dir.path(), &files, 0, "nb.jxl");
+    let (p, rx, gates) = multi_gated(&[("fg", false), ("nb", false)], 2, None);
+    p.request(&fg, std::slice::from_ref(&nb));
+    gates[0].wait_for(1);
+    gates[1].wait_for(1); // no hold configuration: the neighbour starts right away
+    gates[0].open();
+    gates[1].open();
+    ready_for(&rx, &fg);
+    settle(&p);
+    assert!(p.cached(&nb).is_some());
 }
