@@ -92,11 +92,10 @@ impl Source {
             SourceKind::File(p) if is_tiff_path(p) => TIFF_BUFFER,
             _ => DEFAULT_BUFFER,
         };
-        let kind = match &self.kind {
-            SourceKind::File(p) => ReaderKind::File(FileBuffer::new(File::open(p)?, capacity)),
-            SourceKind::Memory { bytes, .. } => ReaderKind::Memory(Cursor::new(bytes.clone())),
-        };
-        Ok(SourceReader { kind })
+        match &self.kind {
+            SourceKind::File(p) => Ok(SourceReader::File(FileBuffer::new(File::open(p)?, capacity))),
+            SourceKind::Memory { bytes, .. } => Ok(SourceReader::Memory(Cursor::new(bytes.clone()))),
+        }
     }
 
     /// The whole encoded content, capped at [`MAX_SOURCE_BYTES`]. File sources are read on every
@@ -172,7 +171,7 @@ fn is_tiff_path(path: &Path) -> bool {
 /// A file with a read-ahead buffer that survives seeks within the buffered bytes. `BufReader`
 /// throws its buffer away on every `seek`, which defeats the operating system's sequential
 /// read-ahead for formats that seek to each block before reading it (TIFF strips).
-struct FileBuffer {
+pub struct FileBuffer {
     file: File,
     /// Logical position of the next byte to be read.
     pos: u64,
@@ -209,6 +208,13 @@ impl FileBuffer {
             filled_once: false,
             preserve_seeks: capacity > DEFAULT_BUFFER,
         }
+    }
+
+    /// The file itself, for a caller that does its own positioned reads. Like
+    /// `BufReader::into_inner`, it drops the buffered bytes, so the file's own position is not
+    /// the logical one.
+    pub fn into_inner(self) -> File {
+        self.file
     }
 
     fn fill_limit(&self) -> usize {
@@ -320,46 +326,42 @@ impl Seek for FileBuffer {
     }
 }
 
-enum ReaderKind {
+/// Reader returned by [`Source::reader`]; implements `Read`, `BufRead` and `Seek`.
+pub enum SourceReader {
     File(FileBuffer),
     Memory(Cursor<Arc<[u8]>>),
 }
 
-/// Reader returned by [`Source::reader`]; implements `Read`, `BufRead` and `Seek`.
-pub struct SourceReader {
-    kind: ReaderKind,
-}
-
 impl Read for SourceReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match &mut self.kind {
-            ReaderKind::File(r) => r.read(buf),
-            ReaderKind::Memory(r) => r.read(buf),
+        match self {
+            SourceReader::File(r) => r.read(buf),
+            SourceReader::Memory(r) => r.read(buf),
         }
     }
 }
 
 impl BufRead for SourceReader {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        match &mut self.kind {
-            ReaderKind::File(r) => r.fill_buf(),
-            ReaderKind::Memory(r) => r.fill_buf(),
+        match self {
+            SourceReader::File(r) => r.fill_buf(),
+            SourceReader::Memory(r) => r.fill_buf(),
         }
     }
 
     fn consume(&mut self, amt: usize) {
-        match &mut self.kind {
-            ReaderKind::File(r) => r.consume(amt),
-            ReaderKind::Memory(r) => r.consume(amt),
+        match self {
+            SourceReader::File(r) => r.consume(amt),
+            SourceReader::Memory(r) => r.consume(amt),
         }
     }
 }
 
 impl Seek for SourceReader {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        match &mut self.kind {
-            ReaderKind::File(r) => r.seek(to),
-            ReaderKind::Memory(r) => r.seek(to),
+        match self {
+            SourceReader::File(r) => r.seek(to),
+            SourceReader::Memory(r) => r.seek(to),
         }
     }
 }
