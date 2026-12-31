@@ -402,6 +402,17 @@ fn with_actl_frames(mut png: Vec<u8>, frames: u32) -> Vec<u8> {
     png
 }
 
+/// Same, with a valid CRC so the header scan keeps the declared count.
+fn with_actl_frames_valid(mut png: Vec<u8>, frames: u32) -> Vec<u8> {
+    let at = png.windows(4).position(|w| w == b"acTL").expect("acTL chunk");
+    png[at + 4..at + 8].copy_from_slice(&frames.to_be_bytes());
+    let mut h = crc32fast::Hasher::new();
+    h.update(b"acTL");
+    h.update(&png[at + 4..at + 12]);
+    png[at + 12..at + 16].copy_from_slice(&h.finalize().to_be_bytes());
+    png
+}
+
 #[test]
 fn probe_counts_animation_frames_without_decoding() {
     let reg = default_registry();
@@ -446,6 +457,30 @@ fn an_animation_over_the_size_limit_keeps_the_still_fallback_behavior() {
     assert_eq!(first.decoded.info.frame_count, None, "over-limit frame count stays unknown");
     assert_eq!(first.dropped_frames, 0, "no dropped frames are reported for the still fallback");
     assert_eq!(&first.decoded.image.data()[..4], &colours()[1], "still fallback decodes frame 0");
+}
+
+/// An APNG whose acTL declares far more frames than the file holds stays an error on full
+/// decode (the frame iterator asks for the missing frames), not a still image, even though the
+/// declared count is over the cap.
+#[test]
+fn declared_over_cap_apng_with_missing_frames_keeps_the_error() {
+    let bytes = with_actl_frames_valid(apng([40, 80, 120]), 50_000_000);
+    let reg = default_registry();
+    let src = Source::from_bytes("short.png", bytes.clone());
+    assert_eq!(reg.probe(&src).unwrap().frame_count, None);
+    assert!(reg.decode(&src, &CancelToken::never()).is_err());
+    let first = reg.decode_unmanaged_first_frame(&src, &CancelToken::never()).unwrap();
+    assert!(first.decoded.animation.is_none());
+    assert_eq!(first.decoded.info.frame_count, None);
+    assert_eq!(&first.decoded.image.data()[..4], &colours()[0]);
+
+    // Cut at several lengths before the declared frames exist: still an error, never a shortcut
+    // to a successful still decode.
+    for cut in [0, 8, 33, 40, 60, bytes.len() / 2, bytes.len() - 1, bytes.len()] {
+        let cut = cut.min(bytes.len());
+        let src = Source::from_bytes("cut.png", bytes[..cut].to_vec());
+        assert!(reg.decode(&src, &CancelToken::never()).is_err(), "cut {cut}");
+    }
 }
 
 #[test]
