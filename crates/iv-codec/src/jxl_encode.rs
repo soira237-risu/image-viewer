@@ -1,5 +1,4 @@
-//! Pixels to JPEG XL through libjxl's own encoder API (`jxl/encode.h`), for the frame settings
-//! `gamut-jxl` does not pass on: progressive decoding, the decoding speed tier, film noise.
+//! Pixels and JPEG files to JPEG XL through libjxl's own encoder API (`jxl/encode.h`).
 //!
 //! The declarations come from `gamut-jxl-sys`; the library is the one `iv-libjxl` builds and
 //! links. Encoding runs on the current rayon pool through a `JxlParallelRunner` callback.
@@ -19,6 +18,7 @@ const GROUP_ORDER: Setting = Setting(13);
 const RESPONSIVE: Setting = Setting(16);
 const PROGRESSIVE_AC: Setting = Setting(17);
 const PROGRESSIVE_DC: Setting = Setting(19);
+const JPEG_RECON_LFS: Setting = Setting(42);
 
 /// Pixels from which waking the rayon pool is cheaper than the encoding it saves (matching the
 /// threshold pixel preparation uses). Tiny images stay on libjxl's single-thread runner.
@@ -54,6 +54,10 @@ fn set_parallel_runner(enc: &Encoder) -> Result<(), String> {
 
 /// Losslessly recompresses a JPEG codestream into JPEG XL (the `jbrd` reconstruction path),
 /// setting the same rayon parallel runner as [`encode`].
+///
+/// The frame is written without adaptive LF smoothing, which libjxl turns on by default for 4:4:4
+/// JPEGs since 0.13: decoders before that (libjxl 0.12, jxl-oxide 0.12) cannot give the JPEG back
+/// from a smoothed frame.
 pub(crate) fn recompress_jpeg(jpeg: &[u8], effort: i64) -> Result<Vec<u8>, String> {
     if jpeg.is_empty() {
         return Err("the JPEG is empty".into());
@@ -76,6 +80,7 @@ pub(crate) fn recompress_jpeg(jpeg: &[u8], effort: i64) -> Result<Vec<u8>, Strin
             return Err("out of memory".into());
         }
         enc.check(sys::JxlEncoderFrameSettingsSetOption(frame, Setting::EFFORT, effort), "effort")?;
+        enc.check(sys::JxlEncoderFrameSettingsSetOption(frame, JPEG_RECON_LFS, 0), "LF smoothing")?;
         enc.check(sys::JxlEncoderAddJPEGFrame(frame, jpeg.as_ptr(), jpeg.len()), "JPEG")?;
         sys::JxlEncoderCloseInput(enc.0);
 

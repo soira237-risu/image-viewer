@@ -612,3 +612,59 @@ fn parallel_concurrent_decodes_give_the_same_pixels() {
         assert_eq!(got.data(), expected.data());
     }
 }
+
+/// `jpeg` recompressed by libjxl with its adaptive LF smoothing setting (-1 default, 0 off, 1 on).
+fn recompress_raw(jpeg: &[u8], lf_smoothing: i64) -> Vec<u8> {
+    use gamut_jxl_sys::encode as je;
+    use gamut_jxl_sys::types as jt;
+    let ok = je::JxlEncoderStatus::SUCCESS;
+    // SAFETY: every pointer is valid for the call that reads it; handle freed before return.
+    unsafe {
+        let enc = je::JxlEncoderCreate(std::ptr::null());
+        assert!(!enc.is_null());
+        assert_eq!(je::JxlEncoderUseContainer(enc, jt::JxlBool::TRUE), ok);
+        assert_eq!(je::JxlEncoderStoreJPEGMetadata(enc, jt::JxlBool::TRUE), ok);
+        let frame = je::JxlEncoderFrameSettingsCreate(enc, std::ptr::null());
+        assert!(!frame.is_null());
+        let set = |id, value| je::JxlEncoderFrameSettingsSetOption(frame, je::JxlEncoderFrameSettingId(id), value);
+        assert_eq!(set(0, 7), ok);
+        // JXL_ENC_FRAME_SETTING_JPEG_RECON_LFS
+        assert_eq!(set(42, lf_smoothing), ok);
+        assert_eq!(je::JxlEncoderAddJPEGFrame(frame, jpeg.as_ptr(), jpeg.len()), ok);
+        je::JxlEncoderCloseInput(enc);
+        let mut out = vec![0u8; jpeg.len() * 2 + 65536];
+        let (mut next, mut room) = (out.as_mut_ptr(), out.len());
+        assert_eq!(je::JxlEncoderProcessOutput(enc, &mut next, &mut room), ok);
+        out.truncate(out.len() - room);
+        je::JxlEncoderDestroy(enc);
+        out
+    }
+}
+
+/// libjxl 0.13 smooths the LF of recompressed 4:4:4 JPEGs by default. Files other programs make
+/// that way give their JPEG back, and the ones written here keep the smoothing off, so that older
+/// decoders can do so too.
+#[test]
+fn recompressed_jpegs_with_lf_smoothing_come_back_and_are_not_written() {
+    let rgb: Vec<u8> =
+        photo(160, 112, false).data().as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
+    let mut jpeg = Vec::new();
+    // 4:4:4: libjxl leaves subsampled JPEGs unsmoothed
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode(&rgb, 160, 112, image::ExtendedColorType::Rgb8)
+        .unwrap();
+
+    let (default, smoothed, plain) = (recompress_raw(&jpeg, -1), recompress_raw(&jpeg, 1), recompress_raw(&jpeg, 0));
+    assert_eq!(default, smoothed, "libjxl smooths 4:4:4 JPEGs by default");
+    assert_ne!(plain, smoothed);
+    for (name, jxl) in [("smoothed", &smoothed), ("plain", &plain)] {
+        let (back, _) = iv_codec::jpeg_from_jxl(&Source::from_bytes("a.jxl", jxl.clone())).unwrap().expect(name);
+        assert!(back == jpeg, "{name}: not the original JPEG");
+        check_lossy(name, jxl, 1, 0.3);
+    }
+
+    let encoders = Encoders::default();
+    let enc = encoders.for_format(FormatId::Jxl).unwrap();
+    let written = enc.recompress_jpeg(&jpeg, &EncodeOptions::parse(enc.options(), &[]).unwrap()).unwrap().unwrap();
+    assert!(written == plain, "recompressed files are written without LF smoothing");
+}

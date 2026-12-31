@@ -583,39 +583,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "gamut-codec-abi"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efd2f0f074ab730775866cc333fe8cac97962db0c6b6b19f491f8b58c39d77ee"
-
-[[package]]
-name = "gamut-core"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0c77286f49dd3b255466f13fc8aba931e0116288270ec7ba777012dc8a3c8a6"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "gamut-jxl"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "001098c20244c5bc0a9a322ce41c9402f492861bf458419c32e4fe5c89da1ceb"
-dependencies = [
- "gamut-codec-abi",
- "gamut-core",
- "gamut-jxl-sys",
-]
-
-[[package]]
 name = "gamut-jxl-sys"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb2332e1b145198482f56e0e198afd06b41d82b6389d8aa3d82eda95c9cfd358"
 dependencies = [
  "cmake",
- "jpegxl-src",
+ "jpegxl-src 0.12.0",
 ]
 
 [[package]]
@@ -793,7 +767,6 @@ dependencies = [
  "bytemuck",
  "crc32fast",
  "flate2",
- "gamut-jxl",
  "gamut-jxl-sys",
  "image",
  "iv-core",
@@ -828,6 +801,7 @@ name = "iv-libjxl"
 version = "0.10.0"
 dependencies = [
  "cmake",
+ "jpegxl-src 0.13.0",
 ]
 
 [[package]]
@@ -904,6 +878,15 @@ name = "jpegxl-src"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06f56a51e36f688517deebb0b7c10a11c598476936838938495c93764696180a"
+dependencies = [
+ "cmake",
+]
+
+[[package]]
+name = "jpegxl-src"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd1f5e5beddf52828c072887b7c10e0beea1651d39534e9e95f82710fd259ee7"
 dependencies = [
  "cmake",
 ]
