@@ -35,6 +35,43 @@ use rayon::prelude::*;
 
 use crate::view::ScreenRect;
 
+/// Thread pool the UI thread's own parallel work runs on (drawing, HDR conversion, picture
+/// conversion). It is separate from rayon's global pool, where background jobs (saving, batch
+/// conversion, decoding, edits) run, so a redraw never waits behind a long background task.
+fn ui_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        // On its own thread: lowering the global pool must not hold up the first redraw (and
+        // must not wait if a background job already occupies that pool).
+        #[cfg(windows)]
+        let _ = std::thread::Builder::new().name("background-priority".into()).spawn(lower_background_priority);
+        rayon::ThreadPoolBuilder::new()
+            .thread_name(|i| format!("ui-draw-{i}"))
+            .build()
+            .expect("build the UI drawing pool")
+    })
+}
+
+/// Background jobs (saving, batch conversion, decoding, edits) run on rayon's global pool.
+/// Lower its workers below normal priority so their CPU-bound work yields to redraws on the
+/// UI pool when the machine has fewer free cores than runnable threads.
+fn lower_background_priority() {
+    #[cfg(windows)]
+    rayon::broadcast(|_| {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    });
+}
+
+/// Runs pure CPU work of the UI thread on its own pool, so rayon splits it there rather than
+/// on the global pool background jobs use. The closure runs on a pool thread, so it must not
+/// touch window handles or other thread-bound objects.
+pub(crate) fn on_ui_pool<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    ui_pool().install(work)
+}
+
 /// Checkerboard behind transparent pixels: cell size and the two greys (sRGB).
 const CHECKER_CELL: usize = 8;
 const CHECKER: [[u8; 3]; 2] = [[118, 118, 118], [149, 149, 149]];
@@ -167,6 +204,10 @@ impl Frame {
     /// each): the HDR layer where pages were drawn with their highlights, elsewhere the 8-bit
     /// pixels at SDR white. Without an HDR target, SDR white is scRGB 1.0.
     pub fn scrgb_into(&self, rows: std::ops::Range<usize>, out: &mut [[u16; 4]]) {
+        on_ui_pool(|| self.scrgb_into_inner(rows, out));
+    }
+
+    fn scrgb_into_inner(&self, rows: std::ops::Range<usize>, out: &mut [[u16; 4]]) {
         let w = self.width as usize;
         assert!(rows.end <= self.height as usize && out.len() == rows.len() * w, "one output row per row");
         let (first, last) = (rows.start * w, rows.end * w);
@@ -268,6 +309,10 @@ impl Picture {
     /// A picture whose highlights an HDR screen can show: `img` is the image mapped for an SDR
     /// screen and `gain` how much each pixel was darkened (ignored unless it matches in size).
     pub fn with_gain(img: &ImageBuf, has_alpha: bool, gain: Option<&HdrGain>) -> Self {
+        on_ui_pool(|| Self::with_gain_inner(img, has_alpha, gain))
+    }
+
+    fn with_gain_inner(img: &ImageBuf, has_alpha: bool, gain: Option<&HdrGain>) -> Self {
         let image = match img.format() {
             PixelFormat::Rgba8 => img.clone(),
             _ => ImageBuf::new(img.width(), img.height(), PixelFormat::Rgba8, img.to_rgba8().into_owned())
@@ -664,6 +709,10 @@ fn page_span(page: &Page<'_>, frame_w: u32, frame_h: u32) -> Option<PageSpan> {
 /// Fills `frame` with the background and draws `pages` over it. Outside `selection`, page
 /// pixels are dimmed.
 pub fn render(frame: &mut Frame, pages: &[Page<'_>], selection: Option<ScreenRect>, style: &Style) {
+    on_ui_pool(|| render_inner(frame, pages, selection, style));
+}
+
+fn render_inner(frame: &mut Frame, pages: &[Page<'_>], selection: Option<ScreenRect>, style: &Style) {
     let mut spans = Vec::with_capacity(pages.len());
     let mut covered = Vec::with_capacity(pages.len());
     let mut hdr_covered = Vec::new();
@@ -2032,6 +2081,96 @@ mod tests {
         assert_eq!(f.pixels().len(), 25_000_000);
         f.resize(32, 24);
         assert!(f.pixels.capacity() <= 32 * 24 * 4, "oversized capacity released: {}", f.pixels.capacity());
+    }
+
+    #[test]
+    fn drawing_on_the_ui_pool_gives_the_same_pixels_as_the_global_pool() {
+        let img = noisy_alpha(257, 193);
+        let gains: Vec<u16> =
+            (0..193 * 257).map(|i| if i % 5 == 0 { HdrGain::encode(2.0 + (i % 7) as f32) } else { 0 }).collect();
+        let gain = HdrGain::new(257, 193, 8.0, gains).unwrap();
+        let pic = Picture::new(&img, true);
+        let gain_pic = Picture::with_gain(&img, true, Some(&gain));
+        let g = Geometry::new((257, 193), Orientation::Normal, &[]);
+        let style = Style { background: [12, 34, 56], ..Style::default() };
+        let sel = ScreenRect { x: 20.0, y: 15.0, width: 100.0, height: 70.0 };
+        let adjust = [Adjust { brightness: 0.1, contrast: 0.2, gamma: 1.3, saturation: -0.3, temperature: 0.1 }];
+        let target = HdrTarget { headroom: 4.0, sdr_white: 2.0 };
+        let cases = [
+            ("plain", &pic, ScreenRect { x: 1.5, y: 2.0, width: 250.0, height: 180.0 }),
+            ("gain, shrunk to a level", &gain_pic, ScreenRect { x: 0.0, y: 0.0, width: 64.0, height: 48.0 }),
+            ("gain, enlarged", &gain_pic, ScreenRect { x: -10.0, y: -6.0, width: 280.0, height: 210.0 }),
+        ];
+        for (name, picture, dest) in cases {
+            let page = Page { picture, uv: g.display_to_stored_uv(), adjusts: &adjust, dest };
+            let page = std::slice::from_ref(&page);
+            let mut old = Frame::new(300, 220);
+            let mut new = Frame::new(300, 220);
+            old.set_hdr(Some(target));
+            new.set_hdr(Some(target));
+            render_inner(&mut old, page, Some(sel), &style);
+            render(&mut new, page, Some(sel), &style);
+            assert_eq!(old.pixels(), new.pixels(), "{name}: 8-bit pixels");
+            assert_eq!(old.hdr.as_ref().unwrap().pixels, new.hdr.as_ref().unwrap().pixels, "{name}: HDR layer");
+            let mut old_scrgb = vec![[0u16; 4]; 300 * 220];
+            let mut new_scrgb = vec![[0u16; 4]; 300 * 220];
+            old.scrgb_into_inner(0..220, &mut old_scrgb);
+            new.scrgb_into(0..220, &mut new_scrgb);
+            assert_eq!(old_scrgb, new_scrgb, "{name}: scRGB");
+        }
+
+        // picture conversion (Rgba16 -> Rgba8) through both paths
+        let samples: Vec<u16> = (0..300 * 200 * 4).map(|i| (i * 37 % 65536) as u16).collect();
+        let wide = ImageBuf::new(300, 200, PixelFormat::Rgba16, bytemuck::cast_slice(&samples).to_vec()).unwrap();
+        let old = Picture::with_gain_inner(&wide, true, None);
+        let new = Picture::with_gain(&wide, true, None);
+        assert_eq!(old.image().data(), new.image().data(), "RGBA16 picture conversion");
+        assert_eq!((old.has_alpha(), new.has_alpha()), (true, true));
+    }
+
+    #[test]
+    fn a_redraw_finishes_while_the_global_pool_is_blocked_by_background_jobs() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Condvar, mpsc};
+
+        let img = noisy_alpha(320, 240);
+        let pic = Picture::new(&img, true);
+        let g = Geometry::new((320, 240), Orientation::Normal, &[]);
+        let style = Style::default();
+        let threads = rayon::current_num_threads();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let arrived = Arc::new(AtomicUsize::new(0));
+        for _ in 0..threads {
+            let (release, arrived) = (release.clone(), arrived.clone());
+            rayon::spawn(move || {
+                arrived.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*release;
+                let mut go = lock.lock().unwrap();
+                while !*go {
+                    go = cv.wait(go).unwrap();
+                }
+            });
+        }
+        while arrived.load(Ordering::SeqCst) < threads {
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let draw = std::thread::spawn(move || {
+            let mut frame = Frame::new(1920, 1080);
+            let dest = ScreenRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+            let page = Page { picture: &pic, uv: g.display_to_stored_uv(), adjusts: &[], dest };
+            render(&mut frame, &[page], None, &style);
+            tx.send(frame.rgb(0, 0)).unwrap();
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        draw.join().unwrap();
+        assert!(done.is_ok(), "the redraw waited for the blocked global pool");
     }
 
     #[test]
