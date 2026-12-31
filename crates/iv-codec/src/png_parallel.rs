@@ -221,8 +221,14 @@ fn deflate_band(data: &[u8], dict: Option<&[u8]>, level: u32, last: bool) -> Res
         match res {
             Status::StreamEnd => break,
             Status::Ok => {
-                if pos == data.len() && written < out.len() && (!last || !progress) {
-                    break;
+                if pos == data.len() && written < out.len() {
+                    if !last {
+                        break;
+                    }
+                    // only `StreamEnd` ends the last band: never write a stream without its end
+                    if !progress {
+                        return Err("deflate did not finish the stream".into());
+                    }
                 }
                 if written == out.len() {
                     out.resize(out.len().saturating_mul(2), 0);
