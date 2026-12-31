@@ -171,8 +171,11 @@ impl SourceStream {
             }
             let remaining = buf.len() - filled;
             if remaining >= READ_BUF {
-                // A large read needs no buffering: fill the destination directly.
+                // A large read needs no buffering: fill the destination directly. The used-up
+                // buffer no longer ends at `pos`, so forget it.
                 self.first_fill = false;
+                self.start = 0;
+                self.end = 0;
                 match self.inner.read(&mut buf[filled..]) {
                     Ok(0) => return false,
                     Ok(n) => {
@@ -214,6 +217,13 @@ impl SourceStream {
 
     pub(crate) fn seek_to(&mut self, pos: u64) -> bool {
         if self.pos == pos {
+            return true;
+        }
+        // A target still in the buffer (a second pass over a header) needs no I/O.
+        let buffered_from = self.pos - self.start as u64;
+        if let Some(at) = pos.checked_sub(buffered_from).filter(|&at| at < self.end as u64) {
+            self.start = at as usize;
+            self.pos = pos;
             return true;
         }
         match self.inner.seek(SeekFrom::Start(pos)) {
@@ -454,10 +464,8 @@ mod tests {
         let c = crate::metadata::read_container(&Source::from_path(&path), iv_core::FormatId::Jpeg);
         let (reads, bytes) = stats::get();
         assert!(c.exif.is_some() && c.xmp.is_some());
-        // one read for the segments, then has_gain_map_stream walks them again (256 B signature
-        // plus one full block for the segments)
-        assert!(reads <= 3, "a typical JPEG header took {reads} reads");
-        assert!(bytes <= 2 * data.len() as u64 + 1024, "a typical JPEG header read {bytes} bytes");
+        // has_gain_map_stream walks the segments a second time, out of the same buffer
+        assert_eq!((reads, bytes), (1, data.len() as u64), "reads and bytes for a typical JPEG header");
     }
 
     #[test]
@@ -473,6 +481,45 @@ mod tests {
         assert_eq!(c.text.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["Before", "After"]);
         assert!(reads <= 2 * chunks as u64 + 8, "PNG read {reads} times");
         assert!(bytes < data.len() as u64 / 10, "PNG read {bytes} of {} bytes", data.len());
+    }
+
+    /// Seeks back and forth between reads of every kind: a seek inside the buffer must land on the
+    /// same bytes as one that goes to the file.
+    #[test]
+    fn seeks_between_reads_and_skips_match_a_slice() {
+        let data: Vec<u8> = (0..400_000u32).map(|i| (i * 53 + i / 253) as u8).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d");
+        std::fs::write(&path, &data).unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for src in [Source::from_bytes("m", data.clone()), Source::from_path(&path)] {
+            let mut stream = SourceStream::open(&src).unwrap();
+            for step in 0..4_000 {
+                let near = [300, 70_000, 200_000][next(3) as usize];
+                let pos = stream.pos();
+                match next(4) {
+                    0 => assert!(stream.seek_to(pos.saturating_sub(next(near)))),
+                    1 => assert!(stream.seek_to((pos + next(near)).min(200_000))),
+                    2 if pos < 200_000 => assert!(stream.skip(next(near / 2))),
+                    _ => {}
+                }
+                let pos = stream.pos() as usize;
+                if pos > 300_000 {
+                    assert!(stream.seek_to(0));
+                    continue;
+                }
+                let mut got = vec![0u8; [1, 8, 300, 65_536, 90_000][next(5) as usize]];
+                assert!(stream.read_exact(&mut got), "read at step {step}");
+                assert!(got == data[pos..pos + got.len()], "step {step}: {} bytes at {pos}", got.len());
+                assert_eq!(stream.pos(), (pos + got.len()) as u64);
+            }
+        }
     }
 
     #[test]
