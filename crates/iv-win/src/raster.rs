@@ -38,31 +38,31 @@ use crate::view::ScreenRect;
 /// Thread pool the UI thread's own parallel work runs on (drawing, HDR conversion, picture
 /// conversion). It is separate from rayon's global pool, where background jobs (saving, batch
 /// conversion, decoding, edits) run, so a redraw never waits behind a long background task.
+///
+/// Its workers run above normal priority: their work is a few milliseconds per redraw, and it has
+/// to win against background jobs when there are more runnable threads than cores. The global pool
+/// keeps its normal priority on purpose: it also decodes the picture being opened, and below normal
+/// priority another busy program would starve that for seconds.
 fn ui_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        // On its own thread: lowering the global pool must not hold up the first redraw (and
-        // must not wait if a background job already occupies that pool).
-        #[cfg(windows)]
-        let _ = std::thread::Builder::new().name("background-priority".into()).spawn(lower_background_priority);
         rayon::ThreadPoolBuilder::new()
             .thread_name(|i| format!("ui-draw-{i}"))
+            .start_handler(|_| raise_drawing_priority())
             .build()
             .expect("build the UI drawing pool")
     })
 }
 
-/// Background jobs (saving, batch conversion, decoding, edits) run on rayon's global pool.
-/// Lower its workers below normal priority so their CPU-bound work yields to redraws on the
-/// UI pool when the machine has fewer free cores than runnable threads.
-fn lower_background_priority() {
+fn raise_drawing_priority() {
     #[cfg(windows)]
-    rayon::broadcast(|_| {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        // a refusal only leaves the thread at normal priority
         unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         }
-    });
+    }
 }
 
 /// Runs pure CPU work of the UI thread on its own pool, so rayon splits it there rather than
@@ -2081,6 +2081,20 @@ mod tests {
         assert_eq!(f.pixels().len(), 25_000_000);
         f.resize(32, 24);
         assert!(f.pixels.capacity() <= 32 * 24 * 4, "oversized capacity released: {}", f.pixels.capacity());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_drawing_threads_run_above_normal_priority() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let drawing = ui_pool().broadcast(|_| priority());
+        assert!(drawing.iter().all(|p| *p == THREAD_PRIORITY_ABOVE_NORMAL.0), "{drawing:?}");
+        // decoding the picture being opened runs here: it must not yield to other programs
+        let global = rayon::broadcast(|_| priority());
+        assert!(global.iter().all(|p| *p == THREAD_PRIORITY_NORMAL.0), "{global:?}");
     }
 
     #[test]
