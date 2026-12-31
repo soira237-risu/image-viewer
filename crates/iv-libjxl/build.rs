@@ -1,11 +1,11 @@
-//! Builds the reference libjxl 0.12 from the source vendored in the `jpegxl-src` package and links
+//! Builds the reference libjxl 0.13 from the source vendored in the `jpegxl-src` package and links
 //! it statically.
 //!
-//! `gamut-jxl` declares the libjxl encoder API through `gamut-jxl-sys`, whose own build calls
+//! `gamut-jxl-sys` declares the libjxl encoder API, and its own build calls
 //! `jpegxl_src::build()`. That asks CMake for the Visual Studio *ClangCL* toolset, an optional
 //! component that a plain Build Tools install does not have: the configure step fails with
 //! MSB8020. The workspace therefore sets `GAMUT_JXL_SYS_SKIP_NATIVE=1` (`.cargo/config.toml`), so
-//! `gamut-jxl-sys` builds nothing, and this script compiles the same source with the toolset that
+//! `gamut-jxl-sys` builds nothing, and this script compiles libjxl with the toolset that
 //! is always there (MSVC `cl` on Windows, the system compiler elsewhere).
 //!
 //! Only the encoder library and what it needs are linked: `jxl`, `jxl_cms` (colour management
@@ -14,9 +14,14 @@
 
 use std::path::{Path, PathBuf};
 
-/// The `jpegxl-src` release whose `libjxl/` tree is built: the `=0.12.0` that `gamut-jxl-sys`
-/// pins as its build dependency (so Cargo always fetches it) and writes its FFI declarations for.
-const JPEGXL_SRC: &str = "jpegxl-src-0.12.0";
+// a dependency only so that Cargo fetches its source; its own `build()` is not called
+use jpegxl_src as _;
+
+/// The `jpegxl-src` release whose `libjxl/` tree is built: this crate's build dependency (so Cargo
+/// always fetches it), pinned to the same version in the workspace's `Cargo.toml`. It is newer than
+/// the 0.12.0 `gamut-jxl-sys` pins and writes its FFI declarations for: compare the headers under
+/// `lib/include/jxl` before moving to another version (0.13 only adds frame settings).
+const JPEGXL_SRC: &str = "jpegxl-src-0.13.0";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

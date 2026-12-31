@@ -10,9 +10,10 @@ members = [
     "crates/iv-libjxl",
     "crates/iv-thumb",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 # the highest rust-version among the locked dependencies (avif-decode 3.0); scripts/package.ps1 checks it
 rust-version = "1.98"
@@ -65,14 +66,14 @@ webp = "0.3.1"
 rayon = "1.12"
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.25", default-features = false }
-# JPEG XL encoding through the reference libjxl 0.12, linked statically. Encoder only: decoding
-# stays with the pure-Rust `jxl`/`jxl-oxide` crates, so the `decode` feature of gamut-jxl (its
-# jxl-rs decoder) is left out. The library itself is compiled by iv-libjxl from the source in
-# jpegxl-src (see crates/iv-libjxl/build.rs and GAMUT_JXL_SYS_SKIP_NATIVE in .cargo/config.toml).
-gamut-jxl = { version = "0.5.0", default-features = false, features = ["encode"] }
-# libjxl's encoder API as declared for gamut-jxl, called directly for the frame settings
-# gamut-jxl does not pass on (progressive decoding, decoding speed, film noise)
+# JPEG XL encoding through the reference libjxl 0.13, linked statically. Encoder only: decoding
+# stays with the pure-Rust `jxl`/`jxl-oxide` crates. The library is compiled by iv-libjxl from the
+# source in jpegxl-src (see crates/iv-libjxl/build.rs and GAMUT_JXL_SYS_SKIP_NATIVE in
+# .cargo/config.toml); gamut-jxl-sys only declares its encoder API. The declarations are those of
+# libjxl 0.12, which 0.13 keeps (it only adds frame settings), and the older jpegxl-src that
+# gamut-jxl-sys pins is in Cargo.lock but never compiled into anything.
 gamut-jxl-sys = "0.1.1"
+jpegxl-src = "=0.13.0"
 iv-libjxl = { path = "crates/iv-libjxl" }
 cmake = "0.1.58"
 windows = { version = "0.62.2", features = [
@@ -114,6 +115,11 @@ windows = { version = "0.62.2", features = [
 # the `#[implement]` macro of COM objects (crates/iv-thumb) names this crate; the same one `windows` uses
 windows-core = "0.62.2"
 tempfile = "3"
+
+# jxl-jbr (jxl-oxide's JPEG rebuilding) with upstream fixes that have no release yet; see
+# vendor/jxl-jbr/README.md for what they are and when to drop this
+[patch.crates-io]
+jxl-jbr = { path = "vendor/jxl-jbr" }
 
 [profile.release]
 codegen-units = 1

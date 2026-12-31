@@ -673,14 +673,7 @@ impl Encoder for Jxl {
         if opts.get(JXL_OPTIONS, "lossless_jpeg") == 0 {
             return None;
         }
-        let effort = Self::effort(opts);
-        if let Ok(out) = crate::jxl_encode::recompress_jpeg(jpeg, effort) {
-            return Some(Ok(out));
-        }
-        let mut out = Vec::new();
-        let effort = gamut_jxl::Effort::from_level(effort as u8).expect("1..=9 is a libjxl effort");
-        let result = gamut_jxl::JxlEncoder::lossless().with_effort(effort).recompress_jpeg(jpeg, &mut out);
-        Some(result.map(|_| out).map_err(|e| err(self.0.id, e)))
+        Some(crate::jxl_encode::recompress_jpeg(jpeg, Self::effort(opts)).map_err(|e| err(self.0.id, e)))
     }
 }
 

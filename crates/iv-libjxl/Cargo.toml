@@ -1,6 +1,6 @@
 [package]
 name = "iv-libjxl"
-description = "Builds the reference libjxl (the source vendored in jpegxl-src) with the default MSVC toolset and links it statically, for gamut-jxl's encoder."
+description = "Builds the reference libjxl (the source vendored in jpegxl-src) with the default MSVC toolset and links it statically, for iv-codec's JPEG XL encoder."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,5 @@ build = "build.rs"
 
 [build-dependencies]
 cmake.workspace = true
+# fetched for its libjxl source (see build.rs)
+jpegxl-src.workspace = true

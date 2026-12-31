@@ -131,7 +131,7 @@ $texts = [ordered]@{}
 # in name order, so the same Cargo.lock always gives the same file
 foreach ($id in ($shipped.Keys | Sort-Object { $packages[$_].name }, { $packages[$_].version })) {
     $p = $packages[$id]
-    if ($null -eq $p.source) { continue } # our own crates
+    if ($id -in $meta.workspace_members) { continue } # our own crates
     $label = "$($p.name) $($p.version)"
     $expr = $p.license
     if (-not $expr -and -not $p.license_file) { $problems += "$label declares no license"; continue }
@@ -173,6 +173,8 @@ foreach ($id in ($shipped.Keys | Sort-Object { $packages[$_].name }, { $packages
         $texts[$key].Add("$label ($($e.Name))")
     }
     $source = if ($p.repository) { $p.repository } else { "https://crates.io/crates/$($p.name)" }
+    # a package patched in vendor/ (it has no registry source)
+    if ($null -eq $p.source) { $source += " (changed: see vendor/$($p.name) of the image-viewer source)" }
     $rows += [pscustomobject]@{ Name = $p.name; Version = $p.version; License = $(if ($expr) { $expr } else { "see $($p.license_file)" }); Source = $source }
 }
 
@@ -186,8 +188,10 @@ $nativeLibraries = @(
     @{ Name = 'skcms'; License = 'BSD-3-Clause'; Source = 'https://skia.googlesource.com/skcms'; Folder = 'libjxl/third_party/skcms' }
 )
 if ($meta.packages | Where-Object { $_.name -eq 'iv-libjxl' -and $null -eq $_.source }) {
-    $jpegxlSrc = @($meta.packages | Where-Object { $_.name -eq 'jpegxl-src' })
-    if ($jpegxlSrc.Count -ne 1) { $problems += "iv-libjxl builds libjxl from jpegxl-src, but Cargo.lock has $($jpegxlSrc.Count) of it" }
+    # the one iv-libjxl depends on: gamut-jxl-sys pins an older one, which is never compiled in
+    $libjxlCrate = $meta.packages | Where-Object { $_.name -eq 'iv-libjxl' -and $null -eq $_.source }
+    $jpegxlSrc = @($nodes[$libjxlCrate.id].deps | ForEach-Object { $packages[$_.pkg] } | Where-Object { $_.name -eq 'jpegxl-src' })
+    if ($jpegxlSrc.Count -ne 1) { $problems += "iv-libjxl builds libjxl from jpegxl-src, but depends on $($jpegxlSrc.Count) of it" }
     else {
         $base = Split-Path $jpegxlSrc[0].manifest_path
         foreach ($lib in $nativeLibraries) {

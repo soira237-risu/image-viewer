@@ -26,7 +26,6 @@ resvg.workspace = true
 moxcms.workspace = true
 webp.workspace = true
 bytemuck.workspace = true
-gamut-jxl.workspace = true
 gamut-jxl-sys.workspace = true
 iv-libjxl.workspace = true
 png.workspace = true

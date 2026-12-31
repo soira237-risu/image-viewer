@@ -63,7 +63,7 @@ iv-cli : iv-pipeline + iv-ops + iv-codec 재사용 (일괄 변환·벤치마크�
 | `iv-pipeline` | 폴더 목록·자연 정렬, 디코드 서비스, 캐시, 미리 읽기, 내보내기, 일괄 변환(`batch`) | 없음 |
 | `iv-win` | 창(Win32), 입력, 명령, 설정, CPU 렌더러(`raster`), 편집 패널·설정 창·일괄 변환 창(기본 컨트롤) | Win32 (렌더러·명령·키맵·설정은 플랫폼 독립) |
 | `iv-cli` | `iv convert`, `iv bench`, `iv probe` | 없음 |
-| `iv-libjxl` | 코드 없음: build.rs가 libjxl 0.12(`jpegxl-src` 안의 소스)를 CMake + 기본 MSVC 도구 집합으로 빌드해 정적 링크 (`gamut-jxl`의 JPEG XL 인코더용) | 없음 |
+| `iv-libjxl` | 코드 없음: build.rs가 libjxl 0.13(`jpegxl-src` 안의 소스)을 CMake + 기본 MSVC 도구 집합으로 빌드해 정적 링크 (`iv-codec`의 JPEG XL 인코더용) | 없음 |
 | `iv-thumb` | 탐색기 썸네일 공급자 `image_viewer_thumbs.dll` (cdylib, COM `IThumbnailProvider` + `IInitializeWithStream`). 디코드·축소는 `iv-pipeline::thumbnail` | 없음 (COM·GDI 비트맵만) |
 
 UI 없는 크레이트가 핵심 로직 전부를 담아 **CLI·테스트·벤치마크에서 그대로 검증**하는 것이 원칙.
@@ -227,7 +227,7 @@ export(source, edits, target_codec, options, dest):
 | TIFF | `image` (`tiff`) → WIC | `image` | |
 | AVIF | **WIC (AV1 확장)** → 이후 dav1d | `ravif` 0.13 | |
 | HEIC/HEIF | **WIC (HEIF 확장)** → 이후 `libheif-rs` 3.0 | (보류) | libheif는 LGPL |
-| JPEG XL | `jxl`(jxl-rs) 0.8 → `jxl-oxide` 0.12 (둘 다 순수 Rust) | `gamut-jxl` 0.5 → libjxl 0.12 (정적, `iv-libjxl`) | 헤더·메타데이터·EXIF·폴백·JPEG 무손실 재압축(jbrd)·원본 JPEG 복원은 `jxl-oxide`, 증명한 RGB(A) 8/16비트 SDR 정지 영상만 jxl-rs로 병렬 디코딩 |
+| JPEG XL | `jxl`(jxl-rs) 0.8 → `jxl-oxide` 0.12 (둘 다 순수 Rust) | `gamut-jxl-sys` 0.1(선언) → libjxl 0.13 (정적, `iv-libjxl`) | 헤더·메타데이터·EXIF·폴백·JPEG 무손실 재압축(jbrd)·원본 JPEG 복원은 `jxl-oxide`, 증명한 RGB(A) 8/16비트 SDR 정지 영상만 jxl-rs로 병렬 디코딩 |
 | RAW | 내장 미리보기 우선 → WIC(RAW 확장) → `rawler` 0.8 | 해당 없음 | |
 | SVG | `resvg` 0.50 | 해당 없음 | |
 | EXR/HDR | `image` | `image` | 톤매핑·HDR 출력은 아래 "HDR" |
@@ -781,3 +781,12 @@ GPU를 쓰는 순간 드라이버(AMD `amdxc64.dll` 등)가 100 MB대 바닥을 
 - 비용: 보조 창은 처음 열 때 만들어지므로 시작과 이미지 표시 경로에는 새 코드가 없음
 - 테스트(`win/surface.rs`: 보이지 않는 실제 창에 컨트롤을 두고 화면 표면을 그대로 읽음): 그린 컨트롤을 딴 색으로 덮은 뒤 한 점만 다시 그리게 해도 전체가 돌아오는지, 틀, 높이, 글자 줄, 레일. 목록은 [DESIGN.md](../DESIGN.md) "검증"
 - 실제 창 캡처에서 주의할 것: `PrintWindow(PW_RENDERFULLCONTENT)`는 부를 때마다 창을 다시 그리게 하고 그 도중을 찍어, 컨트롤 몇 개가 빠진 그림이 나올 수 있음(고치기 전 빌드도 같음). 그 창의 DC를 `BitBlt`로 읽어 두 번 연속 같을 때 쓰면 온전함
+
+### 원본 JPEG 복원 고침과 libjxl 0.13 (2027-01-01)
+
+- 문제: `jxl-jbr` 0.2.1(배포된 최신 버전)이 일부 JPEG을 되살리지 못함. 4:2:0·4:2:2 프로그레시브와 빈 DHT 세그먼트가 있는 JPEG은 패닉으로 변환이 실패했고, 일부 4:2:2 프로그레시브와 모든 성분의 표본화가 `1x2`인 JPEG(ffmpeg가 만드는 4:4:4)은 **오류 없이 원본과 다른 JPEG**을 냄. JPEG XL 안의 데이터는 멀쩡함(복원하는 쪽의 문제)
+- 고침: 위쪽 저장소의 수정은 아직 병합 전이라, 크레이트를 `vendor/jxl-jbr`에 두고 `[patch.crates-io]`로 바꿔 끼움. 바꾼 곳과 없애도 되는 때는 그 폴더의 `README.md`. 워크스페이스 멤버가 아니므로 `cargo fmt`·`clippy`의 대상이 아님. `scripts/notices.ps1`은 출처가 없는 패키지를 우리 크레이트로 보고 건너뛰었으므로 워크스페이스 멤버인지로 판단하게 바꿈
+- libjxl 0.12 → 0.13.0: 보안 수정(brotli 1.2.1의 CVE-2026-111497, JPEG 계수 버퍼의 정수 넘침 등). 인코더는 믿을 수 없는 JPEG을 직접 읽으므로 해당됨. `gamut-jxl-sys`의 배포판은 모두 `jpegxl-src =0.12.0`에 묶여 있어 `iv-libjxl`이 `jpegxl-src =0.13.0`에 직접 의존함. 0.12와 0.13의 공개 헤더를 비교해 프레임 설정 두 개만 늘고 함수와 구조체는 그대로임을 확인함. 잠금 파일에는 0.12.0도 남지만 컴파일되어 들어가지 않음
+- `gamut-jxl`(안전한 감싸개)은 뺌: 직접 부르는 `jxl_encode::recompress_jpeg`가 실패했을 때 같은 일을 다시 하는 데만 남아 있었고, 아래 설정을 넘길 수 없음
+- LF 스무딩: libjxl 0.13은 4:4:4 JPEG을 재압축할 때 적응형 LF 스무딩을 기본으로 켬. 이전 해독기(`jxl-oxide` 0.12 등)는 그런 파일에서 JPEG을 되살리지 못하므로 `JPEG_RECON_LFS=0`으로 끔. 다른 프로그램이 만든 스무딩된 파일은 `vendor/jxl-jbr`가 받아들임(복원은 양자화된 계수만 읽으므로 스무딩과 무관)
+- 테스트: `iv-pipeline`의 `jpegs_of_every_scan_layout_come_back_from_jxl_bit_for_bit`(`testdata/jpeg`의 합성 JPEG 4장, 합쳐 3 KB), `iv-codec`의 `recompressed_jpegs_with_lf_smoothing_come_back_and_are_not_written`
