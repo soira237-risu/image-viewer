@@ -4,6 +4,7 @@
 
 mod animation;
 mod avif;
+mod cancel;
 mod color;
 mod decode;
 mod encode;

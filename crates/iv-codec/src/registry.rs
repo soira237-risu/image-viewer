@@ -3,6 +3,7 @@ use std::sync::Arc;
 use iv_core::panic::catch;
 use iv_core::{CancelToken, Error, FormatId, ImageBuf, ImageInfo, Result, Source};
 
+use crate::builtin::cancel_io::with_cancel;
 use crate::color::DisplayProfile;
 use crate::decoder::{Decoded, Decoder, FirstFrame};
 use crate::metadata::Metadata;
@@ -88,21 +89,22 @@ impl Registry {
     /// Probes with the first decoder that succeeds.
     pub fn probe(&self, src: &Source) -> Result<ImageInfo> {
         let id = self.identify(src)?;
-        self.try_each(src, id.format, |d| d.probe(src, id.format))
+        let never = CancelToken::never();
+        self.try_each(src, id.format, &never, |d| d.probe(src, id.format))
     }
 
     /// Decodes without colour management: pixels stay in the file's colour space, described by
     /// `info.icc_profile`. Used when saving, so a wide-gamut photo keeps its gamut.
     pub fn decode_unmanaged(&self, src: &Source, cancel: &CancelToken) -> Result<Decoded> {
         let id = self.identify(src)?;
-        self.try_each(src, id.format, |d| d.decode(src, id.format, cancel))
+        self.try_each(src, id.format, cancel, |d| d.decode(src, id.format, cancel))
     }
 
     /// Like [`Self::decode_unmanaged`], but only the first frame of an animation is decoded;
     /// the other frames are counted from the container without decoding their pixels.
     pub fn decode_unmanaged_first_frame(&self, src: &Source, cancel: &CancelToken) -> Result<FirstFrame> {
         let id = self.identify(src)?;
-        self.try_each(src, id.format, |d| d.decode_first_frame(src, id.format, cancel))
+        self.try_each(src, id.format, cancel, |d| d.decode_first_frame(src, id.format, cancel))
     }
 
     /// Decodes with the first decoder that succeeds. Pixels with an embedded RGB ICC profile come
@@ -123,7 +125,7 @@ impl Registry {
         display: Option<&DisplayProfile>,
     ) -> Result<Decoded> {
         let id = self.identify(src)?;
-        let mut decoded = self.try_each(src, id.format, |d| d.decode(src, id.format, cancel))?;
+        let mut decoded = self.try_each(src, id.format, cancel, |d| d.decode(src, id.format, cancel))?;
         cancel.check()?;
         decoded.color_managed =
             catch("colour management", || Ok(crate::color::to_display(&mut decoded, display).is_ok()))?;
@@ -144,7 +146,7 @@ impl Registry {
         display: Option<&DisplayProfile>,
     ) -> Result<FirstFrame> {
         let id = self.identify(src)?;
-        let mut first = self.try_each(src, id.format, |d| d.decode_first_frame(src, id.format, cancel))?;
+        let mut first = self.try_each(src, id.format, cancel, |d| d.decode_first_frame(src, id.format, cancel))?;
         cancel.check()?;
         first.decoded.color_managed =
             catch("colour management", || Ok(crate::color::to_display(&mut first.decoded, display).is_ok()))?;
@@ -175,13 +177,17 @@ impl Registry {
         for d in self.decoders_for(id.format) {
             cancel.check()?;
             let codec = d.info().id;
-            if !catch(codec, || d.claims(src, id.format)).unwrap_or(false) {
+            if !catch(codec, || with_cancel(cancel, || d.claims(src, id.format))).unwrap_or(false) {
                 continue;
             }
-            match catch(codec, || d.preview(src, id.format, target_side, cancel)) {
-                Ok(Some(img)) => return Ok(Some(img)),
+            match catch(codec, || with_cancel(cancel, || d.preview(src, id.format, target_side, cancel))) {
+                Ok(Some(img)) => {
+                    cancel.check()?;
+                    return Ok(Some(img));
+                }
                 Ok(None) => {}
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
                 // a broken embedded thumbnail must not block the real decode
                 Err(_) => {}
             }
@@ -189,7 +195,13 @@ impl Registry {
         Ok(None)
     }
 
-    fn try_each<T>(&self, src: &Source, format: FormatId, mut f: impl FnMut(&dyn Decoder) -> Result<T>) -> Result<T> {
+    fn try_each<T>(
+        &self,
+        src: &Source,
+        format: FormatId,
+        cancel: &CancelToken,
+        mut f: impl FnMut(&dyn Decoder) -> Result<T>,
+    ) -> Result<T> {
         let mut failures = Vec::new();
         // a decoder that needs an uninstalled system codec names the real fix, so it wins over the
         // others' failures; next, an image too large for one buffer is the reason it cannot be
@@ -198,7 +210,7 @@ impl Registry {
         let mut too_large = None;
         for d in self.decoders_for(format) {
             let codec = d.info().id;
-            match catch(codec, || d.claims(src, format)) {
+            match catch(codec, || with_cancel(cancel, || d.claims(src, format))) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(e) => {
@@ -206,9 +218,13 @@ impl Registry {
                     continue;
                 }
             }
-            match catch(codec, || f(d.as_ref())) {
-                Ok(v) => return Ok(v),
+            match catch(codec, || with_cancel(cancel, || f(d.as_ref()))) {
+                Ok(v) => {
+                    cancel.check()?;
+                    return Ok(v);
+                }
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
                 Err(e) => {
                     codec_missing |= matches!(e, Error::CodecMissing { .. });
                     failures.push(format!("{}: {e}", d.info().id));

@@ -5,6 +5,7 @@ mod builtin {
     pub mod avif;
     pub(crate) mod avif_meta;
     pub(crate) mod bmp;
+    pub(crate) mod cancel_io;
     pub(crate) mod exif;
     pub(crate) mod heif;
     pub mod image_rs;

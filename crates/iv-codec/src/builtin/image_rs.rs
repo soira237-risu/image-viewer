@@ -19,6 +19,7 @@ use iv_core::{
     SourceReader,
 };
 
+use crate::builtin::cancel_io::{CancelReader, active_cancel};
 use crate::cicp::{self, Cicp};
 use crate::decoder::{Animation, AnimationFrame, Decoded, Decoder, DecoderInfo, FirstFrame};
 
@@ -481,8 +482,8 @@ fn png_info_from_header(h: PngHeader) -> Result<(ImageInfo, Option<Cicp>)> {
 /// A `BufRead + Seek` view of a PNG that omits ancillary chunks not needed for pixel decoding
 /// (metadata, text, EXIF, ICC) by seeking over them. Critical chunks, `tRNS` and APNG control
 /// chunks pass through unchanged with their original CRCs.
-struct PngChunkReader {
-    inner: SourceReader,
+struct PngChunkReader<R = CancelReader> {
+    inner: R,
     pending: [u8; 8],
     pending_len: usize,
     pending_pos: usize,
@@ -513,8 +514,8 @@ fn keep_png_chunk(kind: &[u8; 4]) -> bool {
     kind[0] & 0x20 == 0 || matches!(kind, b"tRNS" | b"acTL" | b"fcTL" | b"fdAT")
 }
 
-impl PngChunkReader {
-    fn new(mut inner: SourceReader) -> io::Result<Self> {
+impl<R: BufRead + Seek> PngChunkReader<R> {
+    fn new(mut inner: R) -> io::Result<Self> {
         let mut sig = [0u8; 8];
         inner.read_exact(&mut sig)?;
         if sig != PNG_SIG {
@@ -524,7 +525,7 @@ impl PngChunkReader {
     }
 }
 
-impl Read for PngChunkReader {
+impl<R: BufRead + Seek> Read for PngChunkReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let available = self.fill_buf()?;
         let n = available.len().min(buf.len());
@@ -534,7 +535,7 @@ impl Read for PngChunkReader {
     }
 }
 
-impl BufRead for PngChunkReader {
+impl<R: BufRead + Seek> BufRead for PngChunkReader<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         loop {
             if self.pending_pos < self.pending_len {
@@ -590,14 +591,14 @@ impl BufRead for PngChunkReader {
     }
 }
 
-impl Seek for PngChunkReader {
+impl<R: BufRead + Seek> Seek for PngChunkReader<R> {
     fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "filtered PNG stream is not seekable"))
     }
 }
 
 /// Decodes a still PNG's pixels directly with the `png` crate into the pipeline's RGBA layout.
-fn png_decode_rgba(reader: PngChunkReader, width: u32, height: u32) -> Result<ImageBuf> {
+fn png_decode_rgba<R: BufRead + Seek>(reader: PngChunkReader<R>, width: u32, height: u32) -> Result<ImageBuf> {
     let mut dec = png::Decoder::new_with_limits(reader, png_limits());
     dec.set_transformations(png::Transformations::EXPAND);
     dec.set_ignore_text_chunk(true);
@@ -657,7 +658,7 @@ fn png_decode_still(reader: SourceReader, info: ImageInfo, hdr: Option<Cicp>, ca
         _ => PixelFormat::Rgba8,
     };
     ImageBuf::byte_len(info.width, info.height, out_format)?;
-    let filtered = PngChunkReader::new(reader).map_err(Error::Io)?;
+    let filtered = PngChunkReader::new(CancelReader::new(reader, cancel)).map_err(Error::Io)?;
     let mut image = png_decode_rgba(filtered, info.width, info.height)?;
     cancel.check()?;
     if let Some(c) = hdr {
@@ -675,7 +676,7 @@ fn png_decode(src: &Source, cancel: &CancelToken) -> Result<Decoded> {
     let (mut info, hdr) = png_info_from_header(header)?;
     if has_actl {
         reader.seek(SeekFrom::Start(0))?;
-        let filtered = PngChunkReader::new(reader).map_err(Error::Io)?;
+        let filtered = PngChunkReader::new(CancelReader::new(reader, cancel)).map_err(Error::Io)?;
         let dec = PngDecoder::new(filtered).map_err(err)?;
         if dec.is_apng().map_err(err)?
             && let Some(mut frames) = collect_frames(dec.apng().map_err(err)?.into_frames(), cancel)?
@@ -1037,7 +1038,8 @@ fn info_from(dec: &mut impl ImageDecoder, src: &Source, format: FormatId) -> Res
 }
 
 fn open(src: &Source, format: FormatId) -> Result<impl ImageDecoder> {
-    let mut reader = ImageReader::with_format(src.reader()?, image_format(format)?);
+    let cancel = active_cancel();
+    let mut reader = ImageReader::with_format(CancelReader::new(src.reader()?, &cancel), image_format(format)?);
     reader.limits(limits());
     reader.into_decoder().map_err(err)
 }
@@ -1160,16 +1162,16 @@ fn animation_header(src: &Source, format: FormatId) -> Option<AnimationHeader> {
 /// `None` when the file holds no animation.
 fn decode_first_animation_frame(src: &Source, format: FormatId, cancel: &CancelToken) -> Result<Option<ImageBuf>> {
     let mut frames = match format {
-        FormatId::Gif => GifDecoder::new(src.reader()?).map_err(err)?.into_frames(),
+        FormatId::Gif => GifDecoder::new(CancelReader::new(src.reader()?, cancel)).map_err(err)?.into_frames(),
         FormatId::Webp => {
-            let dec = WebPDecoder::new(src.reader()?).map_err(err)?;
+            let dec = WebPDecoder::new(CancelReader::new(src.reader()?, cancel)).map_err(err)?;
             if !dec.has_animation() {
                 return Ok(None);
             }
             dec.into_frames()
         }
         FormatId::Png => {
-            let dec = PngDecoder::new(src.reader()?).map_err(err)?;
+            let dec = PngDecoder::new(CancelReader::new(src.reader()?, cancel)).map_err(err)?;
             if !dec.is_apng().map_err(err)? {
                 return Ok(None);
             }
@@ -1199,9 +1201,9 @@ pub fn effective_delay(numer: u32, denom: u32) -> Duration {
 /// [`MAX_ANIMATION_BYTES`].
 fn decode_frames(src: &Source, format: FormatId, cancel: &CancelToken) -> Result<Option<Vec<AnimationFrame>>> {
     let frames = match format {
-        FormatId::Gif => GifDecoder::new(src.reader()?).map_err(err)?.into_frames(),
+        FormatId::Gif => GifDecoder::new(CancelReader::new(src.reader()?, cancel)).map_err(err)?.into_frames(),
         FormatId::Webp => {
-            let dec = WebPDecoder::new(src.reader()?).map_err(err)?;
+            let dec = WebPDecoder::new(CancelReader::new(src.reader()?, cancel)).map_err(err)?;
             if !dec.has_animation() {
                 return Ok(None);
             }
@@ -1345,6 +1347,9 @@ fn decode_still(dec: impl ImageDecoder, src: &Source, info: ImageInfo, cancel: &
     cancel.check()?;
     Ok(Decoded::still(info, image))
 }
+
+#[cfg(test)]
+mod cancel_tests;
 
 #[cfg(test)]
 mod tests {
