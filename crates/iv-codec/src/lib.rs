@@ -10,6 +10,7 @@ mod builtin {
     pub mod image_rs;
     pub mod jpeg;
     pub mod jxl;
+    mod jxl_libjxl;
     pub mod svg;
     #[cfg(windows)]
     pub mod wic;
@@ -24,6 +25,7 @@ pub mod exif_edit;
 pub mod inflate;
 pub mod json;
 mod jxl_encode;
+mod jxl_runner;
 pub mod metadata;
 mod registry;
 pub mod sniff;

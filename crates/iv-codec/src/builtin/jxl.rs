@@ -1,5 +1,7 @@
-//! JPEG XL via `jxl-oxide` (pure Rust). Orientation is applied while rendering, so the reported
-//! size is the upright size and `Orientation::Normal` is correct.
+//! JPEG XL via `jxl-oxide` (pure Rust): the header, metadata, animation check and fallback
+//! decode, with the reference libjxl decoding still RGB 8/16-bit SDR images in parallel. Both
+//! apply the image header's orientation, so the reported size is the upright size and
+//! `Orientation::Normal` is correct.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -194,6 +196,10 @@ impl Decoder for JxlOxideDecoder {
             _ => PixelFormat::Rgba8,
         };
         ImageBuf::byte_len(info.width, info.height, out)?;
+        if let Some(image) = super::jxl_libjxl::decode(src, &info) {
+            cancel.check()?;
+            return Ok(Decoded::still(info, image));
+        }
         let img = DynamicImage::from_decoder(dec).map_err(err)?;
         cancel.check()?;
         let image = to_image_buf(img)?;

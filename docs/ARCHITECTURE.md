@@ -227,7 +227,7 @@ export(source, edits, target_codec, options, dest):
 | TIFF | `image` (`tiff`) → WIC | `image` | |
 | AVIF | **WIC (AV1 확장)** → 이후 dav1d | `ravif` 0.13 | |
 | HEIC/HEIF | **WIC (HEIF 확장)** → 이후 `libheif-rs` 3.0 | (보류) | libheif는 LGPL |
-| JPEG XL | `jxl-oxide` 0.12 (순수 Rust) | `gamut-jxl` 0.5 → libjxl 0.12 (정적, `iv-libjxl`) | JPEG 무손실 재압축(jbrd), 원본 JPEG 복원은 `jxl-oxide` |
+| JPEG XL | libjxl 0.12 디코더(`iv-libjxl`) → `jxl-oxide` 0.12 폴백 | `gamut-jxl` 0.5 → libjxl 0.12 (정적, `iv-libjxl`) | 헤더·EXIF·재압축(jbrd)·원본 JPEG 복원은 `jxl-oxide`, 동등함을 증명한 RGB 8/16비트 SDR 정지 영상만 libjxl로 병렬 디코딩 |
 | RAW | 내장 미리보기 우선 → WIC(RAW 확장) → `rawler` 0.8 | 해당 없음 | |
 | SVG | `resvg` 0.50 | 해당 없음 | |
 | EXR/HDR | `image` | `image` | 톤매핑·HDR 출력은 아래 "HDR" |
@@ -319,7 +319,7 @@ export(source, edits, target_codec, options, dest):
   | TIFF, BMP, DDS | image-rs → WIC |
   | AVIF | rav1d → WIC (rav1d 실패 시에만) |
   | HEIF/HEIC, Camera RAW | WIC (내장 썸네일을 미리보기로) |
-  | JPEG XL | jxl-oxide → WIC |
+  | JPEG XL | libjxl(증명된 경우) → jxl-oxide → WIC |
   | SVG/SVGZ | resvg (긴 변 1024~8192로 래스터화) |
 
 - 확인된 사실과 그에 따른 결정
@@ -336,7 +336,7 @@ export(source, edits, target_codec, options, dest):
 
 ### JPEG XL 인코딩 (2026-11-17)
 
-- 인코더를 `zune-jpegxl`(무손실만, 메타데이터 없음)에서 참조 구현 libjxl 0.12로 교체. 안전한 Rust 계층은 `gamut-jxl` 0.5 (MIT/Apache-2.0, `encode` 기능만: 디코딩은 계속 `jxl-oxide`)
+- 인코더를 `zune-jpegxl`(무손실만, 메타데이터 없음)에서 참조 구현 libjxl 0.12로 교체. 안전한 Rust 계층은 `gamut-jxl` 0.5 (MIT/Apache-2.0, `encode` 기능만: `gamut-jxl`의 순수 Rust 디코더는 쓰지 않음). 디코딩은 libjxl C API 병렬 디코더를 먼저 쓰고, 증명하지 못한 파일은 `jxl-oxide`로 그대로 폴백
 - libjxl 빌드: `gamut-jxl-sys`는 `jpegxl-src`의 `build()`로 빌드하는데, 이것이 CMake에 ClangCL 도구 집합(Visual Studio 선택 구성 요소)을 요구해 Build Tools 기본 설치에서는 MSB8020으로 실패함. 그래서 `.cargo/config.toml`의 `[env] GAMUT_JXL_SYS_SKIP_NATIVE=1`로 그 빌드를 끄고, 새 크레이트 `iv-libjxl`의 build.rs가 같은 소스(`jpegxl-src-0.12.0/libjxl`)를 기본 MSVC 도구 집합으로 빌드해 `jxl`·`jxl_cms`·`hwy`·`brotli*`를 정적 링크. `cmake` 크레이트가 MSVC 플래그를 자기 것으로 바꾸면 최적화(/O2)와 C++ 예외 해제(/EHsc)가 빠지므로 CMake 기본 플래그를 직접 주고, C 런타임은 `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`(/MT). 디버그 빌드에서도 항상 Release로 빌드(처음 한 번 약 1–2분). CMake가 PATH에 없고 `CMAKE`도 없으면 build.rs가 `vswhere`로 Visual Studio C++ 워크로드의 CMake를 찾아 씀 (Build Tools는 PATH에 넣지 않으므로; 없으면 빌드 스크립트가 다시 돌 때마다 `scripts/cache.ps1`까지 실패했음)
 - 옵션: `quality` 1–100(libjxl `JxlEncoderDistanceFromQuality`와 같은 식으로 거리로, 100은 무손실), `lossless`, `effort` 1–9, `lossless_jpeg`. 기본은 `cjxl`과 같음: JPEG은 무손실 재압축, 그 밖은 quality 90(거리 1.0)·effort 7
 - 메타데이터: RGB ICC는 코드스트림에(libjxl이 아는 색 공간이면 코드로 줄여 담음), EXIF는 컨테이너 `Exif` 상자에. 메타데이터가 없으면 컨테이너 없는 코드스트림

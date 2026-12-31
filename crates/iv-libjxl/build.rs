@@ -8,8 +8,10 @@
 //! `gamut-jxl-sys` builds nothing, and this script compiles the same source with the toolset that
 //! is always there (MSVC `cl` on Windows, the system compiler elsewhere).
 //!
-//! Only the encoder library and what it needs are linked: `jxl`, `jxl_cms` (colour management
-//! through skcms), Highway and Brotli. Decoding stays with the pure-Rust `jxl-oxide`.
+//! The static `jxl` library contains both libjxl's encoder and decoder; `iv-codec` uses the
+//! decoder for JPEG XL images it has proven identical to `jxl-oxide` (which stays the header
+//! reader and fallback). Also linked: `jxl_cms` (colour management through skcms), Highway and
+//! Brotli.
 
 use std::path::{Path, PathBuf};
 
